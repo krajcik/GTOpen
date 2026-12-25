@@ -1500,31 +1500,33 @@ fn evaluate_closing_call_mc(
 ) -> Result<JointClosingCall, String> {
     #[cfg(target_os = "macos")]
     if samples >= metal::METAL_MIN_SAMPLES && metal::is_available() {
-        let mut prepared =
-            metal::PreparedMetalSpot::new(spot, hero_cards, settled_call, settled_fold)?;
-        match prepared.run(samples, seed, pricer_call, pricer_fold, stop_check) {
-            metal::MetalRunOutcome::Done(st) => {
-                return Ok(build_mc_result(
-                    st.fold_ev,
-                    st.call_ev,
-                    st.diff_ev,
-                    st.diff_ci95,
-                    st.chip_diff_bb,
-                    st.main_pot_share,
-                    st.any_bounty_prob,
-                    st.bounty_without_main_prob,
-                    st.mean_call_cash_bounty,
-                    st.samples,
-                    scale,
-                    hero_start,
-                    settled_call,
-                    settled_fold,
-                ));
+        if let Some(mut prepared) =
+            metal::PreparedMetalSpot::new(spot, hero_cards, settled_call, settled_fold)?
+        {
+            match prepared.run(samples, seed, pricer_call, pricer_fold, stop_check) {
+                metal::MetalRunOutcome::Done(st) => {
+                    return Ok(build_mc_result(
+                        st.fold_ev,
+                        st.call_ev,
+                        st.diff_ev,
+                        st.diff_ci95,
+                        st.chip_diff_bb,
+                        st.main_pot_share,
+                        st.any_bounty_prob,
+                        st.bounty_without_main_prob,
+                        st.mean_call_cash_bounty,
+                        st.samples,
+                        scale,
+                        hero_start,
+                        settled_call,
+                        settled_fold,
+                    ));
+                }
+                metal::MetalRunOutcome::Stopped => {
+                    return Err("stopped before the values were worked out".into());
+                }
+                metal::MetalRunOutcome::Exhausted | metal::MetalRunOutcome::Unavailable => {}
             }
-            metal::MetalRunOutcome::Stopped => {
-                return Err("stopped before the values were worked out".into());
-            }
-            metal::MetalRunOutcome::Exhausted | metal::MetalRunOutcome::Unavailable => {}
         }
     }
 
@@ -1625,7 +1627,8 @@ fn evaluate_closing_call_cpu_mc(
             let mut opp_hands = [(0u8, 0u8); 7];
             let mut deck = [0u8; 52];
             let mut ranks = [0u32; 9];
-            let (mut s_call, mut s_fold, mut s_chip) = (0.0, 0.0, 0.0);
+            let (mut call0, mut fold0, mut sum_dc, mut sum_df) = (0.0, 0.0, 0.0, 0.0);
+            let mut s_chip = 0.0;
             let (mut s_main, mut s_b_any, mut s_b_nomain, mut s_cash) = (0.0, 0.0, 0.0, 0.0);
             let (mut d0, mut sum_u, mut sum_u2) = (0.0, 0.0, 0.0);
 
@@ -1649,13 +1652,15 @@ fn evaluate_closing_call_cpu_mc(
                 let (_, (vf, _, fin_f)) = pf.eval_ranks(&ranks);
                 let d = vc - vf;
                 if step == 0 {
+                    call0 = vc;
+                    fold0 = vf;
                     d0 = d;
                 }
                 let u = d - d0;
                 sum_u += u;
                 sum_u2 += u * u;
-                s_call += vc;
-                s_fold += vf;
+                sum_dc += vc - call0;
+                sum_df += vf - fold0;
                 s_chip += fin_c - fin_f;
                 let ms = if kc.masks[0] & (1 << spot.hero) != 0 {
                     1.0 / kc.masks[0].count_ones() as f64
@@ -1671,11 +1676,17 @@ fn evaluate_closing_call_cpu_mc(
                     }
                 }
             }
+            if stop_check() {
+                return Err("stopped before the values were worked out".into());
+            }
             let nf = count as f64;
             let mean_d = d0 + sum_u / nf;
+            let mean_call = call0 + sum_dc / nf;
+            let mean_fold = fold0 + sum_df / nf;
             let m2 = (sum_u2 - sum_u * sum_u / nf).max(0.0);
             Ok((
-                count, mean_d, m2, s_call, s_fold, s_chip, s_main, s_b_any, s_b_nomain, s_cash,
+                count, mean_d, m2, mean_call, mean_fold, s_chip, s_main, s_b_any, s_b_nomain,
+                s_cash,
             ))
         })
         .collect();
@@ -1683,32 +1694,36 @@ fn evaluate_closing_call_cpu_mc(
     let partials = partials?;
     let mut tot_n = 0.0f64;
     let mut tot_mean_d = 0.0f64;
+    let mut tot_mean_call = 0.0f64;
+    let mut tot_mean_fold = 0.0f64;
     let mut tot_m2 = 0.0f64;
-    for &(cnt, mean_d, m2, ..) in &partials {
+    for &(cnt, mean_d, m2, mean_call, mean_fold, ..) in &partials {
         let nf = cnt as f64;
         if tot_n == 0.0 {
             tot_n = nf;
             tot_mean_d = mean_d;
+            tot_mean_call = mean_call;
+            tot_mean_fold = mean_fold;
             tot_m2 = m2;
         } else {
             let new_n = tot_n + nf;
+            let w = nf / new_n;
             let delta = mean_d - tot_mean_d;
-            tot_mean_d += delta * (nf / new_n);
+            tot_mean_d += delta * w;
+            tot_mean_call += (mean_call - tot_mean_call) * w;
+            tot_mean_fold += (mean_fold - tot_mean_fold) * w;
             tot_m2 += m2 + delta * delta * (tot_n * nf / new_n);
             tot_n = new_n;
         }
     }
     let nf = samples as f64;
-    let call_ev = partials.iter().map(|x| x.3).sum::<f64>() / nf;
-    let fold_ev = partials.iter().map(|x| x.4).sum::<f64>() / nf;
-    let diff_ev = call_ev - fold_ev;
     let sample_var = (tot_m2 / (nf - 1.0)).max(0.0);
     let diff_ci95 = 1.96 * (sample_var / nf).sqrt();
 
     Ok(build_mc_result(
-        fold_ev,
-        call_ev,
-        diff_ev,
+        tot_mean_fold,
+        tot_mean_call,
+        tot_mean_d,
         diff_ci95,
         partials.iter().map(|x| x.5).sum::<f64>() / nf,
         partials.iter().map(|x| x.6).sum::<f64>() / nf,
@@ -2132,16 +2147,6 @@ fn combine_paired_mc(a: &JointClosingCall, b: &JointClosingCall) -> (f64, f64, f
     (fold_ev, call_ev, diff_ci95)
 }
 
-#[cfg(target_os = "macos")]
-fn metal_refinement_available() -> bool {
-    metal::is_available()
-}
-
-#[cfg(not(target_os = "macos"))]
-fn metal_refinement_available() -> bool {
-    false
-}
-
 /// Stepped geometric refinement for one 4..=8 boundary class, pooling disjoint
 /// paired MC batches via [`combine_paired_mc`] with a Bonferroni-corrected
 /// stopping boundary `|diff| > z * SE` across sequential looks and a hard cap.
@@ -2164,42 +2169,48 @@ fn refine_boundary_class_stepped(
     const METAL_STAGES: &[u64] = &[256_000, 768_000, 3_072_000, 12_288_000, 49_152_000];
     const METAL_STOP_Z: f64 = 2.575_829_303_548_900_4;
     const CPU_STAGES: &[u64] = &[256_000, 1_024_000];
+    const CPU_TOTAL_CAP: u64 = 1_280_000;
     const CPU_STOP_Z: f64 = 2.241_402_727_604_947;
 
-    let mut use_metal = metal_refinement_available();
     #[cfg(target_os = "macos")]
-    let mut prepared_metal = if use_metal {
-        Some(metal::PreparedMetalSpot::new(
-            spot,
-            hero_cards,
-            settled_call,
-            settled_fold,
-        )?)
+    let mut prepared_metal = if metal::is_available() {
+        metal::PreparedMetalSpot::new(spot, hero_cards, settled_call, settled_fold)?
     } else {
         None
     };
-
-    let (stages, stop_z) = if use_metal {
-        (METAL_STAGES, METAL_STOP_Z)
-    } else {
-        (CPU_STAGES, CPU_STOP_Z)
-    };
+    #[cfg(target_os = "macos")]
+    let mut use_metal = prepared_metal.is_some();
+    #[cfg(not(target_os = "macos"))]
+    let use_metal = false;
 
     let mut pooled: Option<JointClosingCall> = None;
-    for (stage_idx, &stage_draws) in stages.iter().enumerate() {
+    let mut stage_idx = 0usize;
+
+    loop {
         if stop_check() {
             return Err("stopped before the values were worked out".into());
         }
-        // If Metal exhausted/failed on an earlier stage, do not run deep 4M..64M stages on CPU.
-        if !use_metal && stage_idx >= CPU_STAGES.len() {
-            break;
-        }
+        let (stage_draws, stop_z) = if use_metal {
+            if stage_idx >= METAL_STAGES.len() {
+                break;
+            }
+            (METAL_STAGES[stage_idx], METAL_STOP_Z)
+        } else {
+            let done_samples = pooled.as_ref().map_or(0, |p| p.samples);
+            if stage_idx == 0 {
+                (CPU_STAGES[0], CPU_STOP_Z)
+            } else if done_samples < CPU_TOTAL_CAP {
+                (CPU_TOTAL_CAP - done_samples, CPU_STOP_Z)
+            } else {
+                break;
+            }
+        };
+
         let stage_seed =
             Rng::new(seed_base ^ (stage_idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95)).next_u64();
 
-        let mut batch: Option<JointClosingCall> = None;
         #[cfg(target_os = "macos")]
-        if use_metal {
+        let metal_batch = if use_metal {
             if let Some(prep) = prepared_metal.as_mut() {
                 match prep.run(
                     stage_draws,
@@ -2208,58 +2219,79 @@ fn refine_boundary_class_stepped(
                     pricer_fold,
                     stop_check,
                 ) {
-                    metal::MetalRunOutcome::Done(st) => {
-                        batch = Some(build_mc_result(
-                            st.fold_ev,
-                            st.call_ev,
-                            st.diff_ev,
-                            st.diff_ci95,
-                            st.chip_diff_bb,
-                            st.main_pot_share,
-                            st.any_bounty_prob,
-                            st.bounty_without_main_prob,
-                            st.mean_call_cash_bounty,
-                            st.samples,
-                            scale,
-                            hero_start,
-                            settled_call,
-                            settled_fold,
-                        ));
-                    }
+                    metal::MetalRunOutcome::Done(st) => Some(build_mc_result(
+                        st.fold_ev,
+                        st.call_ev,
+                        st.diff_ev,
+                        st.diff_ci95,
+                        st.chip_diff_bb,
+                        st.main_pot_share,
+                        st.any_bounty_prob,
+                        st.bounty_without_main_prob,
+                        st.mean_call_cash_bounty,
+                        st.samples,
+                        scale,
+                        hero_start,
+                        settled_call,
+                        settled_fold,
+                    )),
                     metal::MetalRunOutcome::Stopped => {
                         return Err("stopped before the values were worked out".into());
                     }
                     metal::MetalRunOutcome::Exhausted | metal::MetalRunOutcome::Unavailable => {
                         use_metal = false;
+                        None
                     }
                 }
+            } else {
+                use_metal = false;
+                None
             }
-        }
-        let batch = match batch {
-            Some(b) => b,
-            None => evaluate_closing_call_cpu_mc(
-                spot,
-                hero_cards,
-                settled_call,
-                settled_fold,
-                pricer_call,
-                pricer_fold,
-                scale,
-                hero_start,
-                stage_draws.min(1_024_000),
-                stage_seed,
-                stop_check,
-            )?,
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "macos"))]
+        let metal_batch: Option<JointClosingCall> = None;
+
+        let (batch, effective_stop_z) = match metal_batch {
+            Some(b) => (b, stop_z),
+            None => {
+                let done_samples = pooled.as_ref().map_or(0, |p| p.samples);
+                let cpu_draws = if stage_idx == 0 {
+                    CPU_STAGES[0]
+                } else if done_samples < CPU_TOTAL_CAP {
+                    CPU_TOTAL_CAP - done_samples
+                } else {
+                    break;
+                };
+                let b = evaluate_closing_call_cpu_mc(
+                    spot,
+                    hero_cards,
+                    settled_call,
+                    settled_fold,
+                    pricer_call,
+                    pricer_fold,
+                    scale,
+                    hero_start,
+                    cpu_draws,
+                    stage_seed,
+                    stop_check,
+                )?;
+                (b, if stage_idx == 0 { CPU_STOP_Z } else { stop_z })
+            }
         };
 
         let next = match pooled {
             None => batch,
             Some(prev) => {
                 let (f_ev, c_ev, ci95) = combine_paired_mc(&prev, &batch);
+                let n1 = prev.samples as f64;
+                let n2 = batch.samples as f64;
+                let diff_ev = (n1 * prev.diff_ev + n2 * batch.diff_ev) / (n1 + n2);
                 JointClosingCall {
                     fold_ev: f_ev,
                     call_ev: c_ev,
-                    diff_ev: c_ev - f_ev,
+                    diff_ev,
                     diff_ci95: ci95,
                     samples: prev.samples + batch.samples,
                     ..prev
@@ -2267,13 +2299,17 @@ fn refine_boundary_class_stepped(
             }
         };
         let se = next.diff_ci95 / 1.96;
-        let resolved = se == 0.0 || next.diff_ev.abs() > stop_z * se;
+        let resolved = se == 0.0 || next.diff_ev.abs() > effective_stop_z * se;
         pooled = Some(next);
+        stage_idx += 1;
         if resolved {
             break;
         }
     }
 
+    if stop_check() {
+        return Err("stopped before the values were worked out".into());
+    }
     let final_res = pooled.expect("at least one refinement stage ran");
     Ok((final_res.fold_ev, final_res.call_ev, final_res.diff_ci95))
 }
@@ -2614,6 +2650,9 @@ pub(super) fn closing_allin_cfv(
             )?;
             let (fb, cb, ci) =
                 finalize_bb_values(s, &spot, &stats, scale, hero_start, true, focus_class)?;
+            if s.stop_requested() {
+                return Err("stopped before the values were worked out".into());
+            }
             let mut guard = s.closing_cache.lock().unwrap();
             guard.insert(
                 node,
@@ -2717,14 +2756,16 @@ pub(super) fn closing_allin_cfv(
 /// 2) Conditional refinement for sign-uncertain boundary classes (`|diff| < 1.5 * ci95`):
 ///    - 3-way (`k = 3`): exact `S_4`-canonical board sweep (up to 6 boundary classes +
 ///      any rare compatible unobserved classes).
-///    - 4..=8-way (`k = 4..=8`): adaptive conditional paired MC (`250,000` draws,
-///      pooling an extra `1,000,000` disjoint draws to `1,250,000` total when still
-///      within `1.5 * ci95`, up to 48 classes). Intervals still straddling zero after
-///      the `1.25M` budget remain unresolved (`diff_ci95 ≈ ±3.5..4.0` prize units) and
-///      are not guaranteed exact.
+///    - 4..=8-way (`k = 4..=8`): stepped geometric paired MC pooling disjoint stages
+///      via `combine_paired_mc` with a Bonferroni-corrected stopping boundary
+///      `|diff| > z * SE`: `256k -> 1M -> 4M -> 16M -> 64M` (`65,536,000` cap,
+///      `z = 2.576`) on macOS Metal, or `256k -> 1.28M` (`1,280,000` cap,
+///      `z = 2.241`) on CPU fallback, up to 48 classes (or the focused class alone).
+///      Intervals still straddling zero at the cap remain unresolved with their
+///      actual `diff_ci95`.
 ///
 /// Reuses an existing refined cache entry ONLY when normalized opponent distributions
-/// match bit-for-bit (`exact_refined && last_opp_dists == opp_dists`).
+/// match `stats_anchor` bit-for-bit (`exact_refined && stats_anchor == opp_dists`).
 pub(super) fn action_values_for_closing_allin(
     s: &PreflopSolver,
     node: usize,
@@ -2814,6 +2855,9 @@ pub(super) fn action_values_for_closing_allin(
     )?;
     let (fold_bb, call_bb, diff_ci95) =
         finalize_bb_values(s, &spot, &stats, scale, hero_start, true, focus_class)?;
+    if s.stop_requested() {
+        return Err("stopped before the values were worked out".into());
+    }
 
     {
         let mut guard = s.closing_cache.lock().unwrap();
@@ -2851,6 +2895,12 @@ impl PreflopSolver {
     ///   that node is a closing all-in, and skipping all other closing leaves if
     ///   `path` is non-closing). Optional `class` (`0..169`) prioritizes that
     ///   hero class during boundary refinement on the focused node.
+    ///
+    /// When `path` targets a closing all-in decision AND every strict ancestor along
+    /// `path` is fixed (locked or frozen, and in RNR without free-type learning at
+    /// any ancestor), `iterate()` / `try_iterate()` skips off-path sibling subtrees
+    /// and discounts only the focused subtree so off-path strategies remain intact;
+    /// full-tree `gaps_and_evs()` and `action_values()` always evaluate unpruned.
     pub fn set_closing_focus(
         &mut self,
         focus: Option<(&[usize], Option<usize>)>,
@@ -2864,13 +2914,16 @@ impl PreflopSolver {
                         return Err(format!("invalid hand class {h}"));
                     }
                 }
-                let mut ancestors = Vec::with_capacity(path.len());
-                let mut cur = 0usize;
-                for &a in path {
-                    ancestors.push((cur, a));
-                    cur = self.child(cur, a);
+                let mut ancestors = Vec::new();
+                if inspect_closing_allin(self, node).is_some() {
+                    ancestors.reserve(path.len());
+                    let mut cur = 0usize;
+                    for &a in path {
+                        ancestors.push((cur, a));
+                        cur = self.child(cur, a);
+                    }
+                    debug_assert_eq!(cur, node);
                 }
-                debug_assert_eq!(cur, node);
                 (Some((node, class)), ancestors)
             }
         };

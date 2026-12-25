@@ -116,7 +116,9 @@ pub(super) struct PreparedMetalSpot {
 }
 
 /// Build Vose's O(1) alias table in `f64` and pack each entry as `(thresh_u32, prim | alias<<16)`.
-fn push_vose_alias_words(combos: &[(Card, Card, f64)], out: &mut Vec<u32>) {
+/// Returns `false` if any strictly positive probability underflows to `thresh == 0`,
+/// signaling the caller to fall back to the `f64` CPU sampler without dropping rare combos.
+fn push_vose_alias_words(combos: &[(Card, Card, f64)], out: &mut Vec<u32>) -> bool {
     let m = combos.len();
     debug_assert!(m >= 1);
     let total: f64 = combos.iter().map(|c| c.2).sum();
@@ -153,10 +155,14 @@ fn push_vose_alias_words(combos: &[(Card, Card, f64)], out: &mut Vec<u32>) {
             out.push(prim | (prim << 16));
         } else {
             let thresh = (thresh_f.max(0.0) as u64).min(u32::MAX as u64) as u32;
+            if prob[i] > 0.0 && thresh == 0 {
+                return false;
+            }
             out.push(thresh);
             out.push(prim | (ali << 16));
         }
     }
+    true
 }
 
 fn pack_pot_elig(pots: &[(f64, u32)], seat_to_compact: &[u8; 9]) -> (u32, u32) {
@@ -198,12 +204,14 @@ fn decode_compact_key(key_u64: u64, n_pots: usize, compact_to_seat: &[usize; 8])
 }
 
 impl PreparedMetalSpot {
+    /// Returns `Ok(None)` when a positive weight underflows 32-bit Vose precision so
+    /// the caller transparently falls back to the `f64` CPU sampler.
     pub(super) fn new(
         spot: &ClosingCallSpot,
         hero_cards: (Card, Card),
         settled_call: &SettledShowdown,
         settled_fold: &SettledShowdown,
-    ) -> Result<Self, String> {
+    ) -> Result<Option<Self>, String> {
         let k = spot.call_live.count_ones() as usize;
         debug_assert!((3..=8).contains(&k));
         let hero_mask = (1u64 << hero_cards.0) | (1u64 << hero_cards.1);
@@ -263,12 +271,14 @@ impl PreparedMetalSpot {
         for (j, (_, combos)) in opp_entries.iter().enumerate() {
             let len = combos.len();
             words[8 + j] = (len as u32) | ((entry_off as u32) << 16);
-            push_vose_alias_words(combos, &mut words);
+            if !push_vose_alias_words(combos, &mut words) {
+                return Ok(None);
+            }
             entry_off += len;
         }
         debug_assert!(words.len() <= METAL_MAX_WORDS);
 
-        Ok(Self {
+        Ok(Some(Self {
             words,
             compact_to_seat,
             k,
@@ -277,7 +287,7 @@ impl PreparedMetalSpot {
             call_cache: CompactPayCache::default(),
             fold_cache: CompactPayCache::default(),
             out_buf: Vec::new(),
-        })
+        }))
     }
 
     pub(super) fn run(
@@ -307,8 +317,8 @@ impl PreparedMetalSpot {
         let mut tot_n = 0.0f64;
         let mut tot_mean_d = 0.0f64;
         let mut tot_m2 = 0.0f64;
-        let mut tot_call = 0.0f64;
-        let mut tot_fold = 0.0f64;
+        let mut tot_mean_call = 0.0f64;
+        let mut tot_mean_fold = 0.0f64;
         let mut tot_chip = 0.0f64;
         let mut tot_main = 0.0f64;
         let mut tot_b_any = 0.0f64;
@@ -342,12 +352,11 @@ impl PreparedMetalSpot {
             if rc != 0 {
                 return MetalRunOutcome::Unavailable;
             }
-            if stop_check() {
-                return MetalRunOutcome::Stopped;
-            }
 
-            let mut c_call = 0.0f64;
-            let mut c_fold = 0.0f64;
+            let mut call0 = 0.0f64;
+            let mut fold0 = 0.0f64;
+            let mut sum_dc = 0.0f64;
+            let mut sum_df = 0.0f64;
             let mut c_chip = 0.0f64;
             let mut c_main = 0.0f64;
             let mut c_b_any = 0.0f64;
@@ -358,6 +367,9 @@ impl PreparedMetalSpot {
             let mut sum_u2 = 0.0f64;
 
             for (i, &quad) in self.out_buf[..chunk_n].iter().enumerate() {
+                if (i & 4095) == 0 && stop_check() {
+                    return MetalRunOutcome::Stopped;
+                }
                 let call_key = (quad[0] as u64) | ((quad[1] as u64) << 32);
                 if call_key == 0 {
                     return MetalRunOutcome::Exhausted;
@@ -383,13 +395,15 @@ impl PreparedMetalSpot {
 
                 let d = vc - vf;
                 if i == 0 {
+                    call0 = vc;
+                    fold0 = vf;
                     d0 = d;
                 }
                 let u = d - d0;
                 sum_u += u;
                 sum_u2 += u * u;
-                c_call += vc;
-                c_fold += vf;
+                sum_dc += vc - call0;
+                sum_df += vf - fold0;
                 c_chip += fin_c - fin_f;
 
                 let main_w = (quad[0] & 0xFF) as u8;
@@ -410,21 +424,26 @@ impl PreparedMetalSpot {
 
             let nf = chunk_n as f64;
             let c_mean_d = d0 + sum_u / nf;
+            let c_mean_call = call0 + sum_dc / nf;
+            let c_mean_fold = fold0 + sum_df / nf;
             let c_m2 = (sum_u2 - sum_u * sum_u / nf).max(0.0);
             if tot_n == 0.0 {
                 tot_n = nf;
                 tot_mean_d = c_mean_d;
+                tot_mean_call = c_mean_call;
+                tot_mean_fold = c_mean_fold;
                 tot_m2 = c_m2;
             } else {
                 let new_n = tot_n + nf;
+                let w = nf / new_n;
                 let delta = c_mean_d - tot_mean_d;
-                tot_mean_d += delta * (nf / new_n);
+                tot_mean_d += delta * w;
+                tot_mean_call += (c_mean_call - tot_mean_call) * w;
+                tot_mean_fold += (c_mean_fold - tot_mean_fold) * w;
                 tot_m2 += c_m2 + delta * delta * (tot_n * nf / new_n);
                 tot_n = new_n;
             }
 
-            tot_call += c_call;
-            tot_fold += c_fold;
             tot_chip += c_chip;
             tot_main += c_main;
             tot_b_any += c_b_any;
@@ -435,18 +454,19 @@ impl PreparedMetalSpot {
             chunk_idx += 1;
         }
 
+        if stop_check() {
+            return MetalRunOutcome::Stopped;
+        }
+
         let nf = samples as f64;
-        let call_ev = tot_call / nf;
-        let fold_ev = tot_fold / nf;
-        let diff_ev = call_ev - fold_ev;
         let sample_var = (tot_m2 / (nf - 1.0)).max(0.0);
         let diff_ci95 = 1.96 * (sample_var / nf).sqrt();
 
         MetalRunOutcome::Done(MetalBatchStats {
             samples,
-            call_ev,
-            fold_ev,
-            diff_ev,
+            call_ev: tot_mean_call,
+            fold_ev: tot_mean_fold,
+            diff_ev: tot_mean_d,
             diff_ci95,
             chip_diff_bb: tot_chip / nf,
             main_pot_share: tot_main / nf,

@@ -1601,7 +1601,43 @@ fn fixed_45_multiway_boundary_set_and_full_tree_speed() {
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
-    assert!(metal::is_available(), "expected Metal device on macOS");
+    if !metal::is_available() {
+        // Headless macOS without Metal device: verify transparent CPU fallback still works.
+        let spot = ClosingCallSpot {
+            start_stacks: vec![10.0, 12.0, 18.0],
+            antes: vec![0.0; 3],
+            call_invested: vec![10.0, 12.0, 12.0],
+            call_live: 0b111,
+            fold_invested: vec![10.0, 12.0, 1.0],
+            fold_live: 0b011,
+            hero: 2,
+            icm: IcmConfig {
+                payouts: vec![50.0, 30.0, 20.0],
+                field: vec![],
+                field_groups: vec![],
+                stack_off: 0.4,
+                bounties: None,
+                clockwise_bust_order: false,
+            },
+            opponent_ranges: vec![
+                (0, Range::parse("AA,KK").unwrap()),
+                (1, Range::parse("QQ,JJ").unwrap()),
+            ],
+        };
+        let r = evaluate_closing_call(
+            &spot,
+            (card_from_str("As").unwrap(), card_from_str("Ks").unwrap()),
+            None,
+            JointAllInOptions {
+                samples: 4_096,
+                seed: 1,
+                exact_three_way: false,
+            },
+        )
+        .unwrap();
+        assert!(r.diff_ev.is_finite() && r.samples == 4_096);
+        return;
+    }
 
     // 1. Bit-for-bit Metal vs CPU winner masks & <1e-9 f64 EV parity across N=3..=8,
     //    arbitrary hero positions (including 9-seat table & hero=0,2,5,8), fractional
@@ -1718,7 +1754,9 @@ fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
         let settled_fold =
             settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live).unwrap();
         let mut prep =
-            metal::PreparedMetalSpot::new(&spot, hero_cards, &settled_call, &settled_fold).unwrap();
+            metal::PreparedMetalSpot::new(&spot, hero_cards, &settled_call, &settled_fold)
+                .unwrap()
+                .expect("non-tiny weights must pack into Metal Vose table");
         let mut pc = BranchPricer::new(&spot.start_stacks, &settled_call, &spot.icm, hero).unwrap();
         let mut pf = BranchPricer::new(&spot.start_stacks, &settled_fold, &spot.icm, hero).unwrap();
 
@@ -1806,7 +1844,9 @@ fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
         };
         let sc = settle_showdown_pots(&spot.antes, &spot.call_invested, spot.call_live).unwrap();
         let sf = settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live).unwrap();
-        let mut prep = metal::PreparedMetalSpot::new(&spot, (hc[0], hc[1]), &sc, &sf).unwrap();
+        let mut prep = metal::PreparedMetalSpot::new(&spot, (hc[0], hc[1]), &sc, &sf)
+            .unwrap()
+            .expect("single-combo weights must pack into Metal Vose table");
         let mut pc = BranchPricer::new(&spot.start_stacks, &sc, &spot.icm, 3).unwrap();
         let mut pf = BranchPricer::new(&spot.start_stacks, &sf, &spot.icm, 3).unwrap();
         let (cc, cf) = prep
@@ -1891,7 +1931,7 @@ fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
     )
     .is_err());
 
-    // 4b. Rare compatible deal triggering GPU retry limit cleanly falls back to CPU with finite EV.
+    // 4b. Rare compatible deal triggering GPU retry limit cleanly falls back to CPU with exact CPU parity.
     let rare_r = Range::parse("AcKh:0.44,QhQc:0.56,2c2d:0.001").unwrap();
     let rare_spot = ClosingCallSpot {
         start_stacks: vec![10.0, 12.0, 15.0, 20.0],
@@ -1904,9 +1944,31 @@ fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
         icm: icm_base(4),
         opponent_ranges: vec![(0, rare_r.clone()), (1, rare_r.clone()), (2, rare_r)],
     };
+    let rare_hc = (card_from_str("As").unwrap(), card_from_str("7s").unwrap());
+    let rsc = settle_showdown_pots(
+        &rare_spot.antes,
+        &rare_spot.call_invested,
+        rare_spot.call_live,
+    )
+    .unwrap();
+    let rsf = settle_showdown_pots(
+        &rare_spot.antes,
+        &rare_spot.fold_invested,
+        rare_spot.fold_live,
+    )
+    .unwrap();
+    let mut rpc = BranchPricer::new(&rare_spot.start_stacks, &rsc, &rare_spot.icm, 3).unwrap();
+    let mut rpf = BranchPricer::new(&rare_spot.start_stacks, &rsf, &rare_spot.icm, 3).unwrap();
+    let mut rprep = metal::PreparedMetalSpot::new(&rare_spot, rare_hc, &rsc, &rsf)
+        .unwrap()
+        .expect("0.001 weight fits in 32-bit Vose");
+    assert!(matches!(
+        rprep.run(4_096, 17, &mut rpc, &mut rpf, &never_stop),
+        metal::MetalRunOutcome::Exhausted
+    ));
     let rare_res = evaluate_closing_call(
         &rare_spot,
-        (card_from_str("As").unwrap(), card_from_str("7s").unwrap()),
+        rare_hc,
         None,
         JointAllInOptions {
             samples: 4_096,
@@ -1915,7 +1977,53 @@ fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
         },
     )
     .unwrap();
-    assert!(rare_res.diff_ev.is_finite() && rare_res.samples == 4_096);
+    let (rscale, req) = icm_scale_and_start_equity(&rare_spot.start_stacks, &rare_spot.icm);
+    let rare_cpu = evaluate_closing_call_cpu_mc(
+        &rare_spot,
+        rare_hc,
+        &rsc,
+        &rsf,
+        &rpc,
+        &rpf,
+        rscale,
+        req[3],
+        4_096,
+        17,
+        &never_stop,
+    )
+    .unwrap();
+    assert_eq!(rare_res.diff_ev.to_bits(), rare_cpu.diff_ev.to_bits());
+    assert_eq!(rare_res.samples, 4_096);
+
+    // 4c. Ultra-tiny positive weight (< 2^-32) underflows 32-bit Vose -> returns None -> CPU fallback.
+    let mut tiny_r = Range::default();
+    tiny_r.weights[combo_index(card_from_str("Ac").unwrap(), card_from_str("Kh").unwrap())] = 1.0;
+    tiny_r.weights[combo_index(card_from_str("2c").unwrap(), card_from_str("2d").unwrap())] = 1e-11;
+    let tiny_spot = ClosingCallSpot {
+        opponent_ranges: vec![
+            (0, tiny_r),
+            (1, Range::parse("QhQc").unwrap()),
+            (2, Range::parse("JsJh").unwrap()),
+        ],
+        ..rare_spot
+    };
+    assert!(
+        metal::PreparedMetalSpot::new(&tiny_spot, rare_hc, &rsc, &rsf)
+            .unwrap()
+            .is_none()
+    );
+    let tiny_res = evaluate_closing_call(
+        &tiny_spot,
+        rare_hc,
+        None,
+        JointAllInOptions {
+            samples: 4_096,
+            seed: 23,
+            exact_three_way: false,
+        },
+    )
+    .unwrap();
+    assert!(tiny_res.diff_ev.is_finite() && tiny_res.samples == 4_096);
 
     // 5. Thread-safety + Metal vs CPU speed benchmark on 8-way PKO spot.
     let start8: Vec<f64> = STACKS_2_8.iter().map(|s| s + 0.15).collect();
@@ -1957,11 +2065,30 @@ fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
     };
     let asjh = (card_from_str("As").unwrap(), card_from_str("Jh").unwrap());
 
-    // Concurrent dispatches from 4 threads
+    // Concurrent dispatches from 4 threads synchronized with a Barrier must match
+    // sequential single-thread references bit-for-bit (proving zero cross-thread buffer aliasing).
+    let seq_refs: Vec<JointClosingCall> = (0..4)
+        .map(|tid| {
+            evaluate_closing_call(
+                &spot8,
+                asjh,
+                None,
+                JointAllInOptions {
+                    samples: 16_384,
+                    seed: 700 + tid as u64,
+                    exact_three_way: false,
+                },
+            )
+            .unwrap()
+        })
+        .collect();
+    let barrier = Arc::new(std::sync::Barrier::new(4));
     let handles: Vec<_> = (0..4)
         .map(|tid| {
             let sp = spot8.clone();
+            let b = barrier.clone();
             std::thread::spawn(move || {
+                b.wait();
                 evaluate_closing_call(
                     &sp,
                     asjh,
@@ -1976,23 +2103,33 @@ fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
             })
         })
         .collect();
-    for h in handles {
+    for (tid, h) in handles.into_iter().enumerate() {
         let r = h.join().unwrap();
-        assert!(r.diff_ev.is_finite() && r.samples == 16_384);
+        assert_eq!(r.samples, 16_384);
+        assert_eq!(
+            r.diff_ev.to_bits(),
+            seq_refs[tid].diff_ev.to_bits(),
+            "thread {tid} Metal output drifted from sequential ref"
+        );
     }
 
-    // Benchmark Metal vs CPU on 8-way spot (for report table)
+    // Benchmark Metal vs CPU on 8-way spot (requiring Done + exact sample count)
     let sc8 = settle_showdown_pots(&spot8.antes, &spot8.call_invested, spot8.call_live).unwrap();
     let sf8 = settle_showdown_pots(&spot8.antes, &spot8.fold_invested, spot8.fold_live).unwrap();
     let mut pc8 = BranchPricer::new(&spot8.start_stacks, &sc8, &spot8.icm, 7).unwrap();
     let mut pf8 = BranchPricer::new(&spot8.start_stacks, &sf8, &spot8.icm, 7).unwrap();
     let (scale8, eq8) = icm_scale_and_start_equity(&spot8.start_stacks, &spot8.icm);
-    let mut prep8 = metal::PreparedMetalSpot::new(&spot8, asjh, &sc8, &sf8).unwrap();
+    let mut prep8 = metal::PreparedMetalSpot::new(&spot8, asjh, &sc8, &sf8)
+        .unwrap()
+        .expect("8-way ranges fit in Vose");
     // Warm up Metal + BranchPricer cache
-    let _ = prep8.run(4_096, 1, &mut pc8, &mut pf8, &never_stop);
+    assert!(matches!(
+        prep8.run(4_096, 1, &mut pc8, &mut pf8, &never_stop),
+        metal::MetalRunOutcome::Done(st) if st.samples == 4_096
+    ));
     for &n_draws in &[256u64, 4_096, 16_000, 64_000, 256_000, 1_024_000] {
         let t_cpu = std::time::Instant::now();
-        let _ = evaluate_closing_call_cpu_mc(
+        let cpu_b = evaluate_closing_call_cpu_mc(
             &spot8,
             asjh,
             &sc8,
@@ -2007,10 +2144,16 @@ fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
         )
         .unwrap();
         let cpu_ms = t_cpu.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(cpu_b.samples, n_draws);
 
         let t_gpu = std::time::Instant::now();
-        let _ = prep8.run(n_draws, 999, &mut pc8, &mut pf8, &never_stop);
+        let metal::MetalRunOutcome::Done(gpu_b) =
+            prep8.run(n_draws, 999, &mut pc8, &mut pf8, &never_stop)
+        else {
+            panic!("Metal benchmark failed at n_draws={n_draws}");
+        };
         let gpu_ms = t_gpu.elapsed().as_secs_f64() * 1e3;
+        assert_eq!(gpu_b.samples, n_draws);
         eprintln!(
             "METAL_BENCH N=8 samples={n_draws:9}: cpu={cpu_ms:8.2}ms metal={gpu_ms:7.2}ms speedup={:.2}x",
             cpu_ms / gpu_ms.max(1e-6)
@@ -2094,14 +2237,14 @@ fn focused_a7s_53o_nearzero_and_stop_cancellation() {
         ("N=6 KJo #128", 6, &[0, 0, 1, 1, 2, 1, 2], 128, None),
     ];
 
-    for &(label, n_live, path, cls, want_pos) in focus_cases {
+    for &(label, n_live, path, cls, _want_pos) in focus_cases {
         let mut s = build_path_locked(n_live, path);
         s.set_closing_focus(Some((path, Some(cls)))).unwrap();
         assert!(s.focus_ancestors_all_fixed());
 
         let t0 = std::time::Instant::now();
         for _ in 0..24 {
-            s.iterate();
+            assert!(s.try_iterate(), "{label}: iter failed");
         }
         let t24 = t0.elapsed().as_secs_f64();
         let v24 = s.node_view(path).unwrap();
@@ -2110,17 +2253,25 @@ fn focused_a7s_53o_nearzero_and_stop_cancellation() {
         let p24 = v24.strategy.as_ref().unwrap()[ci * NUM_CLASSES + cls];
 
         for _ in 24..96 {
-            s.iterate();
+            assert!(s.try_iterate(), "{label}: iter failed");
         }
         let t96 = t0.elapsed().as_secs_f64();
         let v96 = s.node_view(path).unwrap();
         let p96 = v96.strategy.as_ref().unwrap()[ci * NUM_CLASSES + cls];
+        // Read solver-trained cache values BEFORE calling `action_values()`.
+        let (target_node, _) = s.walk(path).unwrap();
+        let (dcfr_diff, s_ci) = {
+            let guard = s.closing_cache.lock().unwrap();
+            let entry = &guard[&target_node];
+            let d = (entry.call_bb[cls].unwrap() - entry.fold_bb[cls].unwrap()) as f64 / scale;
+            let ci_val = entry.diff_ci95[cls].unwrap() as f64;
+            (d, ci_val)
+        };
         let av = s.action_values(path).unwrap();
         let diff = (av[ci * NUM_CLASSES + cls].unwrap() - av[fi * NUM_CLASSES + cls].unwrap())
             as f64
             / scale;
-        let (target_node, _) = s.walk(path).unwrap();
-        let s_ci = s.closing_cache.lock().unwrap()[&target_node].diff_ci95[cls].unwrap() as f64;
+        assert!((diff - dcfr_diff).abs() < 1e-4);
         eprintln!(
             "FOCUSED_CHECK {label}: diff={diff:+.3}+/-{s_ci:.2} p24={p24:.6} p96={p96:.6} t24={t24:.3}s t96={t96:.3}s"
         );
@@ -2128,18 +2279,25 @@ fn focused_a7s_53o_nearzero_and_stop_cancellation() {
         assert!(t96 < 15.0, "{label} hung or too slow: {t96:.2}s");
         #[cfg(target_os = "macos")]
         if metal::is_available() {
-            if let Some(ref_ev) = want_pos {
+            if let Some(ref_ev) = _want_pos {
                 assert_eq!(
                     diff > 0.0,
                     ref_ev > 0.0,
                     "{label}: expected positive sign, got {diff:+.3} ± {s_ci:.2}"
                 );
                 assert!(p24 > 0.99 && p96 > 0.999, "{label}: p24={p24} p96={p96}");
+                if ref_ev.abs() < 2.0 {
+                    // Confirm stepped refinement actually escalated to deep 64M budget (not stopped early at ±4.0).
+                    assert!(
+                        s_ci < 0.70,
+                        "{label}: expected tight 64M CI < 0.70, got {s_ci:.3}"
+                    );
+                }
             }
         }
     }
 
-    // Stop flag cancellation mid-refinement: try_iterate returns false, action_values returns Err.
+    // Stop flag cancellation: both pre-set flag AND mid-refinement cancellation inside stepped loop!
     let path6: &[usize] = &[0, 0, 1, 1, 2, 1, 2];
     let mut s_stop = build_path_locked(6, path6);
     s_stop.set_closing_focus(Some((path6, Some(161)))).unwrap();
@@ -2147,6 +2305,40 @@ fn focused_a7s_53o_nearzero_and_stop_cancellation() {
     s_stop.set_stop_flag(Some(flag));
     assert!(!s_stop.try_iterate());
     assert!(s_stop.action_values(path6).is_err());
+    assert_eq!(s_stop.closing_cache.lock().unwrap().len(), 0);
+
+    // Mid-refinement stop check: fire stop after stage 0 starts (poll #5 inside stepped refinement).
+    s_stop.set_stop_flag(None);
+    let (node6, reaches6) = s_stop.walk(path6).unwrap();
+    let info6 = inspect_closing_allin(&s_stop, node6).unwrap();
+    let spot6 = build_spot_from_solver(&s_stop, node6, &info6, &reaches6).unwrap();
+    let sc6 = settle_showdown_pots(&spot6.antes, &spot6.call_invested, spot6.call_live).unwrap();
+    let sf6 = settle_showdown_pots(&spot6.antes, &spot6.fold_invested, spot6.fold_live).unwrap();
+    let mut pc6 = BranchPricer::new(&spot6.start_stacks, &sc6, &spot6.icm, spot6.hero).unwrap();
+    let mut pf6 = BranchPricer::new(&spot6.start_stacks, &sf6, &spot6.icm, spot6.hero).unwrap();
+    let (sc_val, eq_val) = icm_scale_and_start_equity(&spot6.start_stacks, &spot6.icm);
+    let polls = std::sync::atomic::AtomicUsize::new(0);
+    let mid_stop = || polls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 4;
+    let res_mid = refine_boundary_class_stepped(
+        &spot6,
+        canonical_combo(161),
+        &sc6,
+        &sf6,
+        &mut pc6,
+        &mut pf6,
+        sc_val,
+        eq_val[spot6.hero],
+        0x7a11_4801,
+        &mid_stop,
+    );
+    assert!(
+        res_mid.is_err(),
+        "mid-refinement stop must abort and return Err"
+    );
+    assert!(
+        polls.load(std::sync::atomic::Ordering::Relaxed) >= 5,
+        "stop_check must actually be polled inside the refinement loop"
+    );
 }
 
 #[test]
@@ -2259,7 +2451,7 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
     for (ci_idx, &cp) in checkpoints.iter().enumerate() {
         let t_p = std::time::Instant::now();
         while cur_iter < cp {
-            s_pruned.iterate();
+            assert!(s_pruned.try_iterate(), "pruned iter failed at cp={cp}");
             cur_iter += 1;
         }
         t_p_acc += t_p.elapsed().as_secs_f64();
@@ -2267,7 +2459,7 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
 
         let t_i = std::time::Instant::now();
         while s_iso.iteration < cp {
-            s_iso.iterate();
+            assert!(s_iso.try_iterate(), "iso iter failed at cp={cp}");
         }
         t_i_acc += t_i.elapsed().as_secs_f64();
         iso_times[ci_idx] = t_i_acc;
@@ -2304,8 +2496,13 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
         iso_times[0], iso_times[1], iso_times[2], iso_times[3],
     );
     assert!(
-        pruned_times[3] < 3.0,
-        "pruned 96-iter N=8 AJo too slow: {:.3}s",
+        pruned_times[3] - pruned_times[0] < 1.0,
+        "pruned iters 2..96 on N=8 AJo too slow: {:.3}s",
+        pruned_times[3] - pruned_times[0]
+    );
+    assert!(
+        pruned_times[3] < 15.0,
+        "pruned 96-iter N=8 AJo too slow under load: {:.3}s",
         pruned_times[3]
     );
 
@@ -2484,7 +2681,7 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
     //     and true when all strict ancestors are `point_lock`ed.
     let mut s_rnr = PreflopSolver::new(cfg3.clone(), eq.clone()).unwrap();
     for _ in 0..10 {
-        s_rnr.iterate();
+        assert!(s_rnr.try_iterate());
     }
     let stats_tag = super::super::archetypes()
         .into_iter()
@@ -2502,7 +2699,7 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
         .unwrap();
     let mut s_rnr_ref = PreflopSolver::new(cfg3.clone(), eq.clone()).unwrap();
     for _ in 0..10 {
-        s_rnr_ref.iterate();
+        assert!(s_rnr_ref.try_iterate());
     }
     let prof_sb_ref = s_rnr_ref.generate_profile(1, &stats_tag, "TAG").unwrap().0;
     s_rnr_ref
@@ -2519,8 +2716,8 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
     s_rnr_ref.closing_focus_path.clear();
 
     for _ in 0..6 {
-        s_rnr.iterate();
-        s_rnr_ref.iterate();
+        assert!(s_rnr.try_iterate());
+        assert!(s_rnr_ref.try_iterate());
     }
     assert_eq!(s_rnr.gaps_and_evs(), s_rnr_ref.gaps_and_evs());
     let (n_target3, _) = s_rnr.walk(path3).unwrap();
@@ -2529,8 +2726,83 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
         s_rnr_ref.average_strategy(n_target3)
     );
 
-    // --- 3. `gaps_and_evs()` and `action_values` on a non-target node with `closing_focus` set ---
+    // 2d. RNR with ALL strict ancestors `point_lock`ed activates focus pruning,
+    //     matches unpruned RNR bit-for-bit at the target node, and does NOT decay off-path nodes!
+    let sb_lock_pol = BucketPolicy {
+        raise_multiples: vec![],
+        raise_sizes: vec![],
+        call: m_sb.clone(),
+        raise: m_zero.clone(),
+        jam: m_zero.clone(),
+        raise_size: "max".into(),
+    };
+    s_rnr
+        .lock_point(&[], Some(jam_policy(m_early.clone())))
+        .unwrap();
+    s_rnr.lock_point(&[j0], Some(sb_lock_pol.clone())).unwrap();
+    s_rnr_ref
+        .lock_point(&[], Some(jam_policy(m_early.clone())))
+        .unwrap();
+    s_rnr_ref.lock_point(&[j0], Some(sb_lock_pol)).unwrap();
+    s_rnr
+        .set_closing_focus(Some((path3, Some(cls_kqs))))
+        .unwrap();
+    s_rnr_ref
+        .set_closing_focus(Some((path3, Some(cls_kqs))))
+        .unwrap();
+    s_rnr_ref.closing_focus_path.clear();
+    let f0 = s_rnr
+        .node_view(&[])
+        .unwrap()
+        .actions
+        .iter()
+        .position(|a| a.kind == "fold")
+        .unwrap();
+    let (off_node, _) = s_rnr.walk(&[f0]).unwrap();
+    let off_before = s_rnr.average_strategy(off_node);
+    for _ in 0..6 {
+        assert!(s_rnr.try_iterate());
+        assert!(s_rnr_ref.try_iterate());
+    }
+    assert_eq!(
+        s_rnr.average_strategy(n_target3),
+        s_rnr_ref.average_strategy(n_target3),
+        "RNR pruned vs unpruned target node mismatch"
+    );
+    assert_eq!(
+        s_rnr.average_strategy(off_node),
+        off_before,
+        "RNR focus pruning must not decay skipped off-path strategies"
+    );
+
+    // 2e. Focusing a non-closing / terminal node must NOT activate off-path pruning or halt training!
+    let mut s_nonclosing = PreflopSolver::new(cfg3.clone(), eq.clone()).unwrap();
+    s_nonclosing
+        .lock_point(&[], Some(jam_policy(m_early.clone())))
+        .unwrap();
+    s_nonclosing.set_closing_focus(Some((&[f0], None))).unwrap();
+    assert!(
+        !s_nonclosing.focus_ancestors_all_fixed(),
+        "non-closing focus must never enable off-path pruning"
+    );
+    let (sb_after_jam, _) = s_nonclosing.walk(&[j0]).unwrap();
+    let sb_before = s_nonclosing.average_strategy(sb_after_jam);
+    for _ in 0..6 {
+        assert!(s_nonclosing.try_iterate());
+    }
+    assert_ne!(
+        s_nonclosing.average_strategy(sb_after_jam),
+        sb_before,
+        "non-closing focus must keep training the rest of the tree"
+    );
+
+    // --- 3. `gaps_and_evs()`, `action_values` on non-target nodes, and no off-path decay ---
     let mut s_chk = PreflopSolver::new(cfg3, eq).unwrap();
+    // Pre-train 10 iterations so off-path nodes have non-uniform learned strategies.
+    for _ in 0..10 {
+        assert!(s_chk.try_iterate());
+    }
+    let off_trained = s_chk.average_strategy(off_node);
     s_chk.lock_point(&[], Some(jam_policy(m_early))).unwrap();
     s_chk
         .lock_point(
@@ -2549,9 +2821,14 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
         .set_closing_focus(Some((path3, Some(cls_kqs))))
         .unwrap();
     assert!(s_chk.focus_ancestors_all_fixed());
-    for _ in 0..8 {
-        s_chk.iterate();
+    for _ in 0..40 {
+        assert!(s_chk.try_iterate());
     }
+    assert_eq!(
+        s_chk.average_strategy(off_node),
+        off_trained,
+        "focused DCFR iterations must not discount/decay skipped off-path strategies"
+    );
     let (g_foc, e_foc) = s_chk.gaps_and_evs();
     let av_root_foc = s_chk.action_values(&[]).unwrap();
     let av_sb_foc = s_chk.action_values(&[j0]).unwrap();

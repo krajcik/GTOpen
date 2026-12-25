@@ -872,23 +872,53 @@ impl PreflopSolver {
         let sd = ((t / (t + 1.0)).powf(DCFR_GAMMA)) as f32;
         // SAFETY: no traversal running; &mut self
         unsafe {
-            for r in self.regrets.slice_mut().iter_mut() {
-                *r *= if *r > 0.0 { pos } else { neg };
-            }
-            let ss = self.strat_sum.slice_mut();
-            for nd in &self.nodes {
-                if nd.kind == KIND_ACTION && !self.seat_frozen[nd.actor as usize] {
+            if focus_prune {
+                let focus_nodes = self.subtree_action_nodes(focus_root.unwrap());
+                let regs = self.regrets.slice_mut();
+                let ss = self.strat_sum.slice_mut();
+                let f_regs = f.regrets.slice_mut();
+                let f_ss = f.strat.slice_mut();
+                for u in focus_nodes {
+                    let nd = &self.nodes[u];
                     let len = nd.actions.len() * NUM_CLASSES;
-                    ss[nd.data_off..nd.data_off + len]
-                        .iter_mut()
-                        .for_each(|s| *s *= sd);
+                    for r in &mut regs[nd.data_off..nd.data_off + len] {
+                        *r *= if *r > 0.0 { pos } else { neg };
+                    }
+                    if !self.seat_frozen[nd.actor as usize] {
+                        for s in &mut ss[nd.data_off..nd.data_off + len] {
+                            *s *= sd;
+                        }
+                    }
+                    let fo = f.off[u];
+                    if fo != u32::MAX {
+                        let o = fo as usize;
+                        for r in &mut f_regs[o..o + len] {
+                            *r *= if *r > 0.0 { pos } else { neg };
+                        }
+                        for s in &mut f_ss[o..o + len] {
+                            *s *= sd;
+                        }
+                    }
                 }
-            }
-            for r in f.regrets.slice_mut().iter_mut() {
-                *r *= if *r > 0.0 { pos } else { neg };
-            }
-            for s in f.strat.slice_mut().iter_mut() {
-                *s *= sd;
+            } else {
+                for r in self.regrets.slice_mut().iter_mut() {
+                    *r *= if *r > 0.0 { pos } else { neg };
+                }
+                let ss = self.strat_sum.slice_mut();
+                for nd in &self.nodes {
+                    if nd.kind == KIND_ACTION && !self.seat_frozen[nd.actor as usize] {
+                        let len = nd.actions.len() * NUM_CLASSES;
+                        ss[nd.data_off..nd.data_off + len]
+                            .iter_mut()
+                            .for_each(|s| *s *= sd);
+                    }
+                }
+                for r in f.regrets.slice_mut().iter_mut() {
+                    *r *= if *r > 0.0 { pos } else { neg };
+                }
+                for s in f.strat.slice_mut().iter_mut() {
+                    *s *= sd;
+                }
             }
         }
         self.pf_free = Some(f);

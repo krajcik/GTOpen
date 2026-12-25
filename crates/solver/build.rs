@@ -2,6 +2,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
@@ -13,8 +14,20 @@ fn main() {
     println!("cargo:rerun-if-changed={shader}");
 
     let obj = out.join("joint_allin_metal.o");
-    let status = Command::new("xcrun")
-        .args(["clang", "-O3", "-fobjc-arc", "-c", bridge, "-o"])
+    let mut cmd = Command::new("xcrun");
+    cmd.args(["clang", "-O3", "-fobjc-arc"]);
+    if let Ok(target_arch) = env::var("CARGO_CFG_TARGET_ARCH") {
+        let clang_arch = match target_arch.as_str() {
+            "aarch64" => Some("arm64"),
+            "x86_64" => Some("x86_64"),
+            _ => None,
+        };
+        if let Some(arch) = clang_arch {
+            cmd.args(["-arch", arch]);
+        }
+    }
+    let status = cmd
+        .args(["-c", bridge, "-o"])
         .arg(&obj)
         .status()
         .expect("macOS Command Line Tools (xcrun clang) required to build Metal bridge");
