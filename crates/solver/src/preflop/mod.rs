@@ -14,9 +14,11 @@
 
 pub mod equity;
 pub mod icm;
+pub mod joint_allin;
 pub mod multiway;
 pub mod three_way;
 pub use icm::{Bounties, FieldGroup, IcmConfig, IcmSummary};
+pub use joint_allin::{ClosingCallSpot, FixedHandsResult, JointAllInOptions, JointClosingCall};
 pub mod contextual;
 pub mod dataset;
 pub mod deal;
@@ -5556,6 +5558,9 @@ impl PreflopSolver {
         let nd = &self.nodes[node];
         if nd.kind != KIND_ACTION {
             return Err("no decision at the end of this line".into());
+        }
+        if let Some(joint) = joint_allin::action_values_for_closing_allin(self, node, &reaches) {
+            return Ok(joint);
         }
         let p = nd.actor as usize;
         // the reach mass of the other seats each class's value is scaled by
