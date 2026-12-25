@@ -277,19 +277,6 @@ impl PreflopSolver {
     /// One learning pass for traverser `tp` (the hero, or n + j for slot j's
     /// free type): `traverse` mode 0 with the type split.
     #[allow(clippy::too_many_arguments)]
-    fn traverse_rnr(
-        &self,
-        f: &PfFree,
-        node: usize,
-        tp: usize,
-        reaches: &mut [Vec<f32>],
-        mix: &[f32],
-        depth: u32,
-    ) -> Vec<f32> {
-        self.traverse_rnr_inner(f, node, tp, reaches, mix, depth, true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn traverse_rnr_inner(
         &self,
         f: &PfFree,
@@ -299,17 +286,17 @@ impl PreflopSolver {
         mix: &[f32],
         depth: u32,
         ancestors_fixed: bool,
-    ) -> Vec<f32> {
+    ) -> Option<Vec<f32>> {
         let ps = self.seat_of(f, tp);
         let nd = &self.nodes[node];
         if nd.kind != KIND_ACTION {
             let mut out = vec![0f32; NUM_CLASSES];
             let mixed = self.mixed_reaches(f, ps, reaches, mix);
             self.terminal_value(node, ps, &mixed, &mut out);
-            return out;
+            return Some(out);
         }
         if depth < PAR_DEPTH && self.stop_requested() {
-            return vec![0f32; NUM_CLASSES];
+            return None;
         }
         let (actor, na, data_off, cs) = (
             nd.actor as usize,
@@ -359,14 +346,16 @@ impl PreflopSolver {
             .collect();
         let free_ix = slot.map(|j| self.n + j);
         let (base_read, base_free) = (reaches[actor].clone(), free_ix.map(|k| reaches[k].clone()));
+        let point_locked = self.point_locks.contains_key(&(node as u32));
         let next_fixed = ancestors_fixed
-            && (forced.is_some() || self.seat_frozen[actor])
-            && slot.is_none_or(|j| mix[j] >= 1.0 - 1e-6);
+            && (point_locked
+                || ((forced.is_some() || self.seat_frozen[actor])
+                    && slot.is_none_or(|j| mix[j] >= 1.0 - 1e-6)));
         let vals: Vec<Vec<f32>> = if actor == ps && na == 2 {
             let mixed = self.mixed_reaches(f, ps, reaches, mix);
             match super::joint_allin::closing_allin_cfv(self, node, &mixed, ancestors_fixed) {
                 Ok(Some(joint_vals)) => joint_vals,
-                Err(_) => return vec![0f32; NUM_CLASSES],
+                Err(_) => return None,
                 Ok(None) => self.traverse_rnr_children(
                     f,
                     cs,
@@ -383,7 +372,7 @@ impl PreflopSolver {
                     mix,
                     depth,
                     next_fixed,
-                ),
+                )?,
             }
         } else {
             self.traverse_rnr_children(
@@ -402,7 +391,7 @@ impl PreflopSolver {
                 mix,
                 depth,
                 next_fixed,
-            )
+            )?
         };
         let mut out = vec![0f32; NUM_CLASSES];
         if actor != ps {
@@ -411,7 +400,7 @@ impl PreflopSolver {
                     out[h] += v[h];
                 }
             }
-            return out;
+            return Some(out);
         }
         for h in 0..NUM_CLASSES {
             out[h] = (0..na).map(|a| own[a * NUM_CLASSES + h] * vals[a][h]).sum();
@@ -437,7 +426,7 @@ impl PreflopSolver {
                 }
             }
         }
-        out
+        Some(out)
     }
 
     /// Average-strategy (`.1`) and best-response (`.0`) values for traverser
@@ -462,7 +451,7 @@ impl PreflopSolver {
         mix: &[f32],
         depth: u32,
         next_fixed: bool,
-    ) -> Vec<Vec<f32>> {
+    ) -> Option<Vec<Vec<f32>>> {
         let scale = |r: &mut [Vec<f32>], a: usize| {
             scale_types(
                 r,
@@ -479,7 +468,7 @@ impl PreflopSolver {
                 .into_par_iter()
                 .map(|a| {
                     if skipped[a] {
-                        return vec![0f32; NUM_CLASSES];
+                        return Some(vec![0f32; NUM_CLASSES]);
                     }
                     let mut r = base.to_vec();
                     scale(&mut r, a);
@@ -502,7 +491,7 @@ impl PreflopSolver {
                     continue;
                 }
                 scale(reaches, a);
-                vals.push(self.traverse_rnr_inner(
+                match self.traverse_rnr_inner(
                     f,
                     self.children[cs + a] as usize,
                     tp,
@@ -510,13 +499,22 @@ impl PreflopSolver {
                     mix,
                     depth + 1,
                     next_fixed,
-                ));
+                ) {
+                    Some(v) => vals.push(v),
+                    None => {
+                        reaches[actor].copy_from_slice(base_read);
+                        if let (Some(k), Some(b)) = (free_ix, base_free) {
+                            reaches[k].copy_from_slice(b);
+                        }
+                        return None;
+                    }
+                }
             }
             reaches[actor].copy_from_slice(base_read);
             if let (Some(k), Some(b)) = (free_ix, base_free) {
                 reaches[k].copy_from_slice(b);
             }
-            vals
+            Some(vals)
         }
     }
 
@@ -597,9 +595,11 @@ impl PreflopSolver {
             .collect();
         let (base_read, base_free) = (reaches[actor].clone(), free_ix.map(|k| reaches[k].clone()));
         let zero = || (vec![0f32; NUM_CLASSES], vec![0f32; NUM_CLASSES]);
+        let point_locked = self.point_locks.contains_key(&(node as u32));
         let next_fixed = ancestors_fixed
-            && (forced.is_some() || self.seat_frozen[actor])
-            && slot.is_none_or(|j| mix[j] >= 1.0 - 1e-6);
+            && (point_locked
+                || ((forced.is_some() || self.seat_frozen[actor])
+                    && slot.is_none_or(|j| mix[j] >= 1.0 - 1e-6)));
         let vals: Vec<(Vec<f32>, Vec<f32>)> = if actor == ps && na == 2 {
             let mixed = self.mixed_reaches(f, ps, reaches, mix);
             match super::joint_allin::closing_allin_cfv(self, node, &mixed, ancestors_fixed) {
@@ -782,7 +782,13 @@ impl PreflopSolver {
                 return false;
             }
             let mut reaches = self.rnr_root_reaches(&f);
-            self.traverse_rnr(&f, 0, tp, &mut reaches, mix, 0);
+            if self
+                .traverse_rnr_inner(&f, 0, tp, &mut reaches, mix, 0, true)
+                .is_none()
+            {
+                self.pf_free = Some(f);
+                return false;
+            }
         }
         if self.stop_requested() {
             self.pf_free = Some(f);

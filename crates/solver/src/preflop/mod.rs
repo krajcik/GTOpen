@@ -2756,6 +2756,7 @@ impl PreflopSolver {
         depth: u32,
     ) -> Vec<f32> {
         self.traverse_inner(node, p, reaches, mode, depth, true)
+            .unwrap_or_else(|| vec![0f32; NUM_CLASSES])
     }
 
     fn traverse_inner(
@@ -2766,19 +2767,18 @@ impl PreflopSolver {
         mode: u8,
         depth: u32,
         ancestors_fixed: bool,
-    ) -> Vec<f32> {
+    ) -> Option<Vec<f32>> {
         let kind = self.nodes[node].kind;
         if kind != KIND_ACTION {
             let mut out = vec![0f32; NUM_CLASSES];
             self.terminal_value(node, p, reaches, &mut out);
-            return out;
+            return Some(out);
         }
         // Stop check at the fan-out depths only (an atomic load per task,
-        // never per node). Returning zeros here is harmless because every
-        // ancestor re-checks the flag before writing its regrets, so a pass
-        // that observed a stop writes nothing above the abort point.
+        // never per node). Returning None aborts the pass cleanly so no
+        // ancestor writes regrets or strat_sum from an interrupted branch.
         if depth < PAR_DEPTH && self.stop_requested() {
-            return vec![0f32; NUM_CLASSES];
+            return None;
         }
         let (actor, na, data_off, child_start) = {
             let nd = &self.nodes[node];
@@ -2838,7 +2838,7 @@ impl PreflopSolver {
         let vals: Vec<Vec<f32>> = if actor == p && na == 2 {
             match joint_allin::closing_allin_cfv(self, node, reaches, ancestors_fixed) {
                 Ok(Some(joint_vals)) => joint_vals,
-                Err(_) => return vec![0f32; NUM_CLASSES],
+                Err(_) => return None,
                 Ok(None) => self.traverse_children(
                     child_start,
                     na,
@@ -2850,7 +2850,7 @@ impl PreflopSolver {
                     mode,
                     depth,
                     next_fixed,
-                ),
+                )?,
             }
         } else {
             self.traverse_children(
@@ -2864,7 +2864,7 @@ impl PreflopSolver {
                 mode,
                 depth,
                 next_fixed,
-            )
+            )?
         };
 
         if actor == p {
@@ -2877,7 +2877,7 @@ impl PreflopSolver {
                     }
                     out[h] = best;
                 }
-                return out;
+                return Some(out);
             }
             for h in 0..NUM_CLASSES {
                 let mut v = 0f32;
@@ -2905,7 +2905,7 @@ impl PreflopSolver {
                     }
                 }
             }
-            out
+            Some(out)
         } else {
             let mut out = vec![0f32; NUM_CLASSES];
             for v in &vals {
@@ -2913,7 +2913,7 @@ impl PreflopSolver {
                     out[h] += v[h];
                 }
             }
-            out
+            Some(out)
         }
     }
 
@@ -2930,14 +2930,14 @@ impl PreflopSolver {
         mode: u8,
         depth: u32,
         next_fixed: bool,
-    ) -> Vec<Vec<f32>> {
+    ) -> Option<Vec<Vec<f32>>> {
         if depth < PAR_DEPTH && na > 1 {
             let base: &[Vec<f32>] = reaches;
             (0..na)
                 .into_par_iter()
                 .map(|a| {
                     if skipped[a] {
-                        return vec![0f32; NUM_CLASSES];
+                        return Some(vec![0f32; NUM_CLASSES]);
                     }
                     let mut r: Vec<Vec<f32>> = base.to_vec();
                     for h in 0..NUM_CLASSES {
@@ -2959,10 +2959,16 @@ impl PreflopSolver {
                     reaches[scaled][h] = saved[h] * sigma[a * NUM_CLASSES + h];
                 }
                 let child = self.children[child_start + a] as usize;
-                vals.push(self.traverse_inner(child, p, reaches, mode, depth + 1, next_fixed));
+                match self.traverse_inner(child, p, reaches, mode, depth + 1, next_fixed) {
+                    Some(v) => vals.push(v),
+                    None => {
+                        reaches[scaled].copy_from_slice(&saved);
+                        return None;
+                    }
+                }
             }
             reaches[scaled].copy_from_slice(&saved);
-            vals
+            Some(vals)
         }
     }
 
@@ -3025,7 +3031,12 @@ impl PreflopSolver {
                 return false;
             }
             let mut reaches = self.root_reaches();
-            self.traverse(0, p, &mut reaches, 0, 0);
+            if self
+                .traverse_inner(0, p, &mut reaches, 0, 0, true)
+                .is_none()
+            {
+                return false;
+            }
         }
         if self.stop_requested() {
             return false;
@@ -5730,12 +5741,26 @@ impl PreflopSolver {
             mass = [plain; NUM_CLASSES];
         }
         let br_mode = if self.constrained_br(p) { 3 } else { 2 };
+        let mut path_fixed = true;
+        let mut cur = 0usize;
+        for &a in path {
+            let cnd = &self.nodes[cur];
+            let c_actor = cnd.actor as usize;
+            if self.forced_sigma(cur).is_none() && !self.seat_frozen[c_actor] {
+                path_fixed = false;
+                break;
+            }
+            cur = self.child(cur, a);
+        }
+        if path_fixed && self.forced_sigma(node).is_none() && !self.seat_frozen[p] {
+            path_fixed = false;
+        }
         let na = nd.actions.len();
         let mut out = Vec::with_capacity(na * NUM_CLASSES);
         for a in 0..na {
             let mut r = reaches.clone();
             let values = self
-                .traverse_checkpoint(
+                .traverse_checkpoint_inner(
                     self.child(node, a),
                     p,
                     &mut r,
@@ -5745,6 +5770,7 @@ impl PreflopSolver {
                         avg: false,
                     },
                     0,
+                    path_fixed,
                 )
                 .ok_or("stopped before the values were worked out")?
                 .br

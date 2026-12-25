@@ -1124,7 +1124,11 @@ fn clockwise_bust_order_and_round1_review_regressions() {
         "AA vs AA+AA must be impossible (None)"
     );
 
-    // Mutate SB by 1e-5 on KK (support change < 1e-4): cache must NOT reuse stale None!
+    // Mutate SB by 1e-5 on KK (support change < 1e-4): cache must NOT reuse stale None,
+    // even when focus_class targets KK instead of AA (bugs+impl-5).
+    s_rare
+        .set_closing_focus(Some((&[j0, j1], Some(cls_kk))))
+        .unwrap();
     s_rare
         .lock_point(
             &[j0],
@@ -1142,7 +1146,7 @@ fn clockwise_bust_order_and_round1_review_regressions() {
     assert!(
         av_rare[fi_r * NUM_CLASSES + cls_aa].is_some()
             && av_rare[ci_r * NUM_CLASSES + cls_aa].is_some(),
-        "rare compatible AA class must not return false None after 1e-5 support change"
+        "rare compatible AA class must not return false None after 1e-5 support change or off-focus class"
     );
 
     // 8. set_closing_focus contract + open-tree speed gate:

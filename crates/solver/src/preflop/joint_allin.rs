@@ -2032,9 +2032,6 @@ fn finalize_bb_values(
                 None => boundary.iter().take(6).map(|&(_, h)| h).collect(),
             };
             for h in missing {
-                if focus_class.is_some_and(|fc| fc != h) {
-                    continue;
-                }
                 let (h1, h2) = canonical_combo(h);
                 if has_compatible_deal(
                     &spot.opponent_ranges,
@@ -2140,9 +2137,6 @@ fn finalize_bb_values(
             }
             // Explicitly check unobserved classes so rare compatible hands never return false None.
             for h in missing {
-                if focus_class.is_some_and(|fc| fc != h) {
-                    continue;
-                }
                 if s.stop_requested() {
                     return Err("stopped before the values were worked out".into());
                 }
@@ -2239,27 +2233,42 @@ pub(super) fn closing_allin_cfv(
         return Ok(None);
     };
 
-    // Inspect existing cache: exact reuse requires exact distribution match
-    // and sufficient refinement scope (`None` covers any class; `Some(fc)` covers only `fc`).
-    let (exact_hit, prev_anchor, prev_stats, anchor_l1, step_l1) = {
+    let all_opps_static = ancestors_fixed || opp_seats.iter().all(|&q| s.seat_static(q));
+
+    // Inspect existing cache: exact reuse checks `stats_anchor` (the exact distribution
+    // on which the refined EVs were computed). During adaptive training (non-static opps),
+    // tiny jitter <= 1e-4 around `stats_anchor` reuses the refined entry without re-running
+    // full refinement every iteration and without mutating `stats_anchor`.
+    let (exact_hit, prev_anchor, prev_stats, prev_exact_refined, anchor_l1, step_l1) = {
         let guard = s.closing_cache.lock().unwrap();
         if let Some(entry) = guard.get(&node) {
             let scope_ok = entry.refined_class.is_none() || entry.refined_class == focus_class;
-            if entry.exact_refined && scope_ok && entry.last_opp_dists == opp_dists {
-                (Some((entry.fold_bb, entry.call_bb)), None, None, 0.0, 0.0)
+            let a_l1 = dist_l1_same_support(&entry.stats_anchor, &opp_dists);
+            let exact_match = entry.exact_refined
+                && scope_ok
+                && (entry.stats_anchor == opp_dists || (!all_opps_static && a_l1 <= 1e-4));
+            if exact_match {
+                (
+                    Some((entry.fold_bb, entry.call_bb)),
+                    None,
+                    None,
+                    true,
+                    0.0,
+                    0.0,
+                )
             } else {
-                let a_l1 = dist_l1_same_support(&entry.stats_anchor, &opp_dists);
                 let s_l1 = dist_l1_same_support(&entry.last_opp_dists, &opp_dists);
                 (
                     None,
                     Some(entry.stats_anchor.clone()),
                     Some(entry.stats.clone()),
+                    entry.exact_refined,
                     a_l1,
                     s_l1,
                 )
             }
         } else {
-            (None, None, None, f32::INFINITY, f32::INFINITY)
+            (None, None, None, false, f32::INFINITY, f32::INFINITY)
         }
     };
 
@@ -2282,14 +2291,15 @@ pub(super) fn closing_allin_cfv(
             samplers.push(sm);
         }
 
-        let all_opps_static = ancestors_fixed || opp_seats.iter().all(|&q| s.seat_static(q));
         let batch_size = if s.n <= 4 { 512u64 } else { 128u64 };
         let max_accum = if s.n <= 4 { 4_096u64 } else { 2_048u64 };
         let seed_base = 0x7a11_1a01_u64 ^ ((spot.call_live as u64) << 32) ^ (spot.hero as u64);
         let stop_check = || s.stop_requested();
 
         let promote_exact = all_opps_static
-            || (step_l1 <= 1e-4 && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum));
+            || (!prev_exact_refined
+                && step_l1 <= 1e-4
+                && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum));
 
         if promote_exact {
             let stats = run_paired_batch(
@@ -2321,13 +2331,16 @@ pub(super) fn closing_allin_cfv(
             );
             (fb, cb)
         } else if anchor_l1 <= 0.02 && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum) {
-            // Keep cached approximate stats bounded to anchor_l1 <= 0.02, but ALWAYS
-            // advance last_opp_dists so stabilization (step_l1 <= 1e-4) triggers promotion.
+            // Keep cached approximate stats bounded to anchor_l1 <= 0.02, advance
+            // `last_opp_dists` so stabilization triggers promotion, and clear
+            // `exact_refined` because `opp_dists` no longer matches `stats_anchor`.
             let mut guard = s.closing_cache.lock().unwrap();
             let entry = guard
                 .get_mut(&node)
                 .ok_or("closing cache entry disappeared")?;
             entry.last_opp_dists = opp_dists;
+            entry.exact_refined = false;
+            entry.refined_class = None;
             (entry.fold_bb, entry.call_bb)
         } else {
             let (anchor, mut stats) = if anchor_l1 <= 0.02 {
@@ -2454,13 +2467,13 @@ pub(super) fn action_values_for_closing_allin(
         .closing_focus
         .and_then(|(target, cls)| (target == node).then_some(cls).flatten());
 
-    // Reuse an exact-refined cache entry ONLY on bit-identical opponent distributions
-    // and matching refinement scope (never reuse approximate training entries or fuzzy L1 matches).
+    // Reuse an exact-refined cache entry ONLY on bit-identical `stats_anchor`
+    // (the distribution on which those refined EVs were computed) and matching scope.
     {
         let guard = s.closing_cache.lock().unwrap();
         if let Some(entry) = guard.get(&node) {
             let scope_ok = entry.refined_class.is_none() || entry.refined_class == focus_class;
-            if entry.exact_refined && scope_ok && entry.last_opp_dists == opp_dists {
+            if entry.exact_refined && scope_ok && entry.stats_anchor == opp_dists {
                 let mut out = vec![None; 2 * NUM_CLASSES];
                 for h in 0..NUM_CLASSES {
                     out[info.fold_idx * NUM_CLASSES + h] = entry.fold_bb[h];
