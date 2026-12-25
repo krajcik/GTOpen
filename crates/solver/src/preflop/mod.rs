@@ -1063,6 +1063,9 @@ pub struct PreflopSolver {
     /// shared between `iterate()` (DCFR training) and `action_values()`.
     pub(crate) closing_cache:
         std::sync::Mutex<std::collections::HashMap<usize, joint_allin::ClosingNodeCache>>,
+    /// Optional `(node_idx, optional_hero_class)` focus for paired joint all-in
+    /// evaluation during `iterate()` / checkpoint / RNR traversals.
+    pub(crate) closing_focus: Option<(usize, Option<usize>)>,
 }
 
 /// The balanced model's pairwise shares for every class pair: the
@@ -1287,6 +1290,7 @@ impl PreflopSolver {
             leaf3: None,
             balanced_cache: Default::default(),
             closing_cache: Default::default(),
+            closing_focus: None,
         };
         let init = root_state(&s.cfg, n);
         // limits sampled once — reading /proc/meminfo per action node costs
@@ -2414,12 +2418,17 @@ impl PreflopSolver {
             }
         };
         self.point_locks.insert(node as u32, sigma);
+        self.closing_cache.lock().unwrap().clear();
         Ok(())
     }
 
     pub fn unlock_point(&mut self, path: &[usize]) -> Result<bool, String> {
         let (node, _) = self.walk(path)?;
-        Ok(self.point_locks.remove(&(node as u32)).is_some())
+        let removed = self.point_locks.remove(&(node as u32)).is_some();
+        if removed {
+            self.closing_cache.lock().unwrap().clear();
+        }
+        Ok(removed)
     }
 
     pub fn average_strategy(&self, node: usize) -> Vec<f32> {
@@ -2746,6 +2755,18 @@ impl PreflopSolver {
         mode: u8,
         depth: u32,
     ) -> Vec<f32> {
+        self.traverse_inner(node, p, reaches, mode, depth, true)
+    }
+
+    fn traverse_inner(
+        &self,
+        node: usize,
+        p: usize,
+        reaches: &mut [Vec<f32>],
+        mode: u8,
+        depth: u32,
+        ancestors_fixed: bool,
+    ) -> Vec<f32> {
         let kind = self.nodes[node].kind;
         if kind != KIND_ACTION {
             let mut out = vec![0f32; NUM_CLASSES];
@@ -2813,44 +2834,37 @@ impl PreflopSolver {
         // whose reach scales into the children (p at own nodes for the
         // strat-sum weighting; the actor's otherwise)
         let scaled = if actor == p { p } else { actor };
-        let vals: Vec<Vec<f32>> = if let Some(joint_vals) =
-            (mode == 0 && actor == p && updates_here && na == 2)
-                .then(|| joint_allin::closing_allin_cfv(self, node, reaches))
-                .flatten()
-        {
-            joint_vals
-        } else if depth < PAR_DEPTH && na > 1 {
-            let base: &[Vec<f32>] = reaches;
-            (0..na)
-                .into_par_iter()
-                .map(|a| {
-                    if skipped[a] {
-                        return vec![0f32; NUM_CLASSES];
-                    }
-                    let mut r: Vec<Vec<f32>> = base.to_vec();
-                    for h in 0..NUM_CLASSES {
-                        r[scaled][h] = base[scaled][h] * sigma[a * NUM_CLASSES + h];
-                    }
-                    let child = self.children[child_start + a] as usize;
-                    self.traverse(child, p, &mut r, mode, depth + 1)
-                })
-                .collect()
-        } else {
-            let saved = reaches[scaled].clone();
-            let mut vals = Vec::with_capacity(na);
-            for a in 0..na {
-                if skipped[a] {
-                    vals.push(vec![0f32; NUM_CLASSES]);
-                    continue;
-                }
-                for h in 0..NUM_CLASSES {
-                    reaches[scaled][h] = saved[h] * sigma[a * NUM_CLASSES + h];
-                }
-                let child = self.children[child_start + a] as usize;
-                vals.push(self.traverse(child, p, reaches, mode, depth + 1));
+        let next_fixed = ancestors_fixed && (forced.is_some() || frozen);
+        let vals: Vec<Vec<f32>> = if actor == p && na == 2 {
+            match joint_allin::closing_allin_cfv(self, node, reaches, ancestors_fixed) {
+                Ok(Some(joint_vals)) => joint_vals,
+                Err(_) => return vec![0f32; NUM_CLASSES],
+                Ok(None) => self.traverse_children(
+                    child_start,
+                    na,
+                    scaled,
+                    p,
+                    reaches,
+                    &sigma,
+                    &skipped,
+                    mode,
+                    depth,
+                    next_fixed,
+                ),
             }
-            reaches[scaled].copy_from_slice(&saved);
-            vals
+        } else {
+            self.traverse_children(
+                child_start,
+                na,
+                scaled,
+                p,
+                reaches,
+                &sigma,
+                &skipped,
+                mode,
+                depth,
+                next_fixed,
+            )
         };
 
         if actor == p {
@@ -2900,6 +2914,55 @@ impl PreflopSolver {
                 }
             }
             out
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_children(
+        &self,
+        child_start: usize,
+        na: usize,
+        scaled: usize,
+        p: usize,
+        reaches: &mut [Vec<f32>],
+        sigma: &[f32],
+        skipped: &[bool],
+        mode: u8,
+        depth: u32,
+        next_fixed: bool,
+    ) -> Vec<Vec<f32>> {
+        if depth < PAR_DEPTH && na > 1 {
+            let base: &[Vec<f32>] = reaches;
+            (0..na)
+                .into_par_iter()
+                .map(|a| {
+                    if skipped[a] {
+                        return vec![0f32; NUM_CLASSES];
+                    }
+                    let mut r: Vec<Vec<f32>> = base.to_vec();
+                    for h in 0..NUM_CLASSES {
+                        r[scaled][h] = base[scaled][h] * sigma[a * NUM_CLASSES + h];
+                    }
+                    let child = self.children[child_start + a] as usize;
+                    self.traverse_inner(child, p, &mut r, mode, depth + 1, next_fixed)
+                })
+                .collect()
+        } else {
+            let saved = reaches[scaled].clone();
+            let mut vals = Vec::with_capacity(na);
+            for a in 0..na {
+                if skipped[a] {
+                    vals.push(vec![0f32; NUM_CLASSES]);
+                    continue;
+                }
+                for h in 0..NUM_CLASSES {
+                    reaches[scaled][h] = saved[h] * sigma[a * NUM_CLASSES + h];
+                }
+                let child = self.children[child_start + a] as usize;
+                vals.push(self.traverse_inner(child, p, reaches, mode, depth + 1, next_fixed));
+            }
+            reaches[scaled].copy_from_slice(&saved);
+            vals
         }
     }
 
@@ -5367,6 +5430,20 @@ impl PreflopSolver {
         needs: CheckpointNeeds,
         depth: u32,
     ) -> Option<CheckpointValues> {
+        self.traverse_checkpoint_inner(node, p, reaches, br_mode, needs, depth, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_checkpoint_inner(
+        &self,
+        node: usize,
+        p: usize,
+        reaches: &mut [Vec<f32>],
+        br_mode: u8,
+        needs: CheckpointNeeds,
+        depth: u32,
+        ancestors_fixed: bool,
+    ) -> Option<CheckpointValues> {
         if !needs.br && !needs.avg {
             return Some(CheckpointValues::default());
         }
@@ -5418,58 +5495,42 @@ impl PreflopSolver {
             })
             .collect();
 
-        let vals: Vec<CheckpointValues> = if depth < PAR_DEPTH && na > 1 {
-            let base: &[Vec<f32>] = reaches;
-            (0..na)
-                .into_par_iter()
-                .map(|a| {
-                    let want = child_needs[a];
-                    if !want.br && !want.avg {
-                        return Some(CheckpointValues::default());
-                    }
-                    let mut r = base.to_vec();
-                    for h in 0..NUM_CLASSES {
-                        r[actor][h] = base[actor][h] * sigma[a * NUM_CLASSES + h];
-                    }
-                    self.traverse_checkpoint(
-                        self.children[child_start + a] as usize,
-                        p,
-                        &mut r,
-                        br_mode,
-                        want,
-                        depth + 1,
-                    )
-                })
-                .collect::<Option<Vec<_>>>()?
-        } else {
-            let saved = reaches[actor].clone();
-            let mut vals = Vec::with_capacity(na);
-            for a in 0..na {
-                let want = child_needs[a];
-                if !want.br && !want.avg {
-                    vals.push(CheckpointValues::default());
-                    continue;
-                }
-                for h in 0..NUM_CLASSES {
-                    reaches[actor][h] = saved[h] * sigma[a * NUM_CLASSES + h];
-                }
-                match self.traverse_checkpoint(
-                    self.children[child_start + a] as usize,
+        let next_fixed = ancestors_fixed && (has_forced || frozen);
+        let vals: Vec<CheckpointValues> = if actor == p && na == 2 {
+            match joint_allin::closing_allin_cfv(self, node, reaches, ancestors_fixed) {
+                Ok(Some(joint_vals)) => (0..2)
+                    .map(|a| CheckpointValues {
+                        br: child_needs[a].br.then(|| joint_vals[a].clone()),
+                        avg: child_needs[a].avg.then(|| joint_vals[a].clone()),
+                    })
+                    .collect(),
+                Err(_) => return None,
+                Ok(None) => self.traverse_checkpoint_children(
+                    child_start,
+                    na,
+                    actor,
                     p,
                     reaches,
+                    &sigma,
+                    &child_needs,
                     br_mode,
-                    want,
-                    depth + 1,
-                ) {
-                    Some(v) => vals.push(v),
-                    None => {
-                        reaches[actor].copy_from_slice(&saved);
-                        return None;
-                    }
-                }
+                    depth,
+                    next_fixed,
+                )?,
             }
-            reaches[actor].copy_from_slice(&saved);
-            vals
+        } else {
+            self.traverse_checkpoint_children(
+                child_start,
+                na,
+                actor,
+                p,
+                reaches,
+                &sigma,
+                &child_needs,
+                br_mode,
+                depth,
+                next_fixed,
+            )?
         };
         if depth < PAR_DEPTH && self.stop_requested() {
             return None;
@@ -5509,6 +5570,77 @@ impl PreflopSolver {
             br: needs.br.then(|| combine(true)),
             avg: needs.avg.then(|| combine(false)),
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_checkpoint_children(
+        &self,
+        child_start: usize,
+        na: usize,
+        actor: usize,
+        p: usize,
+        reaches: &mut [Vec<f32>],
+        sigma: &[f32],
+        child_needs: &[CheckpointNeeds],
+        br_mode: u8,
+        depth: u32,
+        next_fixed: bool,
+    ) -> Option<Vec<CheckpointValues>> {
+        if depth < PAR_DEPTH && na > 1 {
+            let base: &[Vec<f32>] = reaches;
+            (0..na)
+                .into_par_iter()
+                .map(|a| {
+                    let want = child_needs[a];
+                    if !want.br && !want.avg {
+                        return Some(CheckpointValues::default());
+                    }
+                    let mut r = base.to_vec();
+                    for h in 0..NUM_CLASSES {
+                        r[actor][h] = base[actor][h] * sigma[a * NUM_CLASSES + h];
+                    }
+                    self.traverse_checkpoint_inner(
+                        self.children[child_start + a] as usize,
+                        p,
+                        &mut r,
+                        br_mode,
+                        want,
+                        depth + 1,
+                        next_fixed,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()
+        } else {
+            let saved = reaches[actor].clone();
+            let mut vals = Vec::with_capacity(na);
+            for a in 0..na {
+                let want = child_needs[a];
+                if !want.br && !want.avg {
+                    vals.push(CheckpointValues::default());
+                    continue;
+                }
+                for h in 0..NUM_CLASSES {
+                    reaches[actor][h] = saved[h] * sigma[a * NUM_CLASSES + h];
+                }
+                match self.traverse_checkpoint_inner(
+                    self.children[child_start + a] as usize,
+                    p,
+                    reaches,
+                    br_mode,
+                    want,
+                    depth + 1,
+                    next_fixed,
+                ) {
+                    Some(v) => vals.push(v),
+                    None => {
+                        reaches[actor].copy_from_slice(&saved);
+                        return None;
+                    }
+                }
+            }
+            reaches[actor].copy_from_slice(&saved);
+            Some(vals)
+        }
     }
 
     /// Completed best-response gaps and average EVs, or None when canceled.
@@ -5564,6 +5696,17 @@ impl PreflopSolver {
     /// beside. The difference between two actions of a class is what the
     /// worse one gives up; behind an action the range hardly takes the other
     /// seats' replies are not solved either, so its value is rough.
+    ///
+    /// On closed 3..=8 player non-linear ICM/PKO all-in Fold/Call nodes (zero
+    /// rake/splash), values are computed jointly on one 52-card deck via a
+    /// 40,000-draw paired Monte Carlo ratio estimator plus conditional
+    /// refinement for sign-uncertain boundary classes (`|diff| < 1.5 * ci95`:
+    /// exact `S_4` sweep for 3-way, adaptive `250k` + pooled `1M` (`1.25M` total)
+    /// conditional MC for 4..=8-way). Non-boundary classes and 4..=8 intervals
+    /// still straddling zero retain MC sampling variance; use
+    /// [`Self::joint_closing_call`] or [`Self::joint_closing_call_class`] for
+    /// exact 3-way or custom-budget single-hand evaluation with explicit
+    /// `diff_ci95`.
     pub fn action_values(&self, path: &[usize]) -> Result<Vec<Option<f32>>, String> {
         let (node, reaches) = self.walk(path)?;
         let nd = &self.nodes[node];

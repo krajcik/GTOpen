@@ -1043,7 +1043,9 @@ fn clockwise_bust_order_and_round1_review_regressions() {
     s_stop.set_stop_flag(None);
     assert!(flag.load(Ordering::Relaxed));
 
-    // 7. Rare compatible combo (arch+quality-5): AA vs AA + (AA:0.99999, KK:0.00001) must return Some for AA.
+    // 7. Rare compatible combo (arch+quality-5) + exact support-change cache invalidation:
+    // Start with AA vs AA (AA incompatible -> None), then change SB lock by 1e-5 (< old 1e-4
+    // fuzzy tolerance) to (AA:1.0, KK:1e-5): AA must flip from None to Some.
     let cfg_rare: PreflopConfig = serde_json::from_value(serde_json::json!({
         "positions": ["BTN", "SB", "BB"],
         "stack": 10.0,
@@ -1064,7 +1066,7 @@ fn clockwise_bust_order_and_round1_review_regressions() {
         }
     }))
     .unwrap();
-    let mut s_rare = PreflopSolver::new(cfg_rare, exact_eq()).unwrap();
+    let mut s_rare = PreflopSolver::new(cfg_rare.clone(), exact_eq()).unwrap();
     let cls_aa = class_index(12, 12, false);
     let cls_kk = class_index(11, 11, false);
     let mut m_aa = vec![0.0f32; NUM_CLASSES];
@@ -1079,7 +1081,6 @@ fn clockwise_bust_order_and_round1_review_regressions() {
         .iter()
         .position(|a| a.kind == "jam")
         .unwrap();
-    s_rare.lock_point(&[], Some(jam_policy(m_aa))).unwrap();
     let j1 = s_rare
         .node_view(&[j0])
         .unwrap()
@@ -1087,6 +1088,43 @@ fn clockwise_bust_order_and_round1_review_regressions() {
         .iter()
         .position(|a| a.kind == "call")
         .unwrap();
+    let v_rare = s_rare.node_view(&[j0, j1]).unwrap();
+    let fi_r = v_rare
+        .actions
+        .iter()
+        .position(|a| a.kind == "fold")
+        .unwrap();
+    let ci_r = v_rare
+        .actions
+        .iter()
+        .position(|a| a.kind == "call")
+        .unwrap();
+
+    // First lock both opponents to pure AA: AA is card-blocked for BB -> None.
+    s_rare
+        .lock_point(&[], Some(jam_policy(m_aa.clone())))
+        .unwrap();
+    s_rare
+        .lock_point(
+            &[j0],
+            Some(BucketPolicy {
+                raise_multiples: vec![],
+                raise_sizes: vec![],
+                call: m_aa,
+                raise: vec![0.0; NUM_CLASSES],
+                jam: vec![0.0; NUM_CLASSES],
+                raise_size: "max".into(),
+            }),
+        )
+        .unwrap();
+    let av_blocked = s_rare.action_values(&[j0, j1]).unwrap();
+    assert!(
+        av_blocked[fi_r * NUM_CLASSES + cls_aa].is_none()
+            && av_blocked[ci_r * NUM_CLASSES + cls_aa].is_none(),
+        "AA vs AA+AA must be impossible (None)"
+    );
+
+    // Mutate SB by 1e-5 on KK (support change < 1e-4): cache must NOT reuse stale None!
     s_rare
         .lock_point(
             &[j0],
@@ -1101,20 +1139,440 @@ fn clockwise_bust_order_and_round1_review_regressions() {
         )
         .unwrap();
     let av_rare = s_rare.action_values(&[j0, j1]).unwrap();
-    let v_rare = s_rare.node_view(&[j0, j1]).unwrap();
-    let fi_r = v_rare
-        .actions
-        .iter()
-        .position(|a| a.kind == "fold")
-        .unwrap();
-    let ci_r = v_rare
-        .actions
-        .iter()
-        .position(|a| a.kind == "call")
-        .unwrap();
     assert!(
         av_rare[fi_r * NUM_CLASSES + cls_aa].is_some()
             && av_rare[ci_r * NUM_CLASSES + cls_aa].is_some(),
-        "rare compatible AA class must not return false None"
+        "rare compatible AA class must not return false None after 1e-5 support change"
+    );
+
+    // 8. set_closing_focus contract + open-tree speed gate:
+    // Unlocked 3-seat tree with closing_focus == None does NOT populate closing_cache;
+    // focusing non-closing root also keeps cache empty; focusing closing node populates
+    // ONLY that node; invalid class is rejected.
+    let mut s_open = PreflopSolver::new(cfg_rare, exact_eq()).unwrap();
+    let t0 = std::time::Instant::now();
+    for _ in 0..8 {
+        s_open.iterate();
+    }
+    let open_ms = t0.elapsed().as_millis();
+    assert_eq!(
+        s_open.closing_cache.lock().unwrap().len(),
+        0,
+        "unlocked open tree without closing_focus must not run closing_allin_cfv"
+    );
+    eprintln!("open 3-seat 8 iters without closing_focus: {open_ms} ms");
+
+    s_open.set_closing_focus(Some((&[], None))).unwrap();
+    s_open.iterate();
+    assert_eq!(
+        s_open.closing_cache.lock().unwrap().len(),
+        0,
+        "non-closing focus path must skip all closing leaves"
+    );
+    assert!(s_open
+        .set_closing_focus(Some((&[j0, j1], Some(NUM_CLASSES))))
+        .is_err());
+
+    s_open
+        .set_closing_focus(Some((&[j0, j1], Some(cls_aa))))
+        .unwrap();
+    s_open.iterate();
+    assert_eq!(
+        s_open.closing_cache.lock().unwrap().len(),
+        1,
+        "focused closing node must populate exactly 1 cache entry"
+    );
+    s_open.set_closing_focus(None).unwrap();
+    assert_eq!(s_open.closing_cache.lock().unwrap().len(), 0);
+
+    // 9. Exact paired-moment pooling (combine_paired_mc): must preserve both batches
+    // (no discarding batch 1) and match exact single-pass variance over concatenated samples.
+    let samples_a = [1.5_f64, -3.0, 4.2, 0.8, -1.1, 2.7];
+    let samples_b = [-0.5_f64, 2.1, -4.4, 3.3, 1.0, -2.2, 0.4, 5.1, -1.8, 0.9];
+    let make_res = |xs: &[f64]| -> JointClosingCall {
+        let n = xs.len() as f64;
+        let mean = xs.iter().sum::<f64>() / n;
+        let var = xs.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+        JointClosingCall {
+            fold_ev: 100.0,
+            call_ev: 100.0 + mean,
+            diff_ev: mean,
+            fold_ev_bb: 0.0,
+            call_ev_bb: 0.0,
+            diff_ev_bb: 0.0,
+            bb_per_prize: 1.0,
+            diff_ci95: 1.96 * (var / n).sqrt(),
+            chip_diff_bb: 0.0,
+            main_pot_share: 0.0,
+            any_bounty_prob: 0.0,
+            bounty_without_main_prob: 0.0,
+            mean_call_cash_bounty: 0.0,
+            samples: xs.len() as u64,
+            exact: false,
+            call_pots: vec![],
+            fold_pots: vec![],
+            call_refund: None,
+            fold_refund: None,
+        }
+    };
+    let res_a = make_res(&samples_a);
+    let res_b = make_res(&samples_b);
+    let (pf, pc, pci) = combine_paired_mc(&res_a, &res_b);
+    let all: Vec<f64> = samples_a.iter().chain(&samples_b).copied().collect();
+    let ref_all = make_res(&all);
+    assert!((pf - ref_all.fold_ev).abs() < 1e-12);
+    assert!((pc - ref_all.call_ev).abs() < 1e-12);
+    assert!(((pc - pf) - ref_all.diff_ev).abs() < 1e-12);
+    assert!((pci - ref_all.diff_ci95).abs() < 1e-12);
+}
+
+#[test]
+fn fixed_45_multiway_boundary_set_and_full_tree_speed() {
+    // Reproduces the fixed 45 (N, class) boundary table from wiki/pko-multiway-check.md
+    // on the FULL 8-seat tree with ONLY the 7 path lock_points (previously hung >220s on iter 1).
+    // Runs 24 and 96 DCFR iterations WITHOUT calling action_values beforehand, then checks
+    // cache isolation (len == 1), timing, frequencies, and sign agreement against 10M/40M refs.
+    let eq = Arc::new(EquityTable::standard());
+    let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+        "positions": ["UTG", "UTG1", "LJ", "HJ", "CO", "BTN", "SB", "BB"],
+        "stack": 47.8,
+        "stacks": [6.0, 6.0, 12.0, 12.0, 18.0, 18.0, 24.0, 47.8],
+        "posts": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0],
+        "ante": 0.15,
+        "limp": false,
+        "open_raises": [],
+        "raise_mults": [],
+        "max_raises": 4,
+        "add_allin": true,
+        "allin_threshold": 1.0,
+        "rake_pct": 0.0,
+        "card_removal": true,
+        "realization": "raw",
+        "icm": {
+            "payouts": [3288.23, 3280.08, 2496.92, 1902.47, 1453.45, 1114.26, 858.02, 664.45],
+            "bounties": {
+                "seats": [1250.0, 100.0, 950.0, 1200.0, 850.0, 900.0, 1650.0, 850.0],
+                "paid": 0.5
+            }
+        }
+    }))
+    .unwrap();
+
+    let m_zero = vec![0.0f32; NUM_CLASSES];
+    let m_early = class_mask("22+,A2s+,A8o+,K8s+,KTo+,Q9s+,QJo,J9s+,T9s,98s");
+    let m_sb = class_mask("66+,ATs+,AJo+,KQs");
+
+    // Fixed 45 (N, class, ref_ev, ref_ci95) from wiki/pko-multiway-check.md (10M / 40M for N6#99 & N8#18).
+    type BoundaryCase = (usize, &'static [usize], &'static [(usize, f64, f64)]);
+    let cases: &[BoundaryCase] = &[
+        (
+            4,
+            &[0, 0, 0, 0, 1, 1, 2],
+            &[
+                (42, 1.1458, 1.4425),
+                (111, -6.0065, 1.4404),
+                (125, 8.8247, 1.4456),
+                (138, 7.8305, 1.4455),
+            ],
+        ),
+        (
+            5,
+            &[0, 0, 0, 1, 2, 1, 2],
+            &[
+                (0, 17.0643, 1.4510),
+                (27, -17.3292, 1.4946),
+                (40, 14.9140, 1.5106),
+                (67, -8.8001, 1.4898),
+                (81, 0.6116, 1.4821),
+                (95, 9.8108, 1.4769),
+                (123, -3.9903, 1.4452),
+                (136, -12.2685, 1.4395),
+                (148, -11.3793, 1.4489),
+            ],
+        ),
+        (
+            6,
+            &[0, 0, 1, 1, 2, 1, 2],
+            &[
+                (13, -6.6266, 1.4753),
+                (29, 31.2460, 1.4925),
+                (30, 1.8296, 1.4773),
+                (52, 3.8571, 1.4785),
+                (85, -0.0276, 1.3986),
+                (99, 2.012, 0.694),
+                (113, -12.2613, 1.3803),
+                (121, -22.8703, 1.4189),
+                (127, -20.5544, 1.3708),
+                (128, 0.3523, 1.3937),
+                (132, -4.3100, 1.4272),
+                (144, -16.5396, 1.4190),
+                (145, 15.6062, 1.4359),
+                (157, -5.8791, 1.4283),
+                (161, 1.0548, 1.4154),
+            ],
+        ),
+        (
+            7,
+            &[0, 1, 2, 1, 2, 1, 2],
+            &[
+                (16, 1.7609, 1.4625),
+                (31, -23.7115, 1.4303),
+                (65, -26.5254, 1.4290),
+                (92, -15.3488, 1.4057),
+                (106, 9.2261, 1.4137),
+                (113, 4.9142, 1.3633),
+                (115, -17.8249, 1.3386),
+                (119, -21.1118, 1.3980),
+                (131, -1.8976, 1.4080),
+                (143, -25.6470, 1.3960),
+                (156, -17.5217, 1.4125),
+                (160, -21.1405, 1.4123),
+            ],
+        ),
+        (
+            8,
+            &[1, 1, 2, 1, 2, 1, 2],
+            &[
+                (2, -17.9727, 1.3857),
+                (18, -6.036, 0.686),
+                (100, 29.7155, 1.3017),
+                (101, 9.0634, 1.2813),
+                (129, 17.0037, 1.2702),
+            ],
+        ),
+    ];
+
+    let start_stacks: Vec<f64> = (0..8).map(|i| cfg.stack_of(i) + cfg.ante_of(i)).collect();
+    let (scale, _) = icm_scale_and_start_equity(&start_stacks, cfg.icm.as_ref().unwrap());
+
+    let mut matched = 0usize;
+    let mut flipped_clear = Vec::new();
+    let mut flipped_close = Vec::new();
+    let mut straddling = 0usize;
+
+    // Helper: lock all off-path deviation subtrees to fold/check (matching wiki/pko-multiway-check.md)
+    // so 96-iter DCFR isolates BB's closing node without paying 2^7 non-closing multiway leaves per iter.
+    fn lock_offpath_fold_check(
+        s: &mut PreflopSolver,
+        path: &mut Vec<usize>,
+        target_path: &[usize],
+        m_zero: &[f32],
+    ) {
+        let Ok(v) = s.node_view(path) else {
+            return;
+        };
+        if v.actions.is_empty() {
+            return;
+        }
+        let on_target =
+            path.len() <= target_path.len() && path.as_slice() == &target_path[..path.len()];
+        if !on_target {
+            let pol = BucketPolicy {
+                raise_multiples: vec![],
+                raise_sizes: vec![],
+                call: m_zero.to_vec(),
+                raise: m_zero.to_vec(),
+                jam: m_zero.to_vec(),
+                raise_size: "max".into(),
+            };
+            let _ = s.lock_point(path, Some(pol));
+            // Only recurse into the fold/check action (index 0) since all other actions have 0 mass.
+            path.push(0);
+            lock_offpath_fold_check(s, path, target_path, m_zero);
+            path.pop();
+            return;
+        }
+        if path.len() == target_path.len() {
+            return;
+        }
+        for a in 0..v.actions.len() {
+            path.push(a);
+            lock_offpath_fold_check(s, path, target_path, m_zero);
+            path.pop();
+        }
+    }
+
+    for &(n_live, path, hands) in cases {
+        let mut s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+        s.set_multiway_equity_model("coupled_deck_v1").unwrap();
+        let active_start = 8 - n_live;
+        for step in 0..7 {
+            let prefix = &path[..step];
+            let v = s.node_view(prefix).unwrap();
+            let act_kind = v.actions[path[step]].kind.as_str();
+            let pol = if step < active_start {
+                BucketPolicy {
+                    raise_multiples: vec![],
+                    raise_sizes: vec![],
+                    call: m_zero.clone(),
+                    raise: m_zero.clone(),
+                    jam: m_zero.clone(),
+                    raise_size: "max".into(),
+                }
+            } else {
+                let m = if step == 6 {
+                    m_sb.clone()
+                } else {
+                    m_early.clone()
+                };
+                match act_kind {
+                    "jam" => jam_policy(m),
+                    "call" => BucketPolicy {
+                        raise_multiples: vec![],
+                        raise_sizes: vec![],
+                        call: m,
+                        raise: m_zero.clone(),
+                        jam: m_zero.clone(),
+                        raise_size: "max".into(),
+                    },
+                    other => panic!("unexpected action {other} at N={n_live} step={step}"),
+                }
+            };
+            s.lock_point(prefix, Some(pol)).unwrap();
+        }
+        let mut scratch_path = Vec::new();
+        lock_offpath_fold_check(&mut s, &mut scratch_path, path, &m_zero);
+
+        // Run 24 and 96 iterations WITHOUT calling action_values beforehand!
+        let t_start = std::time::Instant::now();
+        s.iterate();
+        let t_iter1 = t_start.elapsed().as_secs_f64();
+        let cache_len = s.closing_cache.lock().unwrap().len();
+        assert!(
+            cache_len >= 1,
+            "isolated locked path must populate closing_cache for target node"
+        );
+
+        let t_rest24 = std::time::Instant::now();
+        for _ in 1..24 {
+            s.iterate();
+        }
+        let dt_2_24 = t_rest24.elapsed().as_secs_f64();
+        let v24 = s.node_view(path).unwrap();
+        let fi = v24.actions.iter().position(|a| a.kind == "fold").unwrap();
+        let ci = v24.actions.iter().position(|a| a.kind == "call").unwrap();
+
+        let t_rest96 = std::time::Instant::now();
+        for _ in 24..96 {
+            s.iterate();
+        }
+        let dt_25_96 = t_rest96.elapsed().as_secs_f64();
+        let v96 = s.node_view(path).unwrap();
+        let av = s.action_values(path).unwrap();
+        let (target_node, _) = s.walk(path).unwrap();
+        let solver_cis = s.closing_cache.lock().unwrap()[&target_node].diff_ci95;
+
+        eprintln!(
+            "FIXED45 N={n_live} model={} focus=None locks=path7+offpath: iter1={t_iter1:.3}s iter2..24={dt_2_24:.3}s iter25..96={dt_25_96:.3}s cache_len={cache_len}",
+            s.multiway_equity_model()
+        );
+        let strat24 = v24.strategy.as_ref().unwrap();
+        let strat96 = v96.strategy.as_ref().unwrap();
+        for &(cls, ref_ev, ref_ci) in hands {
+            let f_bb = av[fi * NUM_CLASSES + cls].unwrap() as f64;
+            let c_bb = av[ci * NUM_CLASSES + cls].unwrap() as f64;
+            let diff = (c_bb - f_bb) / scale;
+            let s_ci = solver_cis[cls].unwrap_or(f32::NAN) as f64;
+            let p24 = strat24[ci * NUM_CLASSES + cls];
+            let p96 = strat96[ci * NUM_CLASSES + cls];
+            let straddles = ref_ev.abs() <= ref_ci;
+            let solver_unresolved = diff.abs() < s_ci;
+            let sign_ok = (diff > 0.0) == (ref_ev > 0.0);
+            let freq_ok = if ref_ev > 0.0 {
+                p24 > 0.99 && p96 > 0.999
+            } else {
+                p24 < 0.01 && p96 < 0.001
+            };
+            let status = if straddles {
+                "REF_STRADDLE"
+            } else if sign_ok && freq_ok {
+                if solver_unresolved {
+                    "OK(SOLVER_UNRESOLVED)"
+                } else {
+                    "OK"
+                }
+            } else if solver_unresolved {
+                "SOLVER_UNRESOLVED"
+            } else {
+                "MISMATCH"
+            };
+            eprintln!(
+                "  N={n_live} cls={cls:3} diff={diff:+8.3}+/-{s_ci:5.2} ref={ref_ev:+8.3}+/-{ref_ci:.3} p24={p24:.6} p96={p96:.6} {status}"
+            );
+            if straddles {
+                straddling += 1;
+            } else if sign_ok && freq_ok {
+                matched += 1;
+            } else if !solver_unresolved || ref_ev.abs() >= 5.0 {
+                flipped_clear.push((n_live, cls, diff, s_ci, ref_ev, p24, p96));
+            } else {
+                flipped_close.push((n_live, cls, diff, s_ci, ref_ev, p24, p96));
+            }
+        }
+    }
+    eprintln!(
+        "FIXED45 SUMMARY: matched={matched} ref_straddling={straddling} solver_unresolved_flip={} clear_mismatch={}",
+        flipped_close.len(),
+        flipped_clear.len()
+    );
+    assert!(
+        flipped_clear.is_empty(),
+        "clear non-zero boundary hands flipped sign/freq: {flipped_clear:?}"
+    );
+
+    // Bounded full-tree speed regression (previously hung >220s on iter 1 with 7 lock_points on N=8):
+    // 1) Full unpruned 8-seat tree with ONLY 7 path lock_points (no off-path locks, no focus):
+    let path8: &[usize] = &[1, 1, 2, 1, 2, 1, 2];
+    let mut s_full = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+    s_full.set_multiway_equity_model("coupled_deck_v1").unwrap();
+    for step in 0..7 {
+        let prefix = &path8[..step];
+        let v = s_full.node_view(prefix).unwrap();
+        let m = if step == 6 {
+            m_sb.clone()
+        } else {
+            m_early.clone()
+        };
+        let pol = match v.actions[path8[step]].kind.as_str() {
+            "jam" => jam_policy(m),
+            "call" => BucketPolicy {
+                raise_multiples: vec![],
+                raise_sizes: vec![],
+                call: m,
+                raise: m_zero.clone(),
+                jam: m_zero.clone(),
+                raise_size: "max".into(),
+            },
+            other => panic!("unexpected action {other}"),
+        };
+        s_full.lock_point(prefix, Some(pol)).unwrap();
+    }
+    let t_full1 = std::time::Instant::now();
+    s_full.iterate();
+    let full1_s = t_full1.elapsed().as_secs_f64();
+    let full_cache = s_full.closing_cache.lock().unwrap().len();
+    eprintln!(
+        "FULL-TREE N=8 (7 lock_points, no focus): iter1={full1_s:.3}s cache_len={full_cache}"
+    );
+    assert!(
+        full_cache <= 2,
+        "full 8-seat tree must only evaluate locked-ancestor closing nodes, got {full_cache}"
+    );
+    assert!(
+        full1_s < 45.0,
+        "full 8-seat tree iter 1 regressed: {full1_s:.2}s"
+    );
+
+    // 2) Interactive focused single-class N=8 (set_closing_focus with class AJo=#129):
+    s_full.set_closing_focus(Some((path8, Some(129)))).unwrap();
+    let t_foc1 = std::time::Instant::now();
+    s_full.iterate();
+    let foc1_s = t_foc1.elapsed().as_secs_f64();
+    let foc_cache = s_full.closing_cache.lock().unwrap().len();
+    eprintln!("FOCUSED N=8 (path8, cls=129): iter1={foc1_s:.3}s cache_len={foc_cache}");
+    assert_eq!(foc_cache, 1);
+    assert!(
+        foc1_s < 15.0,
+        "focused single-class iter 1 too slow: {foc1_s:.2}s"
     );
 }

@@ -286,6 +286,20 @@ impl PreflopSolver {
         mix: &[f32],
         depth: u32,
     ) -> Vec<f32> {
+        self.traverse_rnr_inner(f, node, tp, reaches, mix, depth, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_rnr_inner(
+        &self,
+        f: &PfFree,
+        node: usize,
+        tp: usize,
+        reaches: &mut [Vec<f32>],
+        mix: &[f32],
+        depth: u32,
+        ancestors_fixed: bool,
+    ) -> Vec<f32> {
         let ps = self.seat_of(f, tp);
         let nd = &self.nodes[node];
         if nd.kind != KIND_ACTION {
@@ -345,58 +359,50 @@ impl PreflopSolver {
             .collect();
         let free_ix = slot.map(|j| self.n + j);
         let (base_read, base_free) = (reaches[actor].clone(), free_ix.map(|k| reaches[k].clone()));
-        let scale = |r: &mut [Vec<f32>], a: usize| {
-            scale_types(
-                r,
-                actor,
-                &base_read,
-                &sigma,
-                free_ix.zip(base_free.as_ref()).zip(sig_free.as_ref()),
-                a,
-            )
-        };
-        let vals: Vec<Vec<f32>> = if depth < PAR_DEPTH && na > 1 {
-            let base: &[Vec<f32>] = reaches;
-            (0..na)
-                .into_par_iter()
-                .map(|a| {
-                    if skipped[a] {
-                        return vec![0f32; NUM_CLASSES];
-                    }
-                    let mut r = base.to_vec();
-                    scale(&mut r, a);
-                    self.traverse_rnr(
-                        f,
-                        self.children[cs + a] as usize,
-                        tp,
-                        &mut r,
-                        mix,
-                        depth + 1,
-                    )
-                })
-                .collect()
-        } else {
-            let mut vals = Vec::with_capacity(na);
-            for a in 0..na {
-                if skipped[a] {
-                    vals.push(vec![0f32; NUM_CLASSES]);
-                    continue;
-                }
-                scale(reaches, a);
-                vals.push(self.traverse_rnr(
+        let next_fixed = ancestors_fixed
+            && (forced.is_some() || self.seat_frozen[actor])
+            && slot.is_none_or(|j| mix[j] >= 1.0 - 1e-6);
+        let vals: Vec<Vec<f32>> = if actor == ps && na == 2 {
+            let mixed = self.mixed_reaches(f, ps, reaches, mix);
+            match super::joint_allin::closing_allin_cfv(self, node, &mixed, ancestors_fixed) {
+                Ok(Some(joint_vals)) => joint_vals,
+                Err(_) => return vec![0f32; NUM_CLASSES],
+                Ok(None) => self.traverse_rnr_children(
                     f,
-                    self.children[cs + a] as usize,
+                    cs,
+                    na,
+                    actor,
                     tp,
                     reaches,
+                    &base_read,
+                    &sigma,
+                    free_ix,
+                    base_free.as_ref(),
+                    sig_free.as_ref(),
+                    &skipped,
                     mix,
-                    depth + 1,
-                ));
+                    depth,
+                    next_fixed,
+                ),
             }
-            reaches[actor].copy_from_slice(&base_read);
-            if let (Some(k), Some(b)) = (free_ix, base_free.as_ref()) {
-                reaches[k].copy_from_slice(b);
-            }
-            vals
+        } else {
+            self.traverse_rnr_children(
+                f,
+                cs,
+                na,
+                actor,
+                tp,
+                reaches,
+                &base_read,
+                &sigma,
+                free_ix,
+                base_free.as_ref(),
+                sig_free.as_ref(),
+                &skipped,
+                mix,
+                depth,
+                next_fixed,
+            )
         };
         let mut out = vec![0f32; NUM_CLASSES];
         if actor != ps {
@@ -438,6 +444,82 @@ impl PreflopSolver {
     /// `tp`, with the ruled seats mixed at `mix`. The best response deviates
     /// at the traverser's nodes except where a point lock (or, for a read
     /// type, its profile) binds it, as `traverse_checkpoint` mode 2.
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_rnr_children(
+        &self,
+        f: &PfFree,
+        cs: usize,
+        na: usize,
+        actor: usize,
+        tp: usize,
+        reaches: &mut [Vec<f32>],
+        base_read: &[f32],
+        sigma: &[f32],
+        free_ix: Option<usize>,
+        base_free: Option<&Vec<f32>>,
+        sig_free: Option<&Vec<f32>>,
+        skipped: &[bool],
+        mix: &[f32],
+        depth: u32,
+        next_fixed: bool,
+    ) -> Vec<Vec<f32>> {
+        let scale = |r: &mut [Vec<f32>], a: usize| {
+            scale_types(
+                r,
+                actor,
+                base_read,
+                sigma,
+                free_ix.zip(base_free).zip(sig_free),
+                a,
+            )
+        };
+        if depth < PAR_DEPTH && na > 1 {
+            let base: &[Vec<f32>] = reaches;
+            (0..na)
+                .into_par_iter()
+                .map(|a| {
+                    if skipped[a] {
+                        return vec![0f32; NUM_CLASSES];
+                    }
+                    let mut r = base.to_vec();
+                    scale(&mut r, a);
+                    self.traverse_rnr_inner(
+                        f,
+                        self.children[cs + a] as usize,
+                        tp,
+                        &mut r,
+                        mix,
+                        depth + 1,
+                        next_fixed,
+                    )
+                })
+                .collect()
+        } else {
+            let mut vals = Vec::with_capacity(na);
+            for a in 0..na {
+                if skipped[a] {
+                    vals.push(vec![0f32; NUM_CLASSES]);
+                    continue;
+                }
+                scale(reaches, a);
+                vals.push(self.traverse_rnr_inner(
+                    f,
+                    self.children[cs + a] as usize,
+                    tp,
+                    reaches,
+                    mix,
+                    depth + 1,
+                    next_fixed,
+                ));
+            }
+            reaches[actor].copy_from_slice(base_read);
+            if let (Some(k), Some(b)) = (free_ix, base_free) {
+                reaches[k].copy_from_slice(b);
+            }
+            vals
+        }
+    }
+
     fn eval_rnr(
         &self,
         f: &PfFree,
@@ -446,6 +528,20 @@ impl PreflopSolver {
         reaches: &mut [Vec<f32>],
         mix: &[f32],
         depth: u32,
+    ) -> Option<(Vec<f32>, Vec<f32>)> {
+        self.eval_rnr_inner(f, node, tp, reaches, mix, depth, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_rnr_inner(
+        &self,
+        f: &PfFree,
+        node: usize,
+        tp: usize,
+        reaches: &mut [Vec<f32>],
+        mix: &[f32],
+        depth: u32,
+        ancestors_fixed: bool,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
         let ps = self.seat_of(f, tp);
         let nd = &self.nodes[node];
@@ -500,69 +596,59 @@ impl PreflopSolver {
             })
             .collect();
         let (base_read, base_free) = (reaches[actor].clone(), free_ix.map(|k| reaches[k].clone()));
-        let scale = |r: &mut [Vec<f32>], a: usize| {
-            scale_types(
-                r,
-                actor,
-                &base_read,
-                &sigma,
-                free_ix.zip(base_free.as_ref()).zip(sig_free.as_ref()),
-                a,
-            )
-        };
-        let restore = |r: &mut [Vec<f32>]| {
-            r[actor].copy_from_slice(&base_read);
-            if let (Some(k), Some(b)) = (free_ix, base_free.as_ref()) {
-                r[k].copy_from_slice(b);
-            }
-        };
         let zero = || (vec![0f32; NUM_CLASSES], vec![0f32; NUM_CLASSES]);
-        let vals: Vec<(Vec<f32>, Vec<f32>)> = if depth < PAR_DEPTH && na > 1 {
-            let base: &[Vec<f32>] = reaches;
-            (0..na)
-                .into_par_iter()
-                .map(|a| {
-                    if skipped[a] {
-                        return Some(zero());
-                    }
-                    let mut r = base.to_vec();
-                    scale(&mut r, a);
-                    self.eval_rnr(
-                        f,
-                        self.children[cs + a] as usize,
-                        tp,
-                        &mut r,
-                        mix,
-                        depth + 1,
-                    )
-                })
-                .collect::<Option<Vec<_>>>()?
-        } else {
-            let mut vals = Vec::with_capacity(na);
-            for a in 0..na {
-                if skipped[a] {
-                    vals.push(zero());
-                    continue;
-                }
-                scale(reaches, a);
-                let v = self.eval_rnr(
+        let next_fixed = ancestors_fixed
+            && (forced.is_some() || self.seat_frozen[actor])
+            && slot.is_none_or(|j| mix[j] >= 1.0 - 1e-6);
+        let vals: Vec<(Vec<f32>, Vec<f32>)> = if actor == ps && na == 2 {
+            let mixed = self.mixed_reaches(f, ps, reaches, mix);
+            match super::joint_allin::closing_allin_cfv(self, node, &mixed, ancestors_fixed) {
+                Ok(Some(joint_vals)) => (0..2)
+                    .map(|a| {
+                        if skipped[a] {
+                            zero()
+                        } else {
+                            (joint_vals[a].clone(), joint_vals[a].clone())
+                        }
+                    })
+                    .collect(),
+                Err(_) => return None,
+                Ok(None) => self.eval_rnr_children(
                     f,
-                    self.children[cs + a] as usize,
+                    cs,
+                    na,
+                    actor,
                     tp,
                     reaches,
+                    &base_read,
+                    &sigma,
+                    free_ix,
+                    base_free.as_ref(),
+                    sig_free.as_ref(),
+                    &skipped,
                     mix,
-                    depth + 1,
-                );
-                match v {
-                    Some(v) => vals.push(v),
-                    None => {
-                        restore(reaches);
-                        return None;
-                    }
-                }
+                    depth,
+                    next_fixed,
+                )?,
             }
-            restore(reaches);
-            vals
+        } else {
+            self.eval_rnr_children(
+                f,
+                cs,
+                na,
+                actor,
+                tp,
+                reaches,
+                &base_read,
+                &sigma,
+                free_ix,
+                base_free.as_ref(),
+                sig_free.as_ref(),
+                &skipped,
+                mix,
+                depth,
+                next_fixed,
+            )?
         };
         let (mut br, mut avg) = zero();
         if actor != ps {
@@ -589,6 +675,93 @@ impl PreflopSolver {
             }
         }
         Some((br, avg))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_rnr_children(
+        &self,
+        f: &PfFree,
+        cs: usize,
+        na: usize,
+        actor: usize,
+        tp: usize,
+        reaches: &mut [Vec<f32>],
+        base_read: &[f32],
+        sigma: &[f32],
+        free_ix: Option<usize>,
+        base_free: Option<&Vec<f32>>,
+        sig_free: Option<&Vec<f32>>,
+        skipped: &[bool],
+        mix: &[f32],
+        depth: u32,
+        next_fixed: bool,
+    ) -> Option<Vec<(Vec<f32>, Vec<f32>)>> {
+        let scale = |r: &mut [Vec<f32>], a: usize| {
+            scale_types(
+                r,
+                actor,
+                base_read,
+                sigma,
+                free_ix.zip(base_free).zip(sig_free),
+                a,
+            )
+        };
+        let restore = |r: &mut [Vec<f32>]| {
+            r[actor].copy_from_slice(base_read);
+            if let (Some(k), Some(b)) = (free_ix, base_free) {
+                r[k].copy_from_slice(b);
+            }
+        };
+        let zero = || (vec![0f32; NUM_CLASSES], vec![0f32; NUM_CLASSES]);
+        if depth < PAR_DEPTH && na > 1 {
+            let base: &[Vec<f32>] = reaches;
+            (0..na)
+                .into_par_iter()
+                .map(|a| {
+                    if skipped[a] {
+                        return Some(zero());
+                    }
+                    let mut r = base.to_vec();
+                    scale(&mut r, a);
+                    self.eval_rnr_inner(
+                        f,
+                        self.children[cs + a] as usize,
+                        tp,
+                        &mut r,
+                        mix,
+                        depth + 1,
+                        next_fixed,
+                    )
+                })
+                .collect::<Option<Vec<_>>>()
+        } else {
+            let mut vals = Vec::with_capacity(na);
+            for a in 0..na {
+                if skipped[a] {
+                    vals.push(zero());
+                    continue;
+                }
+                scale(reaches, a);
+                let v = self.eval_rnr_inner(
+                    f,
+                    self.children[cs + a] as usize,
+                    tp,
+                    reaches,
+                    mix,
+                    depth + 1,
+                    next_fixed,
+                );
+                match v {
+                    Some(v) => vals.push(v),
+                    None => {
+                        restore(reaches);
+                        return None;
+                    }
+                }
+            }
+            restore(reaches);
+            Some(vals)
+        }
     }
 
     /// One iteration of the trust game: the hero's pass, then each free

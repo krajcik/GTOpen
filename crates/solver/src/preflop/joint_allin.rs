@@ -97,7 +97,9 @@ pub struct JointClosingCall {
     pub call_ev_bb: f64,
     pub diff_ev_bb: f64,
     pub bb_per_prize: f64,
-    /// 1.96 * standard error of `diff_ev` in prize units (0.0 when exact).
+    /// 1.96 * standard error half-width for `diff_ev` (`call_ev - fold_ev`) in
+    /// prize units (`0.0` when exact). Applies to the paired difference, not to
+    /// `call_ev` or `fold_ev` individually.
     pub diff_ci95: f64,
     /// Expected chip difference (Call minus Fold) in bb.
     pub chip_diff_bb: f64,
@@ -1575,21 +1577,37 @@ fn is_nonlinear_icm(icm: &IcmConfig, n_table: usize) -> bool {
     nonlinear_payouts || nonlinear_bounties
 }
 
-/// Check whether at least one card-disjoint deal exists across `ranges` avoiding `excl_mask`.
-fn has_compatible_deal(ranges: &[(usize, Range)], excl_mask: u64) -> bool {
-    fn rec(lists: &[Vec<(Card, Card)>], idx: usize, used: u64) -> bool {
+/// Check whether at least one card-disjoint deal exists across `ranges` avoiding
+/// `excl_mask`. Sorts ranges by ascending size to prune narrow/conflicting ranges
+/// first and honors `stop_check` inside the search.
+fn has_compatible_deal(
+    ranges: &[(usize, Range)],
+    excl_mask: u64,
+    stop_check: &(dyn Fn() -> bool + Sync),
+) -> Result<bool, String> {
+    fn rec(
+        lists: &[Vec<(Card, Card)>],
+        idx: usize,
+        used: u64,
+        steps: &mut u64,
+        stop_check: &(dyn Fn() -> bool + Sync),
+    ) -> Result<bool, String> {
         if idx == lists.len() {
-            return true;
+            return Ok(true);
         }
         for &(c1, c2) in &lists[idx] {
+            *steps += 1;
+            if *steps & 4095 == 0 && stop_check() {
+                return Err("stopped before the values were worked out".into());
+            }
             let m = (1u64 << c1) | (1u64 << c2);
-            if used & m == 0 && rec(lists, idx + 1, used | m) {
-                return true;
+            if used & m == 0 && rec(lists, idx + 1, used | m, steps, stop_check)? {
+                return Ok(true);
             }
         }
-        false
+        Ok(false)
     }
-    let lists: Vec<Vec<(Card, Card)>> = ranges
+    let mut lists: Vec<Vec<(Card, Card)>> = ranges
         .iter()
         .map(|(_, r)| {
             weighted_combos(r, excl_mask)
@@ -1599,9 +1617,11 @@ fn has_compatible_deal(ranges: &[(usize, Range)], excl_mask: u64) -> bool {
         })
         .collect();
     if lists.iter().any(Vec::is_empty) {
-        return false;
+        return Ok(false);
     }
-    rec(&lists, 0, excl_mask)
+    lists.sort_by_key(Vec::len);
+    let mut steps = 0u64;
+    rec(&lists, 0, excl_mask, &mut steps, stop_check)
 }
 
 /// Check whether a terminal node is closed all-in (at most 1 live seat has chips behind).
@@ -1755,14 +1775,25 @@ impl DrawStats {
     }
 }
 
-/// Per-node cache of paired joint all-in payoffs shared between `iterate()`
-/// (DCFR training) and `action_values()`.
+/// Per-node cache of paired joint all-in payoffs shared between DCFR traversals
+/// and `action_values()`.
+/// - `stats_anchor` holds the opponent distributions at the start of `stats`
+///   accumulation so drift is measured against the true anchor (not shifted each step).
+/// - `last_opp_dists` holds the opponent distributions from the latest visit
+///   so stabilization is detected cleanly and exact-refined entries are reused
+///   ONLY on exact distribution equality (`last_opp_dists == opp_dists`).
 pub(crate) struct ClosingNodeCache {
-    opp_dists: Vec<Vec<f32>>,
+    stats_anchor: Vec<Vec<f32>>,
+    last_opp_dists: Vec<Vec<f32>>,
     stats: DrawStats,
     fold_bb: [Option<f32>; NUM_CLASSES],
     call_bb: [Option<f32>; NUM_CLASSES],
+    /// Solver's own 95% half-width for `diff_ev` in prize units (`Some(0.0)` when exact).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) diff_ci95: [Option<f32>; NUM_CLASSES],
     exact_refined: bool,
+    /// `None` = all boundary classes were refined; `Some(fc)` = only class `fc` was refined.
+    refined_class: Option<usize>,
 }
 
 fn normalized_opp_dists(reaches: &[Vec<f32>], opp_seats: &[usize]) -> Option<Vec<Vec<f32>>> {
@@ -1777,14 +1808,27 @@ fn normalized_opp_dists(reaches: &[Vec<f32>], opp_seats: &[usize]) -> Option<Vec
     Some(dists)
 }
 
-fn max_dist_l1(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+/// Maximum per-opponent L1 distance, returning `f32::INFINITY` whenever any
+/// class changes between zero and non-zero probability (support change).
+fn dist_l1_same_support(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
     if a.len() != b.len() {
         return f32::INFINITY;
     }
-    a.iter()
-        .zip(b)
-        .map(|(da, db)| da.iter().zip(db).map(|(&x, &y)| (x - y).abs()).sum::<f32>())
-        .fold(0.0f32, f32::max)
+    let mut max_l1 = 0.0f32;
+    for (da, db) in a.iter().zip(b) {
+        if da.len() != db.len() {
+            return f32::INFINITY;
+        }
+        let mut l1 = 0.0f32;
+        for (&x, &y) in da.iter().zip(db) {
+            if (x == 0.0) != (y == 0.0) {
+                return f32::INFINITY;
+            }
+            l1 += (x - y).abs();
+        }
+        max_l1 = max_l1.max(l1);
+    }
+    max_l1
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1912,7 +1956,29 @@ fn run_paired_batch(
     Ok(total)
 }
 
-type ClassActionEvs = ([Option<f32>; NUM_CLASSES], [Option<f32>; NUM_CLASSES]);
+/// Combine two independent, non-overlapping paired Monte Carlo batches of the
+/// same closing call spot via exact weighted means and Chan's parallel variance
+/// formula. Returns `(fold_ev, call_ev, diff_ci95)` for the pooled `n1 + n2` draws.
+fn combine_paired_mc(a: &JointClosingCall, b: &JointClosingCall) -> (f64, f64, f64) {
+    let n1 = a.samples as f64;
+    let n2 = b.samples as f64;
+    let n = n1 + n2;
+    let fold_ev = (n1 * a.fold_ev + n2 * b.fold_ev) / n;
+    let call_ev = (n1 * a.call_ev + n2 * b.call_ev) / n;
+    let m2_1 = (a.diff_ci95 / 1.96).powi(2) * n1 * (n1 - 1.0);
+    let m2_2 = (b.diff_ci95 / 1.96).powi(2) * n2 * (n2 - 1.0);
+    let delta = b.diff_ev - a.diff_ev;
+    let m2 = m2_1 + m2_2 + delta * delta * (n1 * n2 / n);
+    let sample_var = (m2 / (n - 1.0)).max(0.0);
+    let diff_ci95 = 1.96 * (sample_var / n).sqrt();
+    (fold_ev, call_ev, diff_ci95)
+}
+
+type ClassActionEvs = (
+    [Option<f32>; NUM_CLASSES],
+    [Option<f32>; NUM_CLASSES],
+    [Option<f32>; NUM_CLASSES],
+);
 
 fn finalize_bb_values(
     s: &PreflopSolver,
@@ -1921,10 +1987,12 @@ fn finalize_bb_values(
     scale: f64,
     hero_start: f64,
     refine_boundary_and_missing: bool,
+    focus_class: Option<usize>,
 ) -> Result<ClassActionEvs, String> {
     let k = spot.call_live.count_ones() as usize;
     let mut fold_prize = [None; NUM_CLASSES];
     let mut call_prize = [None; NUM_CLASSES];
+    let mut diff_ci95 = [None; NUM_CLASSES];
     let mut boundary: Vec<(f64, usize)> = Vec::new();
     let mut missing: Vec<usize> = Vec::new();
 
@@ -1944,25 +2012,41 @@ fn finalize_bb_values(
         let ci95 = 1.96 * se;
         fold_prize[h] = Some(f_ev);
         call_prize[h] = Some(c_ev);
-        if k == 3 && ci95 > 0.0 && d.abs() < 1.5 * ci95 {
+        diff_ci95[h] = Some(ci95 as f32);
+        if (3..=8).contains(&k) && ci95 > 0.0 && d.abs() < 1.5 * ci95 {
             boundary.push((d.abs() / ci95, h));
         }
     }
 
     if refine_boundary_and_missing {
+        let stop_check = || s.stop_requested();
         if k == 3 {
             boundary.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut exact_targets: Vec<usize> = boundary.iter().take(6).map(|&(_, h)| h).collect();
+            let mut exact_targets: Vec<usize> = match focus_class {
+                Some(fc) => boundary
+                    .iter()
+                    .any(|&(_, h)| h == fc)
+                    .then_some(fc)
+                    .into_iter()
+                    .collect(),
+                None => boundary.iter().take(6).map(|&(_, h)| h).collect(),
+            };
             for h in missing {
+                if focus_class.is_some_and(|fc| fc != h) {
+                    continue;
+                }
                 let (h1, h2) = canonical_combo(h);
-                if has_compatible_deal(&spot.opponent_ranges, (1u64 << h1) | (1u64 << h2)) {
+                if has_compatible_deal(
+                    &spot.opponent_ranges,
+                    (1u64 << h1) | (1u64 << h2),
+                    &stop_check,
+                )? {
                     exact_targets.push(h);
                 }
             }
             if !exact_targets.is_empty() {
                 let (seat_a, range_a) = &spot.opponent_ranges[0];
                 let (seat_b, range_b) = &spot.opponent_ranges[1];
-                let stop_check = || s.stop_requested();
                 let batch_orders =
                     exact_three_way_classes_s4(&exact_targets, range_a, range_b, &stop_check)?;
                 let settled_call =
@@ -1994,29 +2078,92 @@ fn finalize_bb_values(
                         }
                         fold_prize[h] = Some(f_ev);
                         call_prize[h] = Some(c_ev);
+                        diff_ci95[h] = Some(0.0);
                     }
                 }
             }
         } else {
+            // Bounded adaptive two-stage conditional paired MC refinement for sign-uncertain
+            // 4..=8 boundary classes (|diff| < 1.5 * ci95, up to 48 classes; or only the
+            // focused hero class when `focus_class` is set):
+            // 250k draws first; if still within 1.5 * ci95 of zero, escalate to 1M draws.
+            boundary.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let refine_targets: Vec<usize> = match focus_class {
+                Some(fc) => boundary
+                    .iter()
+                    .any(|&(_, h)| h == fc)
+                    .then_some(fc)
+                    .into_iter()
+                    .collect(),
+                None => boundary.iter().take(48).map(|&(_, h)| h).collect(),
+            };
+            for h in refine_targets {
+                if s.stop_requested() {
+                    return Err("stopped before the values were worked out".into());
+                }
+                let hc = canonical_combo(h);
+                let seed1 = 0x7a11_4801_u64 ^ ((spot.call_live as u64) << 16) ^ (h as u64);
+                let res1 = evaluate_closing_call(
+                    spot,
+                    hc,
+                    Some(&s.eq),
+                    JointAllInOptions {
+                        samples: 250_000,
+                        seed: seed1,
+                        exact_three_way: false,
+                    },
+                )?;
+                if res1.diff_ci95 > 0.0 && res1.diff_ev.abs() < 1.5 * res1.diff_ci95 {
+                    if s.stop_requested() {
+                        return Err("stopped before the values were worked out".into());
+                    }
+                    let res2 = evaluate_closing_call(
+                        spot,
+                        hc,
+                        Some(&s.eq),
+                        JointAllInOptions {
+                            samples: 1_000_000,
+                            seed: seed1 ^ 0x517c_c1b7_2722_0a95,
+                            exact_three_way: false,
+                        },
+                    )?;
+                    // Pool both disjoint batches (250k + 1M = 1.25M draws) via exact paired moments.
+                    let (f_ev, c_ev, ci95) = combine_paired_mc(&res1, &res2);
+                    fold_prize[h] = Some(f_ev);
+                    call_prize[h] = Some(c_ev);
+                    diff_ci95[h] = Some(ci95 as f32);
+                } else {
+                    fold_prize[h] = Some(res1.fold_ev);
+                    call_prize[h] = Some(res1.call_ev);
+                    diff_ci95[h] = Some(res1.diff_ci95 as f32);
+                }
+            }
             // Explicitly check unobserved classes so rare compatible hands never return false None.
             for h in missing {
+                if focus_class.is_some_and(|fc| fc != h) {
+                    continue;
+                }
                 if s.stop_requested() {
                     return Err("stopped before the values were worked out".into());
                 }
                 let (h1, h2) = canonical_combo(h);
                 let hmask = (1u64 << h1) | (1u64 << h2);
-                if !has_compatible_deal(&spot.opponent_ranges, hmask) {
+                if !has_compatible_deal(&spot.opponent_ranges, hmask, &stop_check)? {
                     continue;
                 }
-                let opts = JointAllInOptions {
-                    samples: 10_000,
-                    seed: 0x7a11_2b01_u64 ^ (h as u64),
-                    exact_three_way: false,
-                };
-                if let Ok(res) = evaluate_closing_call(spot, (h1, h2), Some(&s.eq), opts) {
-                    fold_prize[h] = Some(res.fold_ev);
-                    call_prize[h] = Some(res.call_ev);
-                }
+                let res = evaluate_closing_call(
+                    spot,
+                    (h1, h2),
+                    Some(&s.eq),
+                    JointAllInOptions {
+                        samples: 10_000,
+                        seed: 0x7a11_2b01_u64 ^ (h as u64),
+                        exact_three_way: false,
+                    },
+                )?;
+                fold_prize[h] = Some(res.fold_ev);
+                call_prize[h] = Some(res.call_ev);
+                diff_ci95[h] = Some(res.diff_ci95 as f32);
             }
         }
     }
@@ -2029,86 +2176,120 @@ fn finalize_bb_values(
             call_bb[h] = Some(((c_ev - hero_start) * scale) as f32);
         }
     }
-    Ok((fold_bb, call_bb))
+    Ok((fold_bb, call_bb, diff_ci95))
 }
 
-/// Compute counterfactual Fold and Call values for DCFR (`iterate()` / `traverse`
-/// `mode == 0`) at a closing 3..=8 player non-linear ICM/PKO all-in node.
-/// Uses the per-node cache so stationary/locked opponent ranges pay full paired
-/// evaluation once and hit cache on all subsequent iterations, while adapting
-/// ranges refresh with fast paired draws (`128..=512` draws) without the bias
-/// of the marginal `icm_terminal_value` model.
+/// Compute counterfactual Fold and Call values for DCFR / checkpoint / RNR
+/// traversals at a closing 3..=8 player non-linear ICM/PKO all-in node.
+///
+/// Returns:
+/// - `Ok(None)` when `node` is outside the 3..=8 non-linear closing all-in scope
+///   (caller falls back to regular traversal).
+/// - `Ok(Some(vals))` with counterfactual `[fold_cfv, call_cfv]` in action order.
+/// - `Err(_)` when stopped or when joint deal sampling fails (caller MUST NOT
+///   silently substitute the biased marginal model).
 pub(super) fn closing_allin_cfv(
     s: &PreflopSolver,
     node: usize,
     reaches: &[Vec<f32>],
-) -> Option<Vec<Vec<f32>>> {
-    if s.stop_requested() || s.cfg.rake_pct > 0.0 || s.cfg.splash > 0.0 {
-        return None;
+    ancestors_fixed: bool,
+) -> Result<Option<Vec<Vec<f32>>>, String> {
+    if s.cfg.rake_pct > 0.0 || s.cfg.splash > 0.0 {
+        return Ok(None);
     }
-    let icm = s.cfg.icm.as_ref()?;
+    let Some(icm) = s.cfg.icm.as_ref() else {
+        return Ok(None);
+    };
     if !is_nonlinear_icm(icm, s.n) {
-        return None;
+        return Ok(None);
     }
-    let info = inspect_closing_allin(s, node)?;
+    let Some(info) = inspect_closing_allin(s, node) else {
+        return Ok(None);
+    };
     if !(3..=8).contains(&info.live_call) {
-        return None;
+        return Ok(None);
     }
+    let focus_class = match s.closing_focus {
+        Some((target, cls)) => {
+            if target != node {
+                return Ok(None);
+            }
+            cls
+        }
+        None => {
+            if !ancestors_fixed {
+                return Ok(None);
+            }
+            None
+        }
+    };
     for (q, r) in reaches.iter().enumerate() {
         if q != info.actor && r.iter().sum::<f32>() <= 0.0 {
-            return None;
+            return Ok(None);
         }
+    }
+    if s.stop_requested() {
+        return Err("stopped before the values were worked out".into());
     }
     let cnd = &s.nodes[info.call_node];
     let opp_seats: Vec<usize> = (0..s.n)
         .filter(|&q| q != info.actor && cnd.live & (1 << q) != 0)
         .collect();
-    let opp_dists = normalized_opp_dists(reaches, &opp_seats)?;
+    let Some(opp_dists) = normalized_opp_dists(reaches, &opp_seats) else {
+        return Ok(None);
+    };
 
-    // Check cache first (fast path when stationary or converged).
-    let (cached_match, prev_stats, prev_l1) = {
+    // Inspect existing cache: exact reuse requires exact distribution match
+    // and sufficient refinement scope (`None` covers any class; `Some(fc)` covers only `fc`).
+    let (exact_hit, prev_anchor, prev_stats, anchor_l1, step_l1) = {
         let guard = s.closing_cache.lock().unwrap();
         if let Some(entry) = guard.get(&node) {
-            let l1 = max_dist_l1(&entry.opp_dists, &opp_dists);
-            if entry.exact_refined && l1 <= 1e-4 {
-                (Some((entry.fold_bb, entry.call_bb)), None, l1)
+            let scope_ok = entry.refined_class.is_none() || entry.refined_class == focus_class;
+            if entry.exact_refined && scope_ok && entry.last_opp_dists == opp_dists {
+                (Some((entry.fold_bb, entry.call_bb)), None, None, 0.0, 0.0)
             } else {
-                (None, Some(entry.stats.clone()), l1)
+                let a_l1 = dist_l1_same_support(&entry.stats_anchor, &opp_dists);
+                let s_l1 = dist_l1_same_support(&entry.last_opp_dists, &opp_dists);
+                (
+                    None,
+                    Some(entry.stats_anchor.clone()),
+                    Some(entry.stats.clone()),
+                    a_l1,
+                    s_l1,
+                )
             }
         } else {
-            (None, None, f32::INFINITY)
+            (None, None, None, f32::INFINITY, f32::INFINITY)
         }
     };
 
-    let (fold_bb, call_bb) = if let Some(pair) = cached_match {
+    let (fold_bb, call_bb) = if let Some(pair) = exact_hit {
         pair
     } else {
-        let spot = build_spot_from_solver(s, node, &info, reaches).ok()?;
-        let settled_call =
-            settle_showdown_pots(&spot.antes, &spot.call_invested, spot.call_live).ok()?;
-        let settled_fold =
-            settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live).ok()?;
+        let spot = build_spot_from_solver(s, node, &info, reaches)?;
+        let settled_call = settle_showdown_pots(&spot.antes, &spot.call_invested, spot.call_live)?;
+        let settled_fold = settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live)?;
         let pricer_call =
-            BranchPricer::new(&spot.start_stacks, &settled_call, &spot.icm, spot.hero).ok()?;
+            BranchPricer::new(&spot.start_stacks, &settled_call, &spot.icm, spot.hero)?;
         let pricer_fold =
-            BranchPricer::new(&spot.start_stacks, &settled_fold, &spot.icm, spot.hero).ok()?;
+            BranchPricer::new(&spot.start_stacks, &settled_fold, &spot.icm, spot.hero)?;
         let (scale, start_eq) = icm_scale_and_start_equity(&spot.start_stacks, &spot.icm);
         let hero_start = start_eq[spot.hero];
         let mut samplers = Vec::with_capacity(opp_seats.len());
-        for (_, range) in &spot.opponent_ranges {
-            samplers.push(WeightedSampler::from_range(range, 0)?);
+        for &(seat, ref range) in &spot.opponent_ranges {
+            let sm = WeightedSampler::from_range(range, 0)
+                .ok_or_else(|| format!("opponent seat {seat} has empty range"))?;
+            samplers.push(sm);
         }
 
-        let all_opps_static = opp_seats.iter().all(|&q| s.seat_static(q));
-        let locked_spot = !s.point_locks.is_empty();
+        let all_opps_static = ancestors_fixed || opp_seats.iter().all(|&q| s.seat_static(q));
         let batch_size = if s.n <= 4 { 512u64 } else { 128u64 };
         let max_accum = if s.n <= 4 { 4_096u64 } else { 2_048u64 };
         let seed_base = 0x7a11_1a01_u64 ^ ((spot.call_live as u64) << 32) ^ (spot.hero as u64);
         let stop_check = || s.stop_requested();
 
         let promote_exact = all_opps_static
-            || locked_spot
-            || (prev_l1 <= 1e-4 && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum));
+            || (step_l1 <= 1e-4 && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum));
 
         if promote_exact {
             let stats = run_paired_batch(
@@ -2121,30 +2302,41 @@ pub(super) fn closing_allin_cfv(
                 seed_base,
                 true,
                 &stop_check,
-            )
-            .ok()?;
-            let (fb, cb) = finalize_bb_values(s, &spot, &stats, scale, hero_start, true).ok()?;
+            )?;
+            let (fb, cb, ci) =
+                finalize_bb_values(s, &spot, &stats, scale, hero_start, true, focus_class)?;
             let mut guard = s.closing_cache.lock().unwrap();
             guard.insert(
                 node,
                 ClosingNodeCache {
-                    opp_dists,
+                    stats_anchor: opp_dists.clone(),
+                    last_opp_dists: opp_dists,
                     stats,
                     fold_bb: fb,
                     call_bb: cb,
+                    diff_ci95: ci,
                     exact_refined: true,
+                    refined_class: focus_class,
                 },
             );
             (fb, cb)
-        } else if prev_l1 <= 0.02 && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum) {
-            let guard = s.closing_cache.lock().unwrap();
-            let entry = guard.get(&node)?;
+        } else if anchor_l1 <= 0.02 && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum) {
+            // Keep cached approximate stats bounded to anchor_l1 <= 0.02, but ALWAYS
+            // advance last_opp_dists so stabilization (step_l1 <= 1e-4) triggers promotion.
+            let mut guard = s.closing_cache.lock().unwrap();
+            let entry = guard
+                .get_mut(&node)
+                .ok_or("closing cache entry disappeared")?;
+            entry.last_opp_dists = opp_dists;
             (entry.fold_bb, entry.call_bb)
         } else {
-            let mut stats = if prev_l1 <= 0.02 {
-                prev_stats.unwrap_or_default()
+            let (anchor, mut stats) = if anchor_l1 <= 0.02 {
+                (
+                    prev_anchor.unwrap_or_else(|| opp_dists.clone()),
+                    prev_stats.unwrap_or_default(),
+                )
             } else {
-                DrawStats::default()
+                (opp_dists.clone(), DrawStats::default())
             };
             let batch_seed = seed_base ^ stats.draws.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             let delta = run_paired_batch(
@@ -2157,19 +2349,22 @@ pub(super) fn closing_allin_cfv(
                 batch_seed,
                 false,
                 &stop_check,
-            )
-            .ok()?;
+            )?;
             stats.add_assign(&delta);
-            let (fb, cb) = finalize_bb_values(s, &spot, &stats, scale, hero_start, false).ok()?;
+            let (fb, cb, ci) =
+                finalize_bb_values(s, &spot, &stats, scale, hero_start, false, focus_class)?;
             let mut guard = s.closing_cache.lock().unwrap();
             guard.insert(
                 node,
                 ClosingNodeCache {
-                    opp_dists,
+                    stats_anchor: anchor,
+                    last_opp_dists: opp_dists,
                     stats,
                     fold_bb: fb,
                     call_bb: cb,
+                    diff_ci95: ci,
                     exact_refined: false,
+                    refined_class: None,
                 },
             );
             (fb, cb)
@@ -2198,16 +2393,26 @@ pub(super) fn closing_allin_cfv(
             }
         }
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// Evaluate all 169 hero classes for a 3..=8 player non-linear ICM closing all-in
 /// inside `PreflopSolver::action_values(&path)`:
-/// 1) Consistent paired real-deck ratio estimator over 40,000 `(opponents, board)`
-///    draws across all 169 classes simultaneously (with cluster-corrected SE).
-/// 2) For 3-way spots, exact `O(|A| + |B|)` board-sweep refinement on boundary classes
-///    whose cluster-corrected MC CI95 is near zero (`|diff| < 1.5 * ci95`, up to 6 classes),
-///    plus explicit compatibility checks for any unobserved class.
+/// 1) Paired real-deck Monte Carlo ratio estimator over 40,000 `(opponents, board)`
+///    draws across all 169 classes simultaneously (sampling error remains on
+///    non-boundary classes; use [`PreflopSolver::joint_closing_call`] for exact
+///    3-way or custom-budget single-hand EV).
+/// 2) Conditional refinement for sign-uncertain boundary classes (`|diff| < 1.5 * ci95`):
+///    - 3-way (`k = 3`): exact `S_4`-canonical board sweep (up to 6 boundary classes +
+///      any rare compatible unobserved classes).
+///    - 4..=8-way (`k = 4..=8`): adaptive conditional paired MC (`250,000` draws,
+///      pooling an extra `1,000,000` disjoint draws to `1,250,000` total when still
+///      within `1.5 * ci95`, up to 48 classes). Intervals still straddling zero after
+///      the `1.25M` budget remain unresolved (`diff_ci95 ≈ ±3.5..4.0` prize units) and
+///      are not guaranteed exact.
+///
+/// Reuses an existing refined cache entry ONLY when normalized opponent distributions
+/// match bit-for-bit (`exact_refined && last_opp_dists == opp_dists`).
 pub(super) fn action_values_for_closing_allin(
     s: &PreflopSolver,
     node: usize,
@@ -2245,12 +2450,17 @@ pub(super) fn action_values_for_closing_allin(
     let Some(opp_dists) = normalized_opp_dists(reaches, &opp_seats) else {
         return Ok(None);
     };
+    let focus_class = s
+        .closing_focus
+        .and_then(|(target, cls)| (target == node).then_some(cls).flatten());
 
-    // Reuse an already exact-refined cache entry if opponent distributions match.
+    // Reuse an exact-refined cache entry ONLY on bit-identical opponent distributions
+    // and matching refinement scope (never reuse approximate training entries or fuzzy L1 matches).
     {
         let guard = s.closing_cache.lock().unwrap();
         if let Some(entry) = guard.get(&node) {
-            if entry.exact_refined && max_dist_l1(&entry.opp_dists, &opp_dists) <= 1e-4 {
+            let scope_ok = entry.refined_class.is_none() || entry.refined_class == focus_class;
+            if entry.exact_refined && scope_ok && entry.last_opp_dists == opp_dists {
                 let mut out = vec![None; 2 * NUM_CLASSES];
                 for h in 0..NUM_CLASSES {
                     out[info.fold_idx * NUM_CLASSES + h] = entry.fold_bb[h];
@@ -2290,18 +2500,22 @@ pub(super) fn action_values_for_closing_allin(
         true,
         &stop_check,
     )?;
-    let (fold_bb, call_bb) = finalize_bb_values(s, &spot, &stats, scale, hero_start, true)?;
+    let (fold_bb, call_bb, diff_ci95) =
+        finalize_bb_values(s, &spot, &stats, scale, hero_start, true, focus_class)?;
 
     {
         let mut guard = s.closing_cache.lock().unwrap();
         guard.insert(
             node,
             ClosingNodeCache {
-                opp_dists,
+                stats_anchor: opp_dists.clone(),
+                last_opp_dists: opp_dists,
                 stats,
                 fold_bb,
                 call_bb,
+                diff_ci95,
                 exact_refined: true,
+                refined_class: focus_class,
             },
         );
     }
@@ -2315,6 +2529,39 @@ pub(super) fn action_values_for_closing_allin(
 }
 
 impl PreflopSolver {
+    /// Configure which closing all-in node uses paired joint payoffs during
+    /// `iterate()` / checkpoint / RNR traversals:
+    /// - `None` (default): applies only to closing 3..=8 non-linear ICM/PKO
+    ///   nodes whose entire ancestor path is locked or frozen (`ancestors_fixed`),
+    ///   keeping open 8-max trees at baseline speed.
+    /// - `Some((path, class))`: restricts joint evaluation in `iterate()` strictly
+    ///   to `walk(path)?.0` (enabling it even with free/adapting opponents when
+    ///   that node is a closing all-in, and skipping all other closing leaves if
+    ///   `path` is non-closing). Optional `class` (`0..169`) prioritizes that
+    ///   hero class during boundary refinement on the focused node.
+    pub fn set_closing_focus(
+        &mut self,
+        focus: Option<(&[usize], Option<usize>)>,
+    ) -> Result<(), String> {
+        let next = match focus {
+            None => None,
+            Some((path, class)) => {
+                let (node, _) = self.walk(path)?;
+                if let Some(h) = class {
+                    if h >= NUM_CLASSES {
+                        return Err(format!("invalid hand class {h}"));
+                    }
+                }
+                Some((node, class))
+            }
+        };
+        if self.closing_focus != next {
+            self.closing_focus = next;
+            self.closing_cache.lock().unwrap().clear();
+        }
+        Ok(())
+    }
+
     /// True when `path` ends at a closing all-in Fold/Call decision (both actions
     /// lead directly to terminal nodes with at most one live seat holding chips
     /// behind). Returns `false` when further preflop or postflop betting remains.
