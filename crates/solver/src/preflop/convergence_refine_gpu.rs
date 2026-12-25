@@ -300,6 +300,7 @@ impl PreflopSolver {
             balanced_cache: Default::default(),
             closing_cache: Default::default(),
             closing_focus: None,
+            closing_focus_path: Vec::new(),
         };
         let learning: std::collections::HashSet<usize> = plan["learning_node_indices"]
             .as_array()

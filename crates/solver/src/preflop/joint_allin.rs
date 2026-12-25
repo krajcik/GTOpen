@@ -13,6 +13,9 @@ use std::collections::HashMap;
 
 use rayon::prelude::*;
 
+#[cfg(target_os = "macos")]
+mod metal;
+
 use super::{
     equity::{class_index, class_parts, class_prob, EquityTable, TieTable, EXACT, NUM_CLASSES},
     icm::IcmConfig,
@@ -1465,6 +1468,138 @@ pub fn evaluate_closing_call(
     if opts.samples < 2 {
         return Err("Monte Carlo evaluation requires at least 2 samples".into());
     }
+    let never_stop = || false;
+    evaluate_closing_call_mc(
+        spot,
+        hero_cards,
+        &settled_call,
+        &settled_fold,
+        &mut pricer_call,
+        &mut pricer_fold,
+        scale,
+        hero_start,
+        opts.samples,
+        opts.seed,
+        &never_stop,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_closing_call_mc(
+    spot: &ClosingCallSpot,
+    hero_cards: (Card, Card),
+    settled_call: &SettledShowdown,
+    settled_fold: &SettledShowdown,
+    pricer_call: &mut BranchPricer,
+    pricer_fold: &mut BranchPricer,
+    scale: f64,
+    hero_start: f64,
+    samples: u64,
+    seed: u64,
+    stop_check: &(dyn Fn() -> bool + Sync),
+) -> Result<JointClosingCall, String> {
+    #[cfg(target_os = "macos")]
+    if samples >= metal::METAL_MIN_SAMPLES && metal::is_available() {
+        let mut prepared =
+            metal::PreparedMetalSpot::new(spot, hero_cards, settled_call, settled_fold)?;
+        match prepared.run(samples, seed, pricer_call, pricer_fold, stop_check) {
+            metal::MetalRunOutcome::Done(st) => {
+                return Ok(build_mc_result(
+                    st.fold_ev,
+                    st.call_ev,
+                    st.diff_ev,
+                    st.diff_ci95,
+                    st.chip_diff_bb,
+                    st.main_pot_share,
+                    st.any_bounty_prob,
+                    st.bounty_without_main_prob,
+                    st.mean_call_cash_bounty,
+                    st.samples,
+                    scale,
+                    hero_start,
+                    settled_call,
+                    settled_fold,
+                ));
+            }
+            metal::MetalRunOutcome::Stopped => {
+                return Err("stopped before the values were worked out".into());
+            }
+            metal::MetalRunOutcome::Exhausted | metal::MetalRunOutcome::Unavailable => {}
+        }
+    }
+
+    evaluate_closing_call_cpu_mc(
+        spot,
+        hero_cards,
+        settled_call,
+        settled_fold,
+        pricer_call,
+        pricer_fold,
+        scale,
+        hero_start,
+        samples,
+        seed,
+        stop_check,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_mc_result(
+    fold_ev: f64,
+    call_ev: f64,
+    diff_ev: f64,
+    diff_ci95: f64,
+    chip_diff_bb: f64,
+    main_pot_share: f64,
+    any_bounty_prob: f64,
+    bounty_without_main_prob: f64,
+    mean_call_cash_bounty: f64,
+    samples: u64,
+    scale: f64,
+    hero_start: f64,
+    settled_call: &SettledShowdown,
+    settled_fold: &SettledShowdown,
+) -> JointClosingCall {
+    JointClosingCall {
+        fold_ev,
+        call_ev,
+        diff_ev,
+        fold_ev_bb: (fold_ev - hero_start) * scale,
+        call_ev_bb: (call_ev - hero_start) * scale,
+        diff_ev_bb: diff_ev * scale,
+        bb_per_prize: scale,
+        diff_ci95,
+        chip_diff_bb,
+        main_pot_share,
+        any_bounty_prob,
+        bounty_without_main_prob,
+        mean_call_cash_bounty,
+        samples,
+        exact: false,
+        call_pots: settled_call.pots.clone(),
+        fold_pots: settled_fold.pots.clone(),
+        call_refund: settled_call.refund,
+        fold_refund: settled_fold.refund,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_closing_call_cpu_mc(
+    spot: &ClosingCallSpot,
+    hero_cards: (Card, Card),
+    settled_call: &SettledShowdown,
+    settled_fold: &SettledShowdown,
+    pricer_call: &BranchPricer,
+    pricer_fold: &BranchPricer,
+    scale: f64,
+    hero_start: f64,
+    samples: u64,
+    seed: u64,
+    stop_check: &(dyn Fn() -> bool + Sync),
+) -> Result<JointClosingCall, String> {
+    let (h1, h2) = hero_cards;
+    let hero_mask = (1u64 << h1) | (1u64 << h2);
+    let k = spot.call_live.count_ones() as usize;
     let mut opp_seats = Vec::with_capacity(k - 1);
     let mut samplers = Vec::with_capacity(k - 1);
     for &(seat, ref range) in &spot.opponent_ranges {
@@ -1474,26 +1609,30 @@ pub fn evaluate_closing_call(
         samplers.push(s);
     }
 
-    let chunks = 8usize.min(opts.samples as usize).max(1);
-    let base_per = opts.samples / chunks as u64;
-    let extra = opts.samples % chunks as u64;
+    let chunks = 8usize.min(samples as usize).max(1);
+    let base_per = samples / chunks as u64;
+    let extra = samples % chunks as u64;
 
     let partials: Result<Vec<_>, String> = (0..chunks)
         .into_par_iter()
         .map(|cid| {
             let count = base_per + u64::from((cid as u64) < extra);
             let chunk_seed =
-                Rng::new(opts.seed ^ (cid as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)).next_u64();
+                Rng::new(seed ^ (cid as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)).next_u64();
             let mut rng = Rng::new(chunk_seed);
             let mut pc = pricer_call.clone_empty_cache();
             let mut pf = pricer_fold.clone_empty_cache();
             let mut opp_hands = [(0u8, 0u8); 7];
             let mut deck = [0u8; 52];
             let mut ranks = [0u32; 9];
-            let (mut s_call, mut s_fold, mut s_d2, mut s_chip) = (0.0, 0.0, 0.0, 0.0);
+            let (mut s_call, mut s_fold, mut s_chip) = (0.0, 0.0, 0.0);
             let (mut s_main, mut s_b_any, mut s_b_nomain, mut s_cash) = (0.0, 0.0, 0.0, 0.0);
+            let (mut d0, mut sum_u, mut sum_u2) = (0.0, 0.0, 0.0);
 
-            for _ in 0..count {
+            for step in 0..count {
+                if step & 255 == 0 && stop_check() {
+                    return Err("stopped before the values were worked out".into());
+                }
                 let (b, _) = sample_opponents_and_board(
                     &samplers,
                     hero_mask,
@@ -1509,9 +1648,14 @@ pub fn evaluate_closing_call(
                 let (kc, (vc, cash_c, fin_c)) = pc.eval_ranks(&ranks);
                 let (_, (vf, _, fin_f)) = pf.eval_ranks(&ranks);
                 let d = vc - vf;
+                if step == 0 {
+                    d0 = d;
+                }
+                let u = d - d0;
+                sum_u += u;
+                sum_u2 += u * u;
                 s_call += vc;
                 s_fold += vf;
-                s_d2 += d * d;
                 s_chip += fin_c - fin_f;
                 let ms = if kc.masks[0] & (1 << spot.hero) != 0 {
                     1.0 / kc.masks[0].count_ones() as f64
@@ -1527,42 +1671,56 @@ pub fn evaluate_closing_call(
                     }
                 }
             }
+            let nf = count as f64;
+            let mean_d = d0 + sum_u / nf;
+            let m2 = (sum_u2 - sum_u * sum_u / nf).max(0.0);
             Ok((
-                s_call, s_fold, s_d2, s_chip, s_main, s_b_any, s_b_nomain, s_cash,
+                count, mean_d, m2, s_call, s_fold, s_chip, s_main, s_b_any, s_b_nomain, s_cash,
             ))
         })
         .collect();
 
     let partials = partials?;
-    let nf = opts.samples as f64;
-    let call_ev = partials.iter().map(|x| x.0).sum::<f64>() / nf;
-    let fold_ev = partials.iter().map(|x| x.1).sum::<f64>() / nf;
+    let mut tot_n = 0.0f64;
+    let mut tot_mean_d = 0.0f64;
+    let mut tot_m2 = 0.0f64;
+    for &(cnt, mean_d, m2, ..) in &partials {
+        let nf = cnt as f64;
+        if tot_n == 0.0 {
+            tot_n = nf;
+            tot_mean_d = mean_d;
+            tot_m2 = m2;
+        } else {
+            let new_n = tot_n + nf;
+            let delta = mean_d - tot_mean_d;
+            tot_mean_d += delta * (nf / new_n);
+            tot_m2 += m2 + delta * delta * (tot_n * nf / new_n);
+            tot_n = new_n;
+        }
+    }
+    let nf = samples as f64;
+    let call_ev = partials.iter().map(|x| x.3).sum::<f64>() / nf;
+    let fold_ev = partials.iter().map(|x| x.4).sum::<f64>() / nf;
     let diff_ev = call_ev - fold_ev;
-    let sum_d2: f64 = partials.iter().map(|x| x.2).sum();
-    let sample_var = ((sum_d2 - nf * diff_ev * diff_ev) / (nf - 1.0)).max(0.0);
+    let sample_var = (tot_m2 / (nf - 1.0)).max(0.0);
     let diff_ci95 = 1.96 * (sample_var / nf).sqrt();
 
-    Ok(JointClosingCall {
+    Ok(build_mc_result(
         fold_ev,
         call_ev,
         diff_ev,
-        fold_ev_bb: (fold_ev - hero_start) * scale,
-        call_ev_bb: (call_ev - hero_start) * scale,
-        diff_ev_bb: diff_ev * scale,
-        bb_per_prize: scale,
         diff_ci95,
-        chip_diff_bb: partials.iter().map(|x| x.3).sum::<f64>() / nf,
-        main_pot_share: partials.iter().map(|x| x.4).sum::<f64>() / nf,
-        any_bounty_prob: partials.iter().map(|x| x.5).sum::<f64>() / nf,
-        bounty_without_main_prob: partials.iter().map(|x| x.6).sum::<f64>() / nf,
-        mean_call_cash_bounty: partials.iter().map(|x| x.7).sum::<f64>() / nf,
-        samples: opts.samples,
-        exact: false,
-        call_pots: settled_call.pots,
-        fold_pots: settled_fold.pots,
-        call_refund: settled_call.refund,
-        fold_refund: settled_fold.refund,
-    })
+        partials.iter().map(|x| x.5).sum::<f64>() / nf,
+        partials.iter().map(|x| x.6).sum::<f64>() / nf,
+        partials.iter().map(|x| x.7).sum::<f64>() / nf,
+        partials.iter().map(|x| x.8).sum::<f64>() / nf,
+        partials.iter().map(|x| x.9).sum::<f64>() / nf,
+        samples,
+        scale,
+        hero_start,
+        settled_call,
+        settled_fold,
+    ))
 }
 
 /// True when `icm` has non-linear payoffs for a table of `n_table` seats
@@ -1974,6 +2132,152 @@ fn combine_paired_mc(a: &JointClosingCall, b: &JointClosingCall) -> (f64, f64, f
     (fold_ev, call_ev, diff_ci95)
 }
 
+#[cfg(target_os = "macos")]
+fn metal_refinement_available() -> bool {
+    metal::is_available()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn metal_refinement_available() -> bool {
+    false
+}
+
+/// Stepped geometric refinement for one 4..=8 boundary class, pooling disjoint
+/// paired MC batches via [`combine_paired_mc`] with a Bonferroni-corrected
+/// stopping boundary `|diff| > z * SE` across sequential looks and a hard cap.
+#[allow(clippy::too_many_arguments)]
+fn refine_boundary_class_stepped(
+    spot: &ClosingCallSpot,
+    hero_cards: (Card, Card),
+    settled_call: &SettledShowdown,
+    settled_fold: &SettledShowdown,
+    pricer_call: &mut BranchPricer,
+    pricer_fold: &mut BranchPricer,
+    scale: f64,
+    hero_start: f64,
+    seed_base: u64,
+    stop_check: &(dyn Fn() -> bool + Sync),
+) -> Result<(f64, f64, f64), String> {
+    // Two-sided Bonferroni alpha = 0.05 across M sequential looks:
+    // Metal (M = 5, 256k -> 1M -> 4M -> 16M -> 64M): Phi^-1(1 - 0.05 / 10) = 2.575829
+    // CPU   (M = 2, 256k -> 1.28M):                  Phi^-1(1 - 0.05 /  4) = 2.241403
+    const METAL_STAGES: &[u64] = &[256_000, 768_000, 3_072_000, 12_288_000, 49_152_000];
+    const METAL_STOP_Z: f64 = 2.575_829_303_548_900_4;
+    const CPU_STAGES: &[u64] = &[256_000, 1_024_000];
+    const CPU_STOP_Z: f64 = 2.241_402_727_604_947;
+
+    let mut use_metal = metal_refinement_available();
+    #[cfg(target_os = "macos")]
+    let mut prepared_metal = if use_metal {
+        Some(metal::PreparedMetalSpot::new(
+            spot,
+            hero_cards,
+            settled_call,
+            settled_fold,
+        )?)
+    } else {
+        None
+    };
+
+    let (stages, stop_z) = if use_metal {
+        (METAL_STAGES, METAL_STOP_Z)
+    } else {
+        (CPU_STAGES, CPU_STOP_Z)
+    };
+
+    let mut pooled: Option<JointClosingCall> = None;
+    for (stage_idx, &stage_draws) in stages.iter().enumerate() {
+        if stop_check() {
+            return Err("stopped before the values were worked out".into());
+        }
+        // If Metal exhausted/failed on an earlier stage, do not run deep 4M..64M stages on CPU.
+        if !use_metal && stage_idx >= CPU_STAGES.len() {
+            break;
+        }
+        let stage_seed =
+            Rng::new(seed_base ^ (stage_idx as u64).wrapping_mul(0x517c_c1b7_2722_0a95)).next_u64();
+
+        let mut batch: Option<JointClosingCall> = None;
+        #[cfg(target_os = "macos")]
+        if use_metal {
+            if let Some(prep) = prepared_metal.as_mut() {
+                match prep.run(
+                    stage_draws,
+                    stage_seed,
+                    pricer_call,
+                    pricer_fold,
+                    stop_check,
+                ) {
+                    metal::MetalRunOutcome::Done(st) => {
+                        batch = Some(build_mc_result(
+                            st.fold_ev,
+                            st.call_ev,
+                            st.diff_ev,
+                            st.diff_ci95,
+                            st.chip_diff_bb,
+                            st.main_pot_share,
+                            st.any_bounty_prob,
+                            st.bounty_without_main_prob,
+                            st.mean_call_cash_bounty,
+                            st.samples,
+                            scale,
+                            hero_start,
+                            settled_call,
+                            settled_fold,
+                        ));
+                    }
+                    metal::MetalRunOutcome::Stopped => {
+                        return Err("stopped before the values were worked out".into());
+                    }
+                    metal::MetalRunOutcome::Exhausted | metal::MetalRunOutcome::Unavailable => {
+                        use_metal = false;
+                    }
+                }
+            }
+        }
+        let batch = match batch {
+            Some(b) => b,
+            None => evaluate_closing_call_cpu_mc(
+                spot,
+                hero_cards,
+                settled_call,
+                settled_fold,
+                pricer_call,
+                pricer_fold,
+                scale,
+                hero_start,
+                stage_draws.min(1_024_000),
+                stage_seed,
+                stop_check,
+            )?,
+        };
+
+        let next = match pooled {
+            None => batch,
+            Some(prev) => {
+                let (f_ev, c_ev, ci95) = combine_paired_mc(&prev, &batch);
+                JointClosingCall {
+                    fold_ev: f_ev,
+                    call_ev: c_ev,
+                    diff_ev: c_ev - f_ev,
+                    diff_ci95: ci95,
+                    samples: prev.samples + batch.samples,
+                    ..prev
+                }
+            }
+        };
+        let se = next.diff_ci95 / 1.96;
+        let resolved = se == 0.0 || next.diff_ev.abs() > stop_z * se;
+        pooled = Some(next);
+        if resolved {
+            break;
+        }
+    }
+
+    let final_res = pooled.expect("at least one refinement stage ran");
+    Ok((final_res.fold_ev, final_res.call_ev, final_res.diff_ci95))
+}
+
 type ClassActionEvs = (
     [Option<f32>; NUM_CLASSES],
     [Option<f32>; NUM_CLASSES],
@@ -2080,10 +2384,10 @@ fn finalize_bb_values(
                 }
             }
         } else {
-            // Bounded adaptive two-stage conditional paired MC refinement for sign-uncertain
-            // 4..=8 boundary classes (|diff| < 1.5 * ci95, up to 48 classes; or only the
-            // focused hero class when `focus_class` is set):
-            // 250k draws first; if still within 1.5 * ci95 of zero, escalate to 1M draws.
+            // Stepped adaptive paired MC refinement for sign-uncertain 4..=8 boundary
+            // classes (|diff| < 1.5 * ci95, up to 48 classes; or only the focused hero
+            // class when `focus_class` is set), pooling disjoint stages with a
+            // Bonferroni-corrected stopping rule up to 64M draws on Metal (1.28M on CPU).
             boundary.sort_by(|a, b| a.0.total_cmp(&b.0));
             let refine_targets: Vec<usize> = match focus_class {
                 Some(fc) => boundary
@@ -2094,70 +2398,65 @@ fn finalize_bb_values(
                     .collect(),
                 None => boundary.iter().take(48).map(|&(_, h)| h).collect(),
             };
-            for h in refine_targets {
-                if s.stop_requested() {
-                    return Err("stopped before the values were worked out".into());
-                }
-                let hc = canonical_combo(h);
-                let seed1 = 0x7a11_4801_u64 ^ ((spot.call_live as u64) << 16) ^ (h as u64);
-                let res1 = evaluate_closing_call(
-                    spot,
-                    hc,
-                    Some(&s.eq),
-                    JointAllInOptions {
-                        samples: 250_000,
-                        seed: seed1,
-                        exact_three_way: false,
-                    },
-                )?;
-                if res1.diff_ci95 > 0.0 && res1.diff_ev.abs() < 1.5 * res1.diff_ci95 {
-                    if s.stop_requested() {
+            if !refine_targets.is_empty() || !missing.is_empty() {
+                let settled_call =
+                    settle_showdown_pots(&spot.antes, &spot.call_invested, spot.call_live)?;
+                let settled_fold =
+                    settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live)?;
+                let mut pricer_call =
+                    BranchPricer::new(&spot.start_stacks, &settled_call, &spot.icm, spot.hero)?;
+                let mut pricer_fold =
+                    BranchPricer::new(&spot.start_stacks, &settled_fold, &spot.icm, spot.hero)?;
+
+                for h in refine_targets {
+                    if stop_check() {
                         return Err("stopped before the values were worked out".into());
                     }
-                    let res2 = evaluate_closing_call(
+                    let hc = canonical_combo(h);
+                    let seed1 = 0x7a11_4801_u64 ^ ((spot.call_live as u64) << 16) ^ (h as u64);
+                    let (f_ev, c_ev, ci95) = refine_boundary_class_stepped(
                         spot,
                         hc,
-                        Some(&s.eq),
-                        JointAllInOptions {
-                            samples: 1_000_000,
-                            seed: seed1 ^ 0x517c_c1b7_2722_0a95,
-                            exact_three_way: false,
-                        },
+                        &settled_call,
+                        &settled_fold,
+                        &mut pricer_call,
+                        &mut pricer_fold,
+                        scale,
+                        hero_start,
+                        seed1,
+                        &stop_check,
                     )?;
-                    // Pool both disjoint batches (250k + 1M = 1.25M draws) via exact paired moments.
-                    let (f_ev, c_ev, ci95) = combine_paired_mc(&res1, &res2);
                     fold_prize[h] = Some(f_ev);
                     call_prize[h] = Some(c_ev);
                     diff_ci95[h] = Some(ci95 as f32);
-                } else {
-                    fold_prize[h] = Some(res1.fold_ev);
-                    call_prize[h] = Some(res1.call_ev);
-                    diff_ci95[h] = Some(res1.diff_ci95 as f32);
                 }
-            }
-            // Explicitly check unobserved classes so rare compatible hands never return false None.
-            for h in missing {
-                if s.stop_requested() {
-                    return Err("stopped before the values were worked out".into());
+                // Explicitly check unobserved classes so rare compatible hands never return false None.
+                for h in missing {
+                    if stop_check() {
+                        return Err("stopped before the values were worked out".into());
+                    }
+                    let (h1, h2) = canonical_combo(h);
+                    let hmask = (1u64 << h1) | (1u64 << h2);
+                    if !has_compatible_deal(&spot.opponent_ranges, hmask, &stop_check)? {
+                        continue;
+                    }
+                    let res = evaluate_closing_call_mc(
+                        spot,
+                        (h1, h2),
+                        &settled_call,
+                        &settled_fold,
+                        &mut pricer_call,
+                        &mut pricer_fold,
+                        scale,
+                        hero_start,
+                        10_000,
+                        0x7a11_2b01_u64 ^ (h as u64),
+                        &stop_check,
+                    )?;
+                    fold_prize[h] = Some(res.fold_ev);
+                    call_prize[h] = Some(res.call_ev);
+                    diff_ci95[h] = Some(res.diff_ci95 as f32);
                 }
-                let (h1, h2) = canonical_combo(h);
-                let hmask = (1u64 << h1) | (1u64 << h2);
-                if !has_compatible_deal(&spot.opponent_ranges, hmask, &stop_check)? {
-                    continue;
-                }
-                let res = evaluate_closing_call(
-                    spot,
-                    (h1, h2),
-                    Some(&s.eq),
-                    JointAllInOptions {
-                        samples: 10_000,
-                        seed: 0x7a11_2b01_u64 ^ (h as u64),
-                        exact_three_way: false,
-                    },
-                )?;
-                fold_prize[h] = Some(res.fold_ev);
-                call_prize[h] = Some(res.call_ev);
-                diff_ci95[h] = Some(res.diff_ci95 as f32);
             }
         }
     }
@@ -2556,8 +2855,8 @@ impl PreflopSolver {
         &mut self,
         focus: Option<(&[usize], Option<usize>)>,
     ) -> Result<(), String> {
-        let next = match focus {
-            None => None,
+        let (next, next_path) = match focus {
+            None => (None, Vec::new()),
             Some((path, class)) => {
                 let (node, _) = self.walk(path)?;
                 if let Some(h) = class {
@@ -2565,11 +2864,19 @@ impl PreflopSolver {
                         return Err(format!("invalid hand class {h}"));
                     }
                 }
-                Some((node, class))
+                let mut ancestors = Vec::with_capacity(path.len());
+                let mut cur = 0usize;
+                for &a in path {
+                    ancestors.push((cur, a));
+                    cur = self.child(cur, a);
+                }
+                debug_assert_eq!(cur, node);
+                (Some((node, class)), ancestors)
             }
         };
-        if self.closing_focus != next {
+        if self.closing_focus != next || self.closing_focus_path != next_path {
             self.closing_focus = next;
+            self.closing_focus_path = next_path;
             self.closing_cache.lock().unwrap().clear();
         }
         Ok(())

@@ -274,6 +274,40 @@ impl PreflopSolver {
             .collect()
     }
 
+    fn rnr_focus_ancestors_all_fixed(&self, f: &PfFree) -> bool {
+        self.closing_focus.is_some()
+            && !self.closing_focus_path.is_empty()
+            && self.closing_focus_path.iter().all(|&(anc, _)| {
+                let actor = self.nodes[anc].actor as usize;
+                self.point_locks.contains_key(&(anc as u32))
+                    || ((self.forced_sigma(anc).is_some() || self.seat_frozen[actor])
+                        && f.slot_of[actor].is_none())
+            })
+    }
+
+    fn rnr_subtree_has_mutable(&self, f: &PfFree, root: usize, tp: usize) -> bool {
+        let mut stack = vec![root];
+        while let Some(u) = stack.pop() {
+            let nd = &self.nodes[u];
+            if nd.kind != KIND_ACTION {
+                continue;
+            }
+            let actor = nd.actor as usize;
+            if tp < self.n {
+                if actor == tp && !self.seat_frozen[actor] && self.forced_sigma(u).is_none() {
+                    return true;
+                }
+            } else if f.seats[tp - self.n] == actor && !self.point_locks.contains_key(&(u as u32)) {
+                return true;
+            }
+            let cs = nd.child_start as usize;
+            for a in 0..nd.actions.len() {
+                stack.push(self.children[cs + a] as usize);
+            }
+        }
+        false
+    }
+
     /// One learning pass for traverser `tp` (the hero, or n + j for slot j's
     /// free type): `traverse` mode 0 with the type split.
     #[allow(clippy::too_many_arguments)]
@@ -286,6 +320,7 @@ impl PreflopSolver {
         mix: &[f32],
         depth: u32,
         ancestors_fixed: bool,
+        focus_prune: bool,
     ) -> Option<Vec<f32>> {
         let ps = self.seat_of(f, tp);
         let nd = &self.nodes[node];
@@ -315,9 +350,10 @@ impl PreflopSolver {
             None => sigma.copy_from_slice(&self.average_strategy(node)),
         }
         // the free type, learning at every node it owns
+        let point_locked = self.point_locks.contains_key(&(node as u32));
         let own_free = slot.is_some_and(|j| tp == self.n + j);
         let sig_free = slot.map(|_| self.free_sigma(f, node, true));
-        let free_learns = own_free && !self.point_locks.contains_key(&(node as u32));
+        let free_learns = own_free && !point_locked;
         let own = if own_free {
             sig_free.as_ref().unwrap()
         } else {
@@ -327,9 +363,26 @@ impl PreflopSolver {
         // prune actions no type plays, except the traverser's refresh passes
         let refresh = updates
             && (self.iteration < PRUNE_WARMUP || self.iteration.is_multiple_of(PRUNE_REFRESH));
+        let focus_only = if focus_prune {
+            self.closing_focus_path
+                .get(depth as usize)
+                .and_then(|&(anc, act)| (anc == node).then_some(act))
+        } else {
+            None
+        };
+        let own_forced = if own_free {
+            point_locked
+        } else {
+            forced.is_some()
+        };
+        let opp_forced = forced.is_some() && (slot.is_none() || point_locked);
         let skipped: Vec<bool> = (0..na)
             .map(|a| {
-                if !self.prune || na == 1 || (actor == ps && refresh) {
+                if focus_only.is_some_and(|only| a != only) {
+                    return true;
+                }
+                let skip_zero = self.prune || if actor == ps { own_forced } else { opp_forced };
+                if !skip_zero || na == 1 || (actor == ps && refresh) {
                     return false;
                 }
                 let zero = |s: &[f32]| {
@@ -346,7 +399,6 @@ impl PreflopSolver {
             .collect();
         let free_ix = slot.map(|j| self.n + j);
         let (base_read, base_free) = (reaches[actor].clone(), free_ix.map(|k| reaches[k].clone()));
-        let point_locked = self.point_locks.contains_key(&(node as u32));
         let next_fixed = ancestors_fixed
             && (point_locked
                 || ((forced.is_some() || self.seat_frozen[actor])
@@ -372,6 +424,7 @@ impl PreflopSolver {
                     mix,
                     depth,
                     next_fixed,
+                    focus_prune,
                 )?,
             }
         } else {
@@ -391,6 +444,7 @@ impl PreflopSolver {
                 mix,
                 depth,
                 next_fixed,
+                focus_prune,
             )?
         };
         let mut out = vec![0f32; NUM_CLASSES];
@@ -451,6 +505,7 @@ impl PreflopSolver {
         mix: &[f32],
         depth: u32,
         next_fixed: bool,
+        focus_prune: bool,
     ) -> Option<Vec<Vec<f32>>> {
         let scale = |r: &mut [Vec<f32>], a: usize| {
             scale_types(
@@ -480,6 +535,7 @@ impl PreflopSolver {
                         mix,
                         depth + 1,
                         next_fixed,
+                        focus_prune,
                     )
                 })
                 .collect()
@@ -499,6 +555,7 @@ impl PreflopSolver {
                     mix,
                     depth + 1,
                     next_fixed,
+                    focus_prune,
                 ) {
                     Some(v) => vals.push(v),
                     None => {
@@ -569,16 +626,24 @@ impl PreflopSolver {
         // is frozen or forced: that is its bleed; mode 3 for adaptive
         // profiles only at learning nodes); a free type is bound only by
         // point locks
+        let point_locked = self.point_locks.contains_key(&(node as u32));
         let maximize = actor == ps
             && if own_free {
-                !self.point_locks.contains_key(&(node as u32))
+                !point_locked
             } else {
                 !self.constrained_br(ps) || (forced.is_none() && !self.seat_frozen[actor])
             };
         let free_ix = slot.map(|j| self.n + j);
+        let own_forced = if own_free {
+            point_locked
+        } else {
+            forced.is_some()
+        };
+        let opp_forced = forced.is_some() && (slot.is_none() || point_locked);
         let skipped: Vec<bool> = (0..na)
             .map(|a| {
-                if !self.prune || na == 1 || (actor == ps && maximize) {
+                let skip_zero = self.prune || if actor == ps { own_forced } else { opp_forced };
+                if !skip_zero || na == 1 || (actor == ps && maximize) {
                     return false;
                 }
                 let zero = |s: &[f32]| {
@@ -595,7 +660,6 @@ impl PreflopSolver {
             .collect();
         let (base_read, base_free) = (reaches[actor].clone(), free_ix.map(|k| reaches[k].clone()));
         let zero = || (vec![0f32; NUM_CLASSES], vec![0f32; NUM_CLASSES]);
-        let point_locked = self.point_locks.contains_key(&(node as u32));
         let next_fixed = ancestors_fixed
             && (point_locked
                 || ((forced.is_some() || self.seat_frozen[actor])
@@ -774,16 +838,23 @@ impl PreflopSolver {
         let f = self.pf_free.take().expect("synced above");
         let mix = vec![mix; f.seats.len()];
         let mix = &mix[..];
+        let focus_prune = self.rnr_focus_ancestors_all_fixed(&f);
+        let focus_root = self.closing_focus.map(|(n, _)| n);
         let mut passes = vec![hero];
         passes.extend((0..f.seats.len()).map(|j| self.n + j));
         for tp in passes {
+            if focus_prune
+                && focus_root.is_some_and(|root| !self.rnr_subtree_has_mutable(&f, root, tp))
+            {
+                continue;
+            }
             if self.stop_requested() {
                 self.pf_free = Some(f);
                 return false;
             }
             let mut reaches = self.rnr_root_reaches(&f);
             if self
-                .traverse_rnr_inner(&f, 0, tp, &mut reaches, mix, 0, true)
+                .traverse_rnr_inner(&f, 0, tp, &mut reaches, mix, 0, true, focus_prune)
                 .is_none()
             {
                 self.pf_free = Some(f);
