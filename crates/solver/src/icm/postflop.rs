@@ -172,13 +172,13 @@ impl IcmPricer {
         }
     }
 
-    /// The stack that counts as nothing left. A bounty is all or nothing, so
-    /// with bounties it allows for stacks that come from sums of `f32`.
+    /// Floating-point zero tolerance for final stacks (`f64` arithmetic only).
+    /// Scales with the largest reference stack at `1e-12` so `f64` rounding
+    /// never saves a truly busted player while any positive live remainder
+    /// (even 1 chip out of tens of millions, in chips or BB) stays alive.
     fn busted(&self) -> f64 {
-        match self.bounties {
-            Some(_) => 1e-6 * self.reference.iter().sum::<f64>(),
-            None => 1e-9,
-        }
+        let scale = self.reference.iter().copied().fold(1.0f64, f64::max);
+        1e-12 * scale
     }
 
     /// The hand players left without chips, as a mask of bits, when the game

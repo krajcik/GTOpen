@@ -25,16 +25,16 @@ use crate::icm::postflop::{IcmPricer, PostflopIcm};
 /// player's hand strength (higher wins), and for each live player who won the
 /// last pot they were in, as a mask of bits. Pots are settled layer by
 /// layer; folded players contribute but cannot win. No rake.
-fn settle(node: &MwNode, strength: [i32; NP]) -> ([f64; NP], [u32; NP]) {
-    let put = node.put.map(|x| x as f64);
+fn settle(live: u8, put: [f64; NP], strength: [i32; NP]) -> ([f64; NP], [u32; NP]) {
+    let eps = 1e-12 * put.iter().copied().fold(1.0f64, f64::max);
     let mut levels: Vec<f64> = put.to_vec();
     levels.sort_by(f64::total_cmp);
-    levels.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    levels.dedup_by(|a, b| (*a - *b).abs() <= eps);
     let mut won = [0f64; NP];
     let mut last = [0u32; NP];
     let mut prev = 0.0;
     for &lv in &levels {
-        let payers: Vec<usize> = (0..NP).filter(|&i| put[i] >= lv - 1e-7).collect();
+        let payers: Vec<usize> = (0..NP).filter(|&i| put[i] >= lv - eps).collect();
         let amount = (lv - prev) * payers.len() as f64;
         prev = lv;
         if amount <= 0.0 {
@@ -43,7 +43,7 @@ fn settle(node: &MwNode, strength: [i32; NP]) -> ([f64; NP], [u32; NP]) {
         let contenders: Vec<usize> = payers
             .iter()
             .copied()
-            .filter(|&i| node.live & (1 << i) != 0)
+            .filter(|&i| live & (1 << i) != 0)
             .collect();
         if contenders.is_empty() {
             // Only folded players paid this layer: give it back.
@@ -72,6 +72,9 @@ fn settle(node: &MwNode, strength: [i32; NP]) -> ([f64; NP], [u32; NP]) {
 pub struct MwIcm {
     pricer: IcmPricer,
     reference: [f64; NP],
+    /// Exact `f64` terminal contributions from `MwTree` so `values()` avoids
+    /// `f32` truncation noise when checking live coverage.
+    exact_puts: HashMap<(u8, [u32; NP]), [f64; NP]>,
     /// (live, put bits) -> per-player 3x3 table, as `payoff_table`, and
     /// order corrections (see `MwIcm::order`).
     tables: HashMap<(u8, [u32; NP]), IcmTable>,
@@ -93,10 +96,11 @@ impl MwIcm {
         let mut me = MwIcm {
             pricer,
             reference,
+            exact_puts: HashMap::new(),
             tables: HashMap::new(),
         };
         let mut cache = Priced::new();
-        for node in &tree.nodes {
+        for (ni, node) in tree.nodes.iter().enumerate() {
             if node.kind != KIND_TERM_FOLD && node.kind != KIND_TERM_SHOWDOWN {
                 continue;
             }
@@ -104,6 +108,7 @@ impl MwIcm {
             if me.tables.contains_key(&key) {
                 continue;
             }
+            me.exact_puts.insert(key, tree.exact_put(ni as u32));
             let t: [([[f64; 3]; 3], [f64; 4]); NP] =
                 std::array::from_fn(|p| me.table_for(node, p, &mut cache));
             me.tables.insert(key, t);
@@ -122,7 +127,13 @@ impl MwIcm {
 
     /// Every player's ICM value for given hand strengths (higher wins).
     pub fn values(&self, node: &MwNode, strength: [i32; NP], cache: &mut Priced) -> [f64; NP] {
-        let (net, last) = settle(node, strength);
+        let key = (node.live, node.put.map(f32::to_bits));
+        let put = self
+            .exact_puts
+            .get(&key)
+            .copied()
+            .unwrap_or_else(|| node.put.map(|x| x as f64));
+        let (net, last) = settle(node.live, put, strength);
         let after: [f64; NP] = std::array::from_fn(|i| self.reference[i] + net[i]);
         let out = self.pricer.knocked_out(&after);
         let takers: [u32; NP] = std::array::from_fn(|q| last[q] * (out >> q & 1));

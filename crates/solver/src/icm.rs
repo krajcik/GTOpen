@@ -144,28 +144,60 @@ pub fn icm_after_hand(
     groups: &[Group],
     payouts: &[f64],
 ) -> (Vec<f64>, Vec<f64>) {
+    icm_after_hand_ordered(before, after, groups, payouts, false)
+}
+
+/// Same as [`icm_after_hand`], with optional GG House Rules tie-breaking for
+/// simultaneous busts with equal starting stacks: when `clockwise_bust_order`
+/// is true, equal starting stacks are ranked clockwise left of the button
+/// (standard preflop seat order: `SB` highest, `BB` next, ..., `BTN` lowest;
+/// heads-up `BB` ahead of `BTN/SB`) instead of splitting places equally.
+pub fn icm_after_hand_ordered(
+    before: &[f64],
+    after: &[f64],
+    groups: &[Group],
+    payouts: &[f64],
+    clockwise_bust_order: bool,
+) -> (Vec<f64>, Vec<f64>) {
     let n = before.len();
     assert_eq!(after.len(), n);
-    let alive: Vec<usize> = (0..n).filter(|&i| after[i] > 1e-9).collect();
+    let scale = before.iter().copied().fold(1.0f64, f64::max);
+    let bust_eps = 1e-12 * scale;
+    let tie_eps = 1e-9 * scale;
+    let alive: Vec<usize> = (0..n).filter(|&i| after[i] > bust_eps).collect();
     let mut out = vec![0.0; n];
     let alive_stacks: Vec<f64> = alive.iter().map(|&i| after[i]).collect();
     let (table, field) = malmuth_harville_groups(&alive_stacks, groups, payouts);
     for (k, v) in table.into_iter().enumerate() {
         out[alive[k]] = v;
     }
-    let mut busted: Vec<usize> = (0..n).filter(|&i| after[i] <= 1e-9).collect();
-    busted.sort_by(|&a, &b| before[b].partial_cmp(&before[a]).unwrap());
+    let mut busted: Vec<usize> = (0..n).filter(|&i| after[i] <= bust_eps).collect();
+    busted.sort_by(|&a, &b| before[b].total_cmp(&before[a]));
     let pay = |place: usize| payouts.get(place).copied().unwrap_or(0.0);
     let mut place = alive.len() + groups.iter().map(|g| g.count).sum::<usize>();
+    let clockwise_pos = |seat: usize| -> usize {
+        let btn = if n <= 2 { 0 } else { n - 3 };
+        match (seat + n - btn) % n {
+            0 => n,
+            d => d,
+        }
+    };
     let mut i = 0;
     while i < busted.len() {
         let mut j = i + 1;
-        while j < busted.len() && (before[busted[j]] - before[busted[i]]).abs() <= 1e-9 {
+        while j < busted.len() && (before[busted[j]] - before[busted[i]]).abs() <= tie_eps {
             j += 1;
         }
-        let share = (place..place + (j - i)).map(pay).sum::<f64>() / (j - i) as f64;
-        for &b in &busted[i..j] {
-            out[b] = share;
+        if clockwise_bust_order && j - i > 1 {
+            busted[i..j].sort_by_key(|&s| clockwise_pos(s));
+            for (k, &b) in busted[i..j].iter().enumerate() {
+                out[b] = pay(place + k);
+            }
+        } else {
+            let share = (place..place + (j - i)).map(pay).sum::<f64>() / (j - i) as f64;
+            for &b in &busted[i..j] {
+                out[b] = share;
+            }
         }
         place += j - i;
         i = j;

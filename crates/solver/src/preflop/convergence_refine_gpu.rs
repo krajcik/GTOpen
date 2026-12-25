@@ -298,6 +298,7 @@ impl PreflopSolver {
             leaf: None,
             leaf3: None,
             balanced_cache: Default::default(),
+            closing_cache: Default::default(),
         };
         let learning: std::collections::HashSet<usize> = plan["learning_node_indices"]
             .as_array()

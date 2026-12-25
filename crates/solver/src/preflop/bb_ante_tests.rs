@@ -329,6 +329,7 @@ fn tournament_payouts_count_the_ante_in_the_big_blinds_stack() {
         field_groups: vec![],
         stack_off: 1.0,
         bounties: None,
+        clockwise_bust_order: false,
     });
     let chip = {
         let mut c = c.clone();

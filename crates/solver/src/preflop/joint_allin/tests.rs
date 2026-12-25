@@ -202,6 +202,23 @@ fn six_wiki_rows_exact_and_action_values_match_full_enumeration() {
     let cls_77 = class_index(5, 5, false);
     let cls_66 = class_index(4, 4, false);
 
+    // Verify absolute Fold and Call action_values (not just Call - Fold) against exact joint_closing_call.
+    let exact_kqs_100 = s_100
+        .joint_closing_call(&path_100, kqs, exact_opts)
+        .unwrap();
+    let av_fold_kqs = av_100[fi * NUM_CLASSES + cls_kqs].unwrap() as f64;
+    let av_call_kqs = av_100[ci * NUM_CLASSES + cls_kqs].unwrap() as f64;
+    assert!(
+        (av_fold_kqs - exact_kqs_100.fold_ev_bb).abs() < 0.05 * scale,
+        "abs fold EV: {av_fold_kqs:.4} vs {:.4}",
+        exact_kqs_100.fold_ev_bb
+    );
+    assert!(
+        (av_call_kqs - exact_kqs_100.call_ev_bb).abs() < 0.05 * scale,
+        "abs call EV: {av_call_kqs:.4} vs {:.4}",
+        exact_kqs_100.call_ev_bb
+    );
+
     // Boundary classes (KQs, AJs) get exact refinement; 77/66 get tight joint MC.
     for (label, got, want, tol) in [
         (
@@ -268,6 +285,7 @@ fn joint_outcomes_two_to_eight_players_match_wiki() {
             elsewhere: 0.0,
             paid: 0.5,
         }),
+        clockwise_bust_order: false,
     };
 
     let expected = [
@@ -359,6 +377,7 @@ fn fixed_hands_ties_bounties_and_four_side_pots() {
             elsewhere: 0.0,
             paid: 0.5,
         }),
+        clockwise_bust_order: false,
     };
     let h0 = (card_from_str("As").unwrap(), card_from_str("Kd").unwrap());
     let h1 = (card_from_str("Ad").unwrap(), card_from_str("Kh").unwrap());
@@ -418,6 +437,7 @@ fn fixed_hands_ties_bounties_and_four_side_pots() {
             elsewhere: 0.0,
             paid: 0.5,
         }),
+        clockwise_bust_order: false,
     };
     let pricer = BranchPricer::new(&start, &settled, &icm8, 7).unwrap();
     let key = WonKey::from_ranks(&settled.pots, &ranks);
@@ -531,6 +551,7 @@ fn distinguishes_closed_allin_from_unclosed_and_handles_edge_cases() {
             elsewhere: 0.0,
             paid: 0.5,
         }),
+        clockwise_bust_order: false,
     };
     let impossible = ClosingCallSpot {
         start_stacks: vec![10.0, 10.0, 10.0],
@@ -722,5 +743,378 @@ fn distinguishes_closed_allin_from_unclosed_and_handles_edge_cases() {
     assert!(
         (diff8 - 444.19).abs() < 35.0,
         "8-way action_values KQs: got {diff8:.2} vs ~444.19 (old was +525.24)"
+    );
+}
+
+#[test]
+fn iterate_and_node_view_learn_joint_closing_frequencies_fast() {
+    let (mut s_100, path_100) = wiki_3way_solver(100.0, 1250.0);
+    let (mut s_1250, path_1250) = wiki_3way_solver(1250.0, 100.0);
+    let t0 = std::time::Instant::now();
+    for _ in 0..24 {
+        s_100.iterate();
+        s_1250.iterate();
+    }
+    let elapsed_24 = t0.elapsed().as_secs_f64();
+    assert!(
+        elapsed_24 < 30.0,
+        "24-iter closing solve too slow: {elapsed_24:.2}s"
+    );
+
+    let call_freq = |s: &PreflopSolver, path: &[usize], cls: usize| -> f32 {
+        let nv = s.node_view(path).unwrap();
+        let ci = nv.actions.iter().position(|a| a.kind == "call").unwrap();
+        nv.strategy.unwrap()[ci * NUM_CLASSES + cls]
+    };
+    let delta_prize = |s: &PreflopSolver, path: &[usize], cls: usize| -> f64 {
+        let av = s.action_values(path).unwrap();
+        let nv = s.node_view(path).unwrap();
+        let fi = nv.actions.iter().position(|a| a.kind == "fold").unwrap();
+        let ci = nv.actions.iter().position(|a| a.kind == "call").unwrap();
+        let sc = s.icm_summary().unwrap().bb_per_prize;
+        (av[ci * NUM_CLASSES + cls].unwrap() - av[fi * NUM_CLASSES + cls].unwrap()) as f64 / sc
+    };
+    let cls_kqs = class_index(11, 10, true);
+    let cls_ajs = class_index(12, 9, true);
+    let cls_77 = class_index(5, 5, false);
+    let cls_66 = class_index(4, 4, false);
+
+    let f24_ajs_1250 = call_freq(&s_1250, &path_1250, cls_ajs);
+    let f24_ajs_100 = call_freq(&s_100, &path_100, cls_ajs);
+    let f24_kqs_100 = call_freq(&s_100, &path_100, cls_kqs);
+    let f24_kqs_1250 = call_freq(&s_1250, &path_1250, cls_kqs);
+    let f24_77_1250 = call_freq(&s_1250, &path_1250, cls_77);
+    let f24_66_1250 = call_freq(&s_1250, &path_1250, cls_66);
+
+    for _ in 24..96 {
+        s_100.iterate();
+        s_1250.iterate();
+    }
+    let elapsed_96 = t0.elapsed().as_secs_f64();
+
+    let f96_ajs_1250 = call_freq(&s_1250, &path_1250, cls_ajs);
+    let f96_ajs_100 = call_freq(&s_100, &path_100, cls_ajs);
+    let f96_kqs_100 = call_freq(&s_100, &path_100, cls_kqs);
+    let f96_kqs_1250 = call_freq(&s_1250, &path_1250, cls_kqs);
+    let f96_77_1250 = call_freq(&s_1250, &path_1250, cls_77);
+    let f96_66_1250 = call_freq(&s_1250, &path_1250, cls_66);
+
+    eprintln!(
+        "DCFR closing-node freqs (24i={elapsed_24:.3}s, 96i={elapsed_96:.3}s):\n\
+         AJs 1250/100: dEV={:+.4} f24={:.6} f96={:.6}\n\
+         AJs 100/1250: dEV={:+.4} f24={:.6} f96={:.6}\n\
+         KQs 100/1250: dEV={:+.4} f24={:.6} f96={:.6}\n\
+         KQs 1250/100: dEV={:+.4} f24={:.6} f96={:.6}\n\
+         77  1250/100: dEV={:+.4} f24={:.6} f96={:.6}\n\
+         66  1250/100: dEV={:+.4} f24={:.6} f96={:.6}",
+        delta_prize(&s_1250, &path_1250, cls_ajs),
+        f24_ajs_1250,
+        f96_ajs_1250,
+        delta_prize(&s_100, &path_100, cls_ajs),
+        f24_ajs_100,
+        f96_ajs_100,
+        delta_prize(&s_100, &path_100, cls_kqs),
+        f24_kqs_100,
+        f96_kqs_100,
+        delta_prize(&s_1250, &path_1250, cls_kqs),
+        f24_kqs_1250,
+        f96_kqs_1250,
+        delta_prize(&s_1250, &path_1250, cls_77),
+        f24_77_1250,
+        f96_77_1250,
+        delta_prize(&s_1250, &path_1250, cls_66),
+        f24_66_1250,
+        f96_66_1250,
+    );
+
+    assert!(f24_ajs_1250 > 0.99 && f96_ajs_1250 > 0.999);
+    assert!(f24_ajs_100 > 0.99 && f96_ajs_100 > 0.999);
+    assert!(f24_kqs_100 > 0.99 && f96_kqs_100 > 0.999);
+    assert!(f24_kqs_1250 < 0.01 && f96_kqs_1250 < 0.001);
+    assert!(f24_77_1250 > 0.99 && f96_77_1250 > 0.999);
+    assert!(f24_66_1250 < 0.01 && f96_66_1250 < 0.001);
+}
+
+#[test]
+fn clockwise_bust_order_and_round1_review_regressions() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // 1. GG clockwise bust tie-break vs default equal-split (does NOT change default outside GG profile).
+    let payouts = [50.0, 30.0, 20.0];
+    // 3-seat order: [BTN (0), SB (1), BB (2)] — SB is pos 1 (left of BTN), BB is pos 2, BTN is pos 3.
+    let eq_split =
+        icm_after_hand_ordered(&[15.0, 15.0, 15.0], &[45.0, 0.0, 0.0], &[], &payouts, false).0;
+    assert_eq!(eq_split, vec![50.0, 25.0, 25.0]);
+    let gg_sb_bb =
+        icm_after_hand_ordered(&[15.0, 15.0, 15.0], &[45.0, 0.0, 0.0], &[], &payouts, true).0;
+    assert_eq!(gg_sb_bb, vec![50.0, 30.0, 20.0]); // SB (pos 1) finishes 2nd, BB (pos 2) finishes 3rd.
+    let gg_bb_btn =
+        icm_after_hand_ordered(&[15.0, 15.0, 15.0], &[0.0, 45.0, 0.0], &[], &payouts, true).0;
+    assert_eq!(gg_bb_btn, vec![20.0, 50.0, 30.0]); // BB (pos 2) finishes 2nd, BTN (pos 3) finishes 3rd.
+
+    // Serde default keeps clockwise_bust_order == false when omitted.
+    let icm_default: IcmConfig =
+        serde_json::from_value(serde_json::json!({ "payouts": [50.0, 30.0, 20.0] })).unwrap();
+    assert!(!icm_default.clockwise_bust_order);
+
+    // Equal-stack 3-way closing call: BB busting alongside SB gets 20 (GG) vs 25 (default), lowering Call EV.
+    let base_icm = IcmConfig {
+        payouts: vec![50.0, 30.0, 20.0],
+        field: vec![],
+        field_groups: vec![],
+        stack_off: 0.4,
+        bounties: None,
+        clockwise_bust_order: false,
+    };
+    let gg_icm = IcmConfig {
+        clockwise_bust_order: true,
+        ..base_icm.clone()
+    };
+    let mk_spot = |icm: IcmConfig| ClosingCallSpot {
+        start_stacks: vec![15.0, 15.0, 15.0],
+        antes: vec![0.0; 3],
+        call_invested: vec![15.0, 15.0, 15.0],
+        call_live: 0b111,
+        fold_invested: vec![15.0, 15.0, 1.0],
+        fold_live: 0b011,
+        hero: 2,
+        icm,
+        opponent_ranges: vec![
+            (0, Range::parse("AsAh").unwrap()),
+            (1, Range::parse("KcKd").unwrap()),
+        ],
+    };
+    let hc = (card_from_str("2c").unwrap(), card_from_str("3d").unwrap());
+    let r_def = evaluate_closing_call(
+        &mk_spot(base_icm),
+        hc,
+        Some(&exact_eq()),
+        JointAllInOptions::default(),
+    )
+    .unwrap();
+    let r_gg = evaluate_closing_call(
+        &mk_spot(gg_icm),
+        hc,
+        Some(&exact_eq()),
+        JointAllInOptions::default(),
+    )
+    .unwrap();
+    // When AA (BTN) wins (~80% of boards), SB and BB both bust: GG gives BB 20 instead of 25,
+    // while when KK (SB) wins (~20%), BB beats BTN (30 instead of 25) -> net Call EV strictly lower under GG.
+    assert!(
+        r_gg.call_ev < r_def.call_ev - 2.0,
+        "gg={} vs def={}",
+        r_gg.call_ev,
+        r_def.call_ev
+    );
+
+    // 2. Suit-symmetry exact equality (bugs+impl-4): tiny single-combo weight must match weight 1.0!
+    let mk_hu = |r: Range| ClosingCallSpot {
+        start_stacks: vec![10.0, 10.0],
+        antes: vec![0.0, 0.0],
+        call_invested: vec![10.0, 10.0],
+        call_live: 0b11,
+        fold_invested: vec![10.0, 1.0],
+        fold_live: 0b01,
+        hero: 1,
+        icm: IcmConfig {
+            payouts: vec![100.0],
+            field: vec![],
+            field_groups: vec![],
+            stack_off: 0.4,
+            bounties: None,
+            clockwise_bust_order: false,
+        },
+        opponent_ranges: vec![(0, r)],
+    };
+    let asks = (card_from_str("As").unwrap(), card_from_str("Ks").unwrap());
+    let mut r_tiny = Range::default();
+    r_tiny.weights[combo_index(card_from_str("Qs").unwrap(), card_from_str("Js").unwrap())] = 1e-7;
+    let r_one = Range::parse("QsJs").unwrap();
+    let ev_tiny = evaluate_closing_call(
+        &mk_hu(r_tiny),
+        asks,
+        Some(&exact_eq()),
+        JointAllInOptions::default(),
+    )
+    .unwrap();
+    let ev_one = evaluate_closing_call(
+        &mk_hu(r_one),
+        asks,
+        Some(&exact_eq()),
+        JointAllInOptions::default(),
+    )
+    .unwrap();
+    assert!(
+        (ev_tiny.call_ev - ev_one.call_ev).abs() < 1e-9,
+        "tiny weight suit-symmetry bug: {} vs {}",
+        ev_tiny.call_ev,
+        ev_one.call_ev
+    );
+
+    // 3. Weighted 2-way exact samples (bugs+impl-12): 0.25 weight -> 428_076 deals.
+    let mut r_q = Range::default();
+    r_q.weights[combo_index(card_from_str("Qs").unwrap(), card_from_str("Js").unwrap())] = 0.25;
+    let ev_q = evaluate_closing_call(
+        &mk_hu(r_q),
+        asks,
+        Some(&exact_eq()),
+        JointAllInOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(ev_q.samples, 428_076);
+
+    // 4. Linear payout check ignores excess places past player count (bugs+impl-6).
+    let icm_lin1 = IcmConfig {
+        payouts: vec![100.0],
+        field: vec![],
+        field_groups: vec![],
+        stack_off: 0.4,
+        bounties: None,
+        clockwise_bust_order: false,
+    };
+    let icm_lin2 = IcmConfig {
+        payouts: vec![100.0, 0.0, 0.0, 1.0],
+        ..icm_lin1.clone()
+    };
+    assert!(!is_nonlinear_icm(&icm_lin1, 3));
+    assert!(!is_nonlinear_icm(&icm_lin2, 3));
+    let icm_zero_paid = IcmConfig {
+        bounties: Some(Bounties {
+            start: 0.0,
+            seats: vec![10.0, 10.0, 10.0],
+            elsewhere: 0.0,
+            paid: 0.0,
+        }),
+        ..icm_lin1.clone()
+    };
+    assert!(!is_nonlinear_icm(&icm_zero_paid, 3));
+
+    // 5. Boundary validation: 10 seats, short Range, invested > start before refund, folded bet > live max, samples = 1.
+    let h0 = (card_from_str("As").unwrap(), card_from_str("Ah").unwrap());
+    let h1 = (card_from_str("Kc").unwrap(), card_from_str("Kd").unwrap());
+    assert!(evaluate_fixed_hands(
+        &[10.0; 10],
+        &[0.0; 10],
+        &[10.0; 10],
+        0x201,
+        &[(0, h0), (9, h1)],
+        &icm_lin1,
+    )
+    .is_err());
+    assert!(settle_showdown_pots(&[0.0, 0.0, 0.0], &[10.0, 6.0, 6.0], 0b110).is_err());
+    let mut bad_inv = mk_hu(Range::parse("QsJs").unwrap());
+    bad_inv.call_invested = vec![100.0, 10.0];
+    assert!(evaluate_closing_call(
+        &bad_inv,
+        asks,
+        Some(&exact_eq()),
+        JointAllInOptions::default()
+    )
+    .is_err());
+    let bad_range = Range {
+        weights: vec![1.0; 10],
+    };
+    assert!(evaluate_closing_call(
+        &mk_hu(bad_range),
+        asks,
+        Some(&exact_eq()),
+        JointAllInOptions::default()
+    )
+    .is_err());
+    let mc_spot = mk_spot(icm_lin1);
+    assert!(evaluate_closing_call(
+        &mc_spot,
+        hc,
+        Some(&exact_eq()),
+        JointAllInOptions {
+            samples: 1,
+            seed: 1,
+            exact_three_way: false,
+        }
+    )
+    .is_err());
+
+    // 6. Stop flag cancels action_values cleanly (bugs+impl-10).
+    let (mut s_stop, p_stop) = wiki_3way_solver(100.0, 1250.0);
+    let flag = Arc::new(AtomicBool::new(true));
+    s_stop.set_stop_flag(Some(flag.clone()));
+    assert!(s_stop.action_values(&p_stop).is_err());
+    s_stop.set_stop_flag(None);
+    assert!(flag.load(Ordering::Relaxed));
+
+    // 7. Rare compatible combo (arch+quality-5): AA vs AA + (AA:0.99999, KK:0.00001) must return Some for AA.
+    let cfg_rare: PreflopConfig = serde_json::from_value(serde_json::json!({
+        "positions": ["BTN", "SB", "BB"],
+        "stack": 10.0,
+        "posts": [0.0, 0.5, 1.0],
+        "ante": 0.0,
+        "limp": false,
+        "open_raises": [],
+        "raise_mults": [],
+        "max_raises": 4,
+        "add_allin": true,
+        "allin_threshold": 1.0,
+        "rake_pct": 0.0,
+        "card_removal": true,
+        "realization": "raw",
+        "icm": {
+            "payouts": [50.0, 30.0, 20.0],
+            "bounties": { "seats": [10.0, 10.0, 10.0], "paid": 0.5 }
+        }
+    }))
+    .unwrap();
+    let mut s_rare = PreflopSolver::new(cfg_rare, exact_eq()).unwrap();
+    let cls_aa = class_index(12, 12, false);
+    let cls_kk = class_index(11, 11, false);
+    let mut m_aa = vec![0.0f32; NUM_CLASSES];
+    m_aa[cls_aa] = 1.0;
+    let mut m_rare = vec![0.0f32; NUM_CLASSES];
+    m_rare[cls_aa] = 1.0;
+    m_rare[cls_kk] = 1e-5;
+    let j0 = s_rare
+        .node_view(&[])
+        .unwrap()
+        .actions
+        .iter()
+        .position(|a| a.kind == "jam")
+        .unwrap();
+    s_rare.lock_point(&[], Some(jam_policy(m_aa))).unwrap();
+    let j1 = s_rare
+        .node_view(&[j0])
+        .unwrap()
+        .actions
+        .iter()
+        .position(|a| a.kind == "call")
+        .unwrap();
+    s_rare
+        .lock_point(
+            &[j0],
+            Some(BucketPolicy {
+                raise_multiples: vec![],
+                raise_sizes: vec![],
+                call: m_rare,
+                raise: vec![0.0; NUM_CLASSES],
+                jam: vec![0.0; NUM_CLASSES],
+                raise_size: "max".into(),
+            }),
+        )
+        .unwrap();
+    let av_rare = s_rare.action_values(&[j0, j1]).unwrap();
+    let v_rare = s_rare.node_view(&[j0, j1]).unwrap();
+    let fi_r = v_rare
+        .actions
+        .iter()
+        .position(|a| a.kind == "fold")
+        .unwrap();
+    let ci_r = v_rare
+        .actions
+        .iter()
+        .position(|a| a.kind == "call")
+        .unwrap();
+    assert!(
+        av_rare[fi_r * NUM_CLASSES + cls_aa].is_some()
+            && av_rare[ci_r * NUM_CLASSES + cls_aa].is_some(),
+        "rare compatible AA class must not return false None"
     );
 }

@@ -400,3 +400,378 @@ fn flop_prices_are_chips_for_one_prize_and_show_the_bounty() {
         jump(deep)
     );
 }
+
+/// Regression for the PKO 1-live-chip coverage blocker (`wiki/pko-one-chip.md`):
+/// OOP has 1 chip (or 1/40000 BB) behind after IP calls all-in — OOP is NOT
+/// busted and awards NO bounty. Verifies all 24 HU combinations (d = 0,1,2,3,10,100
+/// × 50%/54% × chips/BB) via `IcmPricer` (both `knocked_out` mask and `value`)
+/// and `Solver::node_view` after 100 DCFR iterations.
+#[test]
+fn one_live_chip_preserves_bounty_hu_chips_and_bb() {
+    use crate::query::{LockMode, PathStep};
+
+    const PAYOUTS: [f64; 8] = [
+        3288.23, 3280.08, 2496.92, 1902.47, 1453.45, 1114.26, 858.02, 664.45,
+    ];
+    // Independent exact-rational references from wiki/pko-one-chip.md (total 5,800,000 chips):
+    // (d, delta_50pct, delta_54pct)
+    const REFS: [(f64, f64, f64); 6] = [
+        (0.0, 103.18766354, 262.85294342),
+        (1.0, -139.26927846, 0.99944203),
+        (2.0, -139.26932390, 0.99938891),
+        (3.0, -139.26936933, 0.99933579),
+        (10.0, -139.26968741, 0.99896397),
+        (100.0, -139.27377710, 0.99418328),
+    ];
+    let mut max_err = 0.0f64;
+
+    for div in [1.0f64, 40_000.0f64] {
+        let pot = 100_000.0 / div;
+        let eff = 600_000.0 / div;
+        for &(d, want_50, want_54) in &REFS {
+            let icm = PostflopIcm {
+                payouts: PAYOUTS.to_vec(),
+                behind: Some(vec![(600_000.0 + d) / div, eff]),
+                others: vec![
+                    490_000.0 / div,
+                    610_000.0 / div,
+                    660_000.0 / div,
+                    720_000.0 / div,
+                    900_000.0 / div,
+                    (1_120_000.0 - d) / div,
+                ],
+                field_groups: vec![],
+                bounties: Some(Bounties {
+                    start: 0.0,
+                    seats: vec![1250.0, 700.0],
+                    elsewhere: 5800.0,
+                    paid: 0.5,
+                }),
+            };
+            let reference = vec![(650_000.0 + d) / div, 650_000.0 / div];
+            let pricer = IcmPricer::new(&icm, reference);
+
+            // Check knocked_out mask explicitly on all three outcomes:
+            let s_fold = [(700_000.0 + d) / div, 600_000.0 / div];
+            let s_win = [d / div, 1_300_000.0 / div];
+            let s_lose = [(1_300_000.0 + d) / div, 0.0];
+            assert_eq!(pricer.knocked_out(&s_fold), 0, "fold mask div={div} d={d}");
+            assert_eq!(
+                pricer.knocked_out(&s_win),
+                if d == 0.0 { 0b01 } else { 0 },
+                "win mask div={div} d={d}"
+            );
+            assert_eq!(
+                pricer.knocked_out(&s_lose),
+                0b10,
+                "lose mask div={div} d={d}"
+            );
+
+            // Check exact prize values via value_heads_up:
+            let ip_prize =
+                |s: [f64; 2]| pricer.value_heads_up(s)[1] / pricer.scale + pricer.start_equity()[1];
+            let v_fold = ip_prize(s_fold);
+            let v_win = ip_prize(s_win);
+            let v_lose = ip_prize(s_lose);
+            if d == 1.0 {
+                assert!((v_fold - 2557.07828453).abs() < 1e-4, "Vfold={v_fold}");
+                assert!((v_win - 4171.16801215).abs() < 1e-4, "Vwin={v_win}");
+                assert!((v_lose - 664.45).abs() < 1e-6, "Vlose={v_lose}");
+            }
+            for (p_win, want) in [(0.50, want_50), (0.54, want_54)] {
+                let delta = p_win * v_win + (1.0 - p_win) * v_lose - v_fold;
+                let err = (delta - want).abs();
+                max_err = max_err.max(err);
+                assert!(
+                    err < 1e-3,
+                    "HU IcmPricer div={div} d={d} p={p_win}: got {delta:.6} vs {want:.6}"
+                );
+            }
+
+            // Full Solver::node_view (100 DCFR iterations) on d = 0, 1, 2 for both 50% and 54%:
+            if d <= 2.0 {
+                for (oop_range, want, expect_call) in [
+                    ("8s3c:0.5,KdKc:0.5", want_50, d == 0.0),
+                    ("8s3c:0.54,KdKc:0.46", want_54, true),
+                ] {
+                    let s_river = StreetSizing {
+                        bet: vec![BetSize::AllIn],
+                        raise: vec![],
+                        donk: vec![],
+                    };
+                    let sp = spot(
+                        "Jh9d4h2s2c",
+                        oop_range,
+                        "AsJc",
+                        TreeConfig {
+                            starting_pot: pot,
+                            effective_stack: eff,
+                            rake_pct: 0.0,
+                            rake_cap: 0.0,
+                            oop: [s_river.clone(), s_river.clone(), s_river.clone()],
+                            ip: [s_river.clone(), s_river.clone(), s_river],
+                            add_allin: true,
+                            max_raises: 1,
+                            allin_threshold: 0.0,
+                            icm: Some(icm.clone()),
+                            ..TreeConfig::default()
+                        },
+                    );
+                    let mut solver = Solver::new(sp);
+                    solver
+                        .lock_node(
+                            &[],
+                            LockMode::Range {
+                                freqs: vec![0.0, 1.0],
+                            },
+                            "oop_jam".into(),
+                        )
+                        .unwrap();
+                    for _ in 0..100 {
+                        solver.iterate();
+                    }
+                    let nv = solver.node_view(&[PathStep::Action { index: 1 }]).unwrap();
+                    let hand = &nv.players[1].hands[0];
+                    let evs = hand.evs.as_ref().unwrap();
+                    let ev_fold = evs[0].unwrap() as f64;
+                    let ev_call = evs[1].unwrap() as f64;
+                    let delta_prize = (ev_call - ev_fold) / pricer.scale;
+                    assert!(
+                        (delta_prize - want).abs() < 0.01,
+                        "Solver div={div} d={d} range={oop_range}: got {delta_prize:.5} vs {want:.5}"
+                    );
+                    let call_freq = hand.strategy.as_ref().unwrap()[1];
+                    if expect_call {
+                        assert!(
+                            call_freq > 0.95,
+                            "Solver div={div} d={d} range={oop_range}: expected call > 0.95, got {call_freq}"
+                        );
+                    } else {
+                        assert!(
+                            call_freq < 0.05,
+                            "Solver div={div} d={d} range={oop_range}: expected fold (call < 0.05), got {call_freq}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    eprintln!("HU 24-check max_err = {max_err:.8}");
+}
+
+/// Regression for 3-way side pot 1-live-chip coverage (`wiki/pko-one-chip.md`):
+/// Verifies all 56 checks (d = 0,1,2,3,4,8,100 × 4 hand orders × chips/BB) via
+/// `MwIcm::values`, plus a non-divisible-by-3 pot (`100_000`) proving `f32`
+/// truncation residuals never falsely save a truly busted `d = 0` player while
+/// a live 1-chip remainder or uncalled 1-chip return keeps the player alive.
+#[test]
+fn one_live_chip_preserves_bounty_three_way_side_pot_56_checks() {
+    use crate::cards::parse_cards;
+    use crate::multiway::{
+        icm::{MwIcm, Priced},
+        tree::{MwTreeBuilder, MwTreeConfig, KIND_TERM_SHOWDOWN},
+    };
+    use crate::tree::BetSize as B;
+
+    const PAYOUTS: [f64; 8] = [
+        3288.23, 3280.08, 2496.92, 1902.47, 1453.45, 1114.26, 858.02, 664.45,
+    ];
+    // Independent exact-rational references for player B (seat 1) after hand:
+    // (d, [C>B>A, B>C>A, B=C>A, A=B=C])
+    const REFS: [(f64, [f64; 4]); 7] = [
+        (
+            0.0,
+            [3241.30353764, 5609.70658026, 4334.85989504, 2712.53138277],
+        ),
+        (
+            1.0,
+            [2680.95828732, 5159.27533036, 3829.47169243, 2712.53127949],
+        ),
+        (
+            2.0,
+            [2680.95786459, 5159.27511493, 3829.47142086, 2712.53117620],
+        ),
+        (
+            3.0,
+            [2680.95744185, 5159.27489951, 3829.47114928, 2712.53107292],
+        ),
+        (
+            4.0,
+            [2680.95701912, 5159.27468409, 3829.47087771, 2712.53096964],
+        ),
+        (
+            8.0,
+            [2680.95532822, 5159.27382241, 3829.46979143, 2712.53055651],
+        ),
+        (
+            100.0,
+            [2680.91644323, 5159.25400528, 3829.44480932, 2712.52105570],
+        ),
+    ];
+    const ORDERS: [[i32; 3]; 4] = [
+        [1, 2, 3], // C > B > A
+        [1, 3, 2], // B > C > A
+        [1, 2, 2], // B = C > A
+        [2, 2, 2], // A = B = C
+    ];
+
+    let board = parse_cards("Jh9d4h2s2c").unwrap();
+    let bmask: u64 = board.iter().fold(0, |m, &c| m | (1u64 << c));
+    let mut max_err = 0.0f64;
+    let mut checked = 0usize;
+
+    for div in [1.0f64, 40_000.0f64] {
+        let pot = 120_000.0 / div;
+        for &(d, want_b) in &REFS {
+            let icm = PostflopIcm {
+                payouts: PAYOUTS.to_vec(),
+                behind: Some(vec![
+                    (600_000.0 + d) / div,
+                    600_000.0 / div,
+                    300_000.0 / div,
+                ]),
+                others: vec![
+                    490_000.0 / div,
+                    610_000.0 / div,
+                    660_000.0 / div,
+                    720_000.0 / div,
+                    (1_700_000.0 - d) / div,
+                ],
+                field_groups: vec![],
+                bounties: Some(Bounties {
+                    start: 0.0,
+                    seats: vec![1250.0, 700.0, 850.0],
+                    elsewhere: 4950.0,
+                    paid: 0.5,
+                }),
+            };
+            let s_allin = StreetSizing {
+                bet: vec![B::AllIn],
+                raise: vec![B::AllIn],
+                donk: vec![],
+            };
+            let mut tcfg = MwTreeConfig::uniform(pot, 600_000.0 / div, &[], &[]);
+            tcfg.stacks = [(600_000.0 + d) / div, 600_000.0 / div, 300_000.0 / div];
+            tcfg.sizing = [
+                [s_allin.clone(), s_allin.clone(), s_allin.clone()],
+                [s_allin.clone(), s_allin.clone(), s_allin.clone()],
+                [s_allin.clone(), s_allin.clone(), s_allin],
+            ];
+            tcfg.max_raises = 2;
+            tcfg.icm = Some(icm.clone());
+            let tree = MwTreeBuilder::build(&tcfg, bmask, 2, [1, 1, 1], None).unwrap();
+            let mw_icm = MwIcm::build(&tree, &icm);
+
+            // Locate the 3-way all-in terminal (all 3 live, B put = 600k + share, C put = 300k + share).
+            let share = pot / 3.0;
+            let term = tree
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(ni, nd)| {
+                    if nd.kind != KIND_TERM_SHOWDOWN || nd.live != 0b111 {
+                        return false;
+                    }
+                    let ep = tree.exact_put(*ni as u32);
+                    (ep[1] - (600_000.0 / div + share)).abs() < 1e-6
+                        && (ep[2] - (300_000.0 / div + share)).abs() < 1e-6
+                        && ep[0] >= (600_000.0 / div + share) - 1e-6
+                })
+                .map(|(_, nd)| nd)
+                .expect("3-way all-in terminal");
+
+            let mut cache = Priced::new();
+            for (oi, &ord) in ORDERS.iter().enumerate() {
+                let vals = mw_icm.values(term, ord, &mut cache);
+                let got_b = vals[1] / mw_icm.scale() + mw_icm.start_equity()[1];
+                let err = (got_b - want_b[oi]).abs();
+                max_err = max_err.max(err);
+                checked += 1;
+                assert!(
+                    err < 1e-4,
+                    "3-way MwIcm div={div} d={d} order={oi}: got {got_b:.8} vs {:.8} (err={err:.8})",
+                    want_b[oi]
+                );
+            }
+        }
+    }
+    assert_eq!(checked, 56);
+    eprintln!("3-way 56-check max_err = {max_err:.8}");
+
+    // Non-divisible-by-3 pot (100_000 -> share = 33_333.3333...):
+    // prove f32 truncation noise does NOT falsely save a truly busted d = 0 player
+    // AND an uncalled 1-chip return at d = 1 still preserves A's survival and bounty.
+    for div in [1.0f64, 40_000.0f64] {
+        let pot = 100_000.0 / div;
+        let eval_b_for = |d: f64| -> f64 {
+            let icm = PostflopIcm {
+                payouts: PAYOUTS.to_vec(),
+                behind: Some(vec![
+                    (600_000.0 + d) / div,
+                    600_000.0 / div,
+                    300_000.0 / div,
+                ]),
+                others: vec![
+                    490_000.0 / div,
+                    610_000.0 / div,
+                    660_000.0 / div,
+                    720_000.0 / div,
+                    (1_720_000.0 - d) / div,
+                ],
+                field_groups: vec![],
+                bounties: Some(Bounties {
+                    start: 0.0,
+                    seats: vec![1250.0, 700.0, 850.0],
+                    elsewhere: 4950.0,
+                    paid: 0.5,
+                }),
+            };
+            let s_allin = StreetSizing {
+                bet: vec![B::AllIn],
+                raise: vec![B::AllIn],
+                donk: vec![],
+            };
+            let mut tcfg = MwTreeConfig::uniform(pot, 600_000.0 / div, &[], &[]);
+            tcfg.stacks = [(600_000.0 + d) / div, 600_000.0 / div, 300_000.0 / div];
+            tcfg.sizing = [
+                [s_allin.clone(), s_allin.clone(), s_allin.clone()],
+                [s_allin.clone(), s_allin.clone(), s_allin.clone()],
+                [s_allin.clone(), s_allin.clone(), s_allin],
+            ];
+            tcfg.max_raises = 2;
+            tcfg.icm = Some(icm.clone());
+            let tree = MwTreeBuilder::build(&tcfg, bmask, 2, [1, 1, 1], None).unwrap();
+            let mw_icm = MwIcm::build(&tree, &icm);
+            let share = pot / 3.0;
+            let term = tree
+                .nodes
+                .iter()
+                .enumerate()
+                .find(|(ni, nd)| {
+                    if nd.kind != KIND_TERM_SHOWDOWN || nd.live != 0b111 {
+                        return false;
+                    }
+                    let ep = tree.exact_put(*ni as u32);
+                    (ep[1] - (600_000.0 / div + share)).abs() < 1e-6
+                        && (ep[2] - (300_000.0 / div + share)).abs() < 1e-6
+                })
+                .map(|(_, nd)| nd)
+                .expect("3-way all-in terminal for pot=100k");
+            let mut cache = Priced::new();
+            let vals = mw_icm.values(term, [1, 2, 3], &mut cache);
+            vals[1] / mw_icm.scale() + mw_icm.start_equity()[1]
+        };
+        let b_d0 = eval_b_for(0.0);
+        let b_d1 = eval_b_for(1.0);
+        let b_d2 = eval_b_for(2.0);
+        // At d=0, B wins A's 625 cash bounty (~560 net jump over d=1); d=1 and d=2 match within < 0.01.
+        assert!(
+            b_d0 - b_d1 > 500.0,
+            "pot=100k div={div}: d=0 must bust A (b_d0={b_d0:.4}, b_d1={b_d1:.4})"
+        );
+        assert!(
+            (b_d1 - b_d2).abs() < 0.01,
+            "pot=100k div={div}: d=1 must survive like d=2 (b_d1={b_d1:.4}, b_d2={b_d2:.4})"
+        );
+    }
+}

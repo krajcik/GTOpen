@@ -49,7 +49,11 @@ use super::{
     removal, PNode, PreflopConfig, PreflopSolver, KIND_FOLD_WIN, KIND_POT_SHARE,
 };
 pub use crate::icm::bounty::Bounties;
-use crate::icm::{icm_after_hand, malmuth_harville_groups, state_count, Group};
+use crate::icm::{icm_after_hand_ordered, malmuth_harville_groups, state_count, Group};
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
 
 /// Tournament payout settings for an ICM game.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -77,6 +81,12 @@ pub struct IcmConfig {
     /// Bounties of a knockout tournament, in the payouts' unit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bounties: Option<Bounties>,
+    /// GG House Rules tie-break for simultaneous busts with equal starting
+    /// stacks: rank clockwise left of the button (`SB` highest, `BTN` lowest;
+    /// heads-up `BB` ahead of `BTN/SB`) instead of splitting places equally.
+    /// Default `false` preserves standard equal-split ICM.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub clockwise_bust_order: bool,
 }
 
 pub(crate) fn default_stack_off() -> f64 {
@@ -407,7 +417,10 @@ impl IcmTables {
         let equities: Vec<Vec<f64>> = endings
             .stacks
             .par_iter()
-            .map(|fin| icm_after_hand(&start, fin, &groups, &icm.payouts).0)
+            .map(|fin| {
+                icm_after_hand_ordered(&start, fin, &groups, &icm.payouts, icm.clockwise_bust_order)
+                    .0
+            })
             .collect();
         let change = |end: &Ending, i: usize| -> f64 {
             let bounty = end.bounty.get(i).copied().unwrap_or(0.0);

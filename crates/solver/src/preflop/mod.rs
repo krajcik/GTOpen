@@ -1059,6 +1059,10 @@ pub struct PreflopSolver {
     pub(crate) leaf3: Option<Box<leaf3::Leaf3State>>,
     /// Pairwise balanced-model shares, filled on first use (see balanced_tables).
     balanced_cache: std::sync::OnceLock<Arc<BalancedTables>>,
+    /// Per-node cache of paired joint all-in payoffs at closing ICM/PKO nodes,
+    /// shared between `iterate()` (DCFR training) and `action_values()`.
+    pub(crate) closing_cache:
+        std::sync::Mutex<std::collections::HashMap<usize, joint_allin::ClosingNodeCache>>,
 }
 
 /// The balanced model's pairwise shares for every class pair: the
@@ -1282,6 +1286,7 @@ impl PreflopSolver {
             leaf: None,
             leaf3: None,
             balanced_cache: Default::default(),
+            closing_cache: Default::default(),
         };
         let init = root_state(&s.cfg, n);
         // limits sampled once — reading /proc/meminfo per action node costs
@@ -2808,7 +2813,13 @@ impl PreflopSolver {
         // whose reach scales into the children (p at own nodes for the
         // strat-sum weighting; the actor's otherwise)
         let scaled = if actor == p { p } else { actor };
-        let vals: Vec<Vec<f32>> = if depth < PAR_DEPTH && na > 1 {
+        let vals: Vec<Vec<f32>> = if let Some(joint_vals) =
+            (mode == 0 && actor == p && updates_here && na == 2)
+                .then(|| joint_allin::closing_allin_cfv(self, node, reaches))
+                .flatten()
+        {
+            joint_vals
+        } else if depth < PAR_DEPTH && na > 1 {
             let base: &[Vec<f32>] = reaches;
             (0..na)
                 .into_par_iter()
@@ -5559,7 +5570,7 @@ impl PreflopSolver {
         if nd.kind != KIND_ACTION {
             return Err("no decision at the end of this line".into());
         }
-        if let Some(joint) = joint_allin::action_values_for_closing_allin(self, node, &reaches) {
+        if let Some(joint) = joint_allin::action_values_for_closing_allin(self, node, &reaches)? {
             return Ok(joint);
         }
         let p = nd.actor as usize;

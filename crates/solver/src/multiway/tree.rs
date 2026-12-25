@@ -102,6 +102,10 @@ pub struct MwTree {
     pub actions: Vec<Action>,
     /// Arena elements per player (sum of actions x hands over its nodes).
     pub data_size: [u64; NP],
+    /// Exact `f64` terminal contributions keyed by node index so ICM/bounty
+    /// coverage checks never suffer `f32` truncation from `MwNode::put`.
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub(crate) exact_puts: std::collections::HashMap<u32, [f64; NP]>,
 }
 
 impl MwTree {
@@ -109,6 +113,13 @@ impl MwTree {
         (self.nodes.len() * std::mem::size_of::<MwNode>()
             + self.children.len() * 4
             + self.actions.len() * std::mem::size_of::<Action>()) as u64
+    }
+
+    pub(crate) fn exact_put(&self, node_idx: u32) -> [f64; NP] {
+        self.exact_puts
+            .get(&node_idx)
+            .copied()
+            .unwrap_or_else(|| self.nodes[node_idx as usize].put.map(f64::from))
     }
 
     pub fn child(&self, node: &MwNode, i: usize) -> u32 {
@@ -150,6 +161,7 @@ pub struct MwTreeBuilder<'a> {
     actions: Vec<Action>,
     num_hands: [u64; NP],
     data_size: [u64; NP],
+    exact_puts: std::collections::HashMap<u32, [f64; NP]>,
 }
 
 const EPS: f64 = 1e-9;
@@ -207,6 +219,7 @@ impl<'a> MwTreeBuilder<'a> {
             actions: Vec::new(),
             num_hands: num_hands.map(|n| n as u64),
             data_size: [0; NP],
+            exact_puts: std::collections::HashMap::new(),
         };
         let share = cfg.starting_pot / NP as f64;
         let st = St {
@@ -229,6 +242,7 @@ impl<'a> MwTreeBuilder<'a> {
             children: b.children,
             actions: b.actions,
             data_size: b.data_size,
+            exact_puts: b.exact_puts,
         })
     }
 
@@ -491,7 +505,7 @@ impl<'a> MwTreeBuilder<'a> {
     }
 
     fn terminal(&mut self, kind: u8, st: &St) -> u32 {
-        self.push(MwNode {
+        let idx = self.push(MwNode {
             kind,
             player: 0,
             street: st.street,
@@ -501,7 +515,9 @@ impl<'a> MwTreeBuilder<'a> {
             actions_start: 0,
             data_offset: 0,
             put: st.put.map(|x| x as f32),
-        })
+        });
+        self.exact_puts.insert(idx, st.put);
+        idx
     }
 }
 

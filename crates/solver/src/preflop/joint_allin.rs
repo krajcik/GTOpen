@@ -16,13 +16,13 @@ use rayon::prelude::*;
 use super::{
     equity::{class_index, class_parts, class_prob, EquityTable, TieTable, EXACT, NUM_CLASSES},
     icm::IcmConfig,
-    PreflopConfig, PreflopSolver, KIND_ACTION, KIND_FOLD_WIN, KIND_POT_SHARE,
+    removal, PreflopConfig, PreflopSolver, KIND_ACTION, KIND_FOLD_WIN, KIND_POT_SHARE,
 };
 use crate::{
     cards::{combo_index, make_card, Card, NUM_COMBOS},
     datagen::Rng,
     evaluator::evaluate7,
-    icm::{bounty::Bounties, icm_after_hand, malmuth_harville_groups, Group},
+    icm::{bounty::Bounties, icm_after_hand_ordered, malmuth_harville_groups, Group},
     Range,
 };
 
@@ -210,6 +210,11 @@ pub fn settle_showdown_pots(
         .filter(|&i| is_live(i))
         .max_by(|&a, &b| bet(a).partial_cmp(&bet(b)).unwrap())
         .ok_or("no live seat")?;
+    for i in 0..n {
+        if !is_live(i) && bet(i) > bet(top) + 1e-9 {
+            return Err(format!("folded seat {i} bet exceeds maximum live seat bet"));
+        }
+    }
     let second = (0..n).filter(|&q| q != top).map(bet).fold(0.0f64, f64::max);
     let mut inv = invested.to_vec();
     let excess = (bet(top) - second).max(0.0);
@@ -294,6 +299,7 @@ struct BranchPricer {
     groups: Vec<Group>,
     payouts: Vec<f64>,
     bounties: Option<Bounties>,
+    clockwise_bust_order: bool,
     chips: f64,
     hero: usize,
     /// Per-outcome `(hero_total_prize, hero_cash_bounty, hero_final_stack)`.
@@ -350,6 +356,7 @@ impl BranchPricer {
             groups,
             payouts: icm.payouts.clone(),
             bounties: icm.bounties.clone(),
+            clockwise_bust_order: icm.clockwise_bust_order,
             chips,
             hero,
             cache: HashMap::new(),
@@ -364,6 +371,7 @@ impl BranchPricer {
             groups: self.groups.clone(),
             payouts: self.payouts.clone(),
             bounties: self.bounties.clone(),
+            clockwise_bust_order: self.clockwise_bust_order,
             chips: self.chips,
             hero: self.hero,
             cache: HashMap::new(),
@@ -406,12 +414,20 @@ impl BranchPricer {
                 fin[q] += share;
             }
         }
+        let bust_eps = 1e-12 * self.start.iter().copied().fold(1.0f64, f64::max);
         for x in &mut fin {
-            if *x < 1e-9 {
+            if *x <= bust_eps {
                 *x = 0.0;
             }
         }
-        let icm_vals = icm_after_hand(&self.start, &fin, &self.groups, &self.payouts).0;
+        let icm_vals = icm_after_hand_ordered(
+            &self.start,
+            &fin,
+            &self.groups,
+            &self.payouts,
+            self.clockwise_bust_order,
+        )
+        .0;
         let takers = |q: usize| -> u32 {
             self.pots
                 .iter()
@@ -489,6 +505,34 @@ pub fn canonical_combo(class: usize) -> (Card, Card) {
     }
 }
 
+fn validate_range(r: &Range) -> Result<(), String> {
+    if r.weights.len() != NUM_COMBOS {
+        return Err(format!(
+            "range weights must have length {NUM_COMBOS}, got {}",
+            r.weights.len()
+        ));
+    }
+    if r.weights.iter().any(|w| !w.is_finite() || *w < 0.0) {
+        return Err("range weights must be finite and non-negative".into());
+    }
+    Ok(())
+}
+
+fn validate_stacks_and_invested(start: &[f64], invested: &[f64]) -> Result<(), String> {
+    if start.len() != invested.len() || !(2..=9).contains(&start.len()) {
+        return Err("table must have 2..=9 seats with matching vector lengths".into());
+    }
+    if start.iter().any(|x| !x.is_finite() || *x <= 0.0)
+        || invested.iter().any(|x| !x.is_finite() || *x < 0.0)
+    {
+        return Err("start stacks must be positive and investments non-negative finite".into());
+    }
+    if start.iter().zip(invested).any(|(&s, &p)| p > s + 1e-9) {
+        return Err("seat investment exceeds starting stack".into());
+    }
+    Ok(())
+}
+
 fn is_suit_symmetric(r: &Range, perm: &[u8; 4]) -> bool {
     for c1 in 0..52u8 {
         for c2 in (c1 + 1)..52u8 {
@@ -496,7 +540,7 @@ fn is_suit_symmetric(r: &Range, perm: &[u8; 4]) -> bool {
             let p1 = (c1 / 4) * 4 + perm[(c1 % 4) as usize];
             let p2 = (c2 / 4) * 4 + perm[(c2 % 4) as usize];
             let wp = r.weights[combo_index(p1, p2)];
-            if (w - wp).abs() > 1e-6 * w.abs().max(1.0) {
+            if w != wp {
                 return false;
             }
         }
@@ -563,7 +607,55 @@ impl WeightedSampler {
     }
 }
 
-/// Exact enumeration over all `C(52 - 2k, 5)` boards for `2..=8` known hole-card hands.
+/// Draw one card-compatible set of opponent hole cards and a uniform 5-card
+/// board from the remaining deck, avoiding `excl_mask`. Returns `(board, deck_len)`
+/// where `deck[5..deck_len]` holds the remaining live cards.
+fn sample_opponents_and_board(
+    samplers: &[WeightedSampler],
+    excl_mask: u64,
+    rng: &mut Rng,
+    opp_hands: &mut [(u8, u8); 7],
+    deck: &mut [u8; 52],
+) -> Result<([u8; 5], usize), String> {
+    const MAX_TRIES: usize = 10_000;
+    let mut tries = 0usize;
+    let used = loop {
+        let mut u = excl_mask;
+        let mut ok = true;
+        for (i, s) in samplers.iter().enumerate() {
+            let (c1, c2) = s.sample(rng);
+            let m = (1u64 << c1) | (1u64 << c2);
+            if u & m != 0 {
+                ok = false;
+                break;
+            }
+            u |= m;
+            opp_hands[i] = (c1, c2);
+        }
+        if ok {
+            break u;
+        }
+        tries += 1;
+        if tries >= MAX_TRIES {
+            return Err("no card-compatible opponent deal found".into());
+        }
+    };
+    let mut m = 0usize;
+    for c in 0..52u8 {
+        if used & (1u64 << c) == 0 {
+            deck[m] = c;
+            m += 1;
+        }
+    }
+    for i in 0..5 {
+        let r = i + rng.below((m - i) as u64) as usize;
+        deck.swap(i, r);
+    }
+    Ok(([deck[0], deck[1], deck[2], deck[3], deck[4]], m))
+}
+
+/// Exact enumeration over all `C(52 - 2k, 5)` boards for `2..=8` known hole-card hands
+/// on a `2..=9` seat table.
 pub fn evaluate_fixed_hands(
     start_stacks: &[f64],
     antes: &[f64],
@@ -572,7 +664,11 @@ pub fn evaluate_fixed_hands(
     hands: &[(usize, (Card, Card))],
     icm: &IcmConfig,
 ) -> Result<FixedHandsResult, String> {
+    validate_stacks_and_invested(start_stacks, invested)?;
     let n = start_stacks.len();
+    if (live >> n) != 0 {
+        return Err("invalid live seat mask".into());
+    }
     let k = live.count_ones() as usize;
     if !(2..=8).contains(&k) {
         return Err(format!("expected 2..=8 live seats, got {k}"));
@@ -673,6 +769,301 @@ pub fn evaluate_fixed_hands(
         pots: settled.pots,
         refund: settled.refund,
     })
+}
+
+const THREE_WAY_ORDER_RANKS: [(u32, u32, u32); 13] = [
+    (2, 2, 2), // 0: A=B=C
+    (3, 2, 2), // 1: A>B=C
+    (3, 3, 2), // 2: A=B>C
+    (3, 2, 1), // 3: A>B>C
+    (2, 3, 2), // 4: B>A=C
+    (2, 3, 1), // 5: B>A>C
+    (3, 2, 3), // 6: A=C>B
+    (3, 1, 2), // 7: A>C>B
+    (2, 3, 3), // 8: B=C>A
+    (1, 3, 2), // 9: B>C>A
+    (2, 2, 3), // 10: C>A=B
+    (2, 1, 3), // 11: C>A>B
+    (1, 2, 3), // 12: C>B>A
+];
+
+/// Accumulate 13-weak-order weights for one board + hero rank `rc` + hero card
+/// mask `excl_mask`, given `a_eval` and `b_eval` already sorted by rank.
+fn accumulate_three_way_orders(
+    rc: u32,
+    excl_mask: u64,
+    a_eval: &[(u32, u8, u8, f64)],
+    b_eval: &[(u32, u8, u8, f64)],
+    a_weight: &[f64; NUM_COMBOS],
+    mult: f64,
+    acc: &mut [f64; 13],
+) {
+    let mut tot_a = [0.0f64; 3];
+    let mut card_a = [[0.0f64; 52]; 3];
+    for &(r, a1, a2, w) in a_eval {
+        if ((1u64 << a1) | (1u64 << a2)) & excl_mask != 0 {
+            continue;
+        }
+        let k = if r < rc {
+            0
+        } else if r == rc {
+            1
+        } else {
+            2
+        };
+        tot_a[k] += w;
+        card_a[k][a1 as usize] += w;
+        card_a[k][a2 as usize] += w;
+    }
+
+    let mut less_tot = [0.0f64; 3];
+    let mut less_card = [[0.0f64; 52]; 3];
+    let mut ai = 0usize;
+    let mut bi = 0usize;
+    let mut local = [0.0f64; 13];
+
+    while bi < b_eval.len() {
+        let rb_val = b_eval[bi].0;
+        while ai < a_eval.len() && a_eval[ai].0 < rb_val {
+            let (r, a1, a2, w) = a_eval[ai];
+            ai += 1;
+            if ((1u64 << a1) | (1u64 << a2)) & excl_mask != 0 {
+                continue;
+            }
+            let k = if r < rc {
+                0
+            } else if r == rc {
+                1
+            } else {
+                2
+            };
+            less_tot[k] += w;
+            less_card[k][a1 as usize] += w;
+            less_card[k][a2 as usize] += w;
+        }
+        let mut eq_tot = 0.0f64;
+        let mut eq_card = [0.0f64; 52];
+        let a_eq_start = ai;
+        while ai < a_eval.len() && a_eval[ai].0 == rb_val {
+            let (_, a1, a2, w) = a_eval[ai];
+            ai += 1;
+            if ((1u64 << a1) | (1u64 << a2)) & excl_mask != 0 {
+                continue;
+            }
+            eq_tot += w;
+            eq_card[a1 as usize] += w;
+            eq_card[a2 as usize] += w;
+        }
+        let a_eq_end = ai;
+
+        let bk = if rb_val < rc {
+            0
+        } else if rb_val == rc {
+            1
+        } else {
+            2
+        };
+        while bi < b_eval.len() && b_eval[bi].0 == rb_val {
+            let (_, bc1, bc2, wb) = b_eval[bi];
+            bi += 1;
+            if ((1u64 << bc1) | (1u64 << bc2)) & excl_mask != 0 {
+                continue;
+            }
+            let (u, v) = (bc1 as usize, bc2 as usize);
+            let a_self = if a_eq_start < a_eq_end {
+                a_weight[combo_index(bc1, bc2)]
+            } else {
+                0.0
+            };
+            let w_eq = (eq_tot - eq_card[u] - eq_card[v] + a_self).max(0.0);
+            if bk == 0 {
+                local[12] += wb * (less_tot[0] - less_card[0][u] - less_card[0][v]).max(0.0);
+                local[10] += wb * w_eq;
+                local[11] += wb
+                    * ((tot_a[0] - less_tot[0] - eq_tot)
+                        - (card_a[0][u] - less_card[0][u] - eq_card[u])
+                        - (card_a[0][v] - less_card[0][v] - eq_card[v]))
+                        .max(0.0);
+                local[6] += wb * (tot_a[1] - card_a[1][u] - card_a[1][v]).max(0.0);
+                local[7] += wb * (tot_a[2] - card_a[2][u] - card_a[2][v]).max(0.0);
+            } else if bk == 1 {
+                local[8] += wb * (tot_a[0] - card_a[0][u] - card_a[0][v]).max(0.0);
+                local[0] += wb * w_eq;
+                local[1] += wb * (tot_a[2] - card_a[2][u] - card_a[2][v]).max(0.0);
+            } else {
+                local[9] += wb * (tot_a[0] - card_a[0][u] - card_a[0][v]).max(0.0);
+                local[4] += wb * (tot_a[1] - card_a[1][u] - card_a[1][v]).max(0.0);
+                local[5] += wb * (less_tot[2] - less_card[2][u] - less_card[2][v]).max(0.0);
+                local[2] += wb * w_eq;
+                local[3] += wb
+                    * ((tot_a[2] - less_tot[2] - eq_tot)
+                        - (card_a[2][u] - less_card[2][u] - eq_card[u])
+                        - (card_a[2][v] - less_card[2][v] - eq_card[v]))
+                        .max(0.0);
+            }
+        }
+        for &(r, a1, a2, w) in &a_eval[a_eq_start..a_eq_end] {
+            if ((1u64 << a1) | (1u64 << a2)) & excl_mask != 0 {
+                continue;
+            }
+            let k = if r < rc {
+                0
+            } else if r == rc {
+                1
+            } else {
+                2
+            };
+            less_tot[k] += w;
+            less_card[k][a1 as usize] += w;
+            less_card[k][a2 as usize] += w;
+        }
+    }
+    for i in 0..13 {
+        acc[i] += local[i] * mult;
+    }
+}
+
+/// Exact 13-weak-order weights for a batch of hero classes against two
+/// `S_4`-suit-symmetric opponent ranges, sharing ONE canonical board sweep
+/// over all 134,459 `S_4`-canonical 5-card boards (12x–30x faster than per-class sweeps).
+fn exact_three_way_classes_s4(
+    classes: &[usize],
+    range_a: &Range,
+    range_b: &Range,
+    stop_check: &(dyn Fn() -> bool + Sync),
+) -> Result<Vec<[f64; 13]>, String> {
+    if classes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut ab_combos: Vec<(u8, u8, f64, f64)> = Vec::new();
+    let mut a_weight = [0.0f64; NUM_COMBOS];
+    for c1 in 0..52u8 {
+        for c2 in (c1 + 1)..52u8 {
+            let idx = combo_index(c1, c2);
+            let wa = range_a.weights[idx] as f64;
+            let wb = range_b.weights[idx] as f64;
+            if wa > 0.0 || wb > 0.0 {
+                ab_combos.push((c1, c2, wa, wb));
+                a_weight[idx] = wa;
+            }
+        }
+    }
+    let class_combos: Vec<Vec<(u8, u8)>> = classes
+        .iter()
+        .map(|&cls| {
+            let mut v = Vec::new();
+            for c1 in 0..52u8 {
+                for c2 in (c1 + 1)..52u8 {
+                    if class_index(c1 / 4, c2 / 4, c1 % 4 == c2 % 4) == cls {
+                        v.push((c1, c2));
+                    }
+                }
+            }
+            v
+        })
+        .collect();
+
+    // Parallelize over (c0, c1) where c0 % 4 == 0 (exact S_4 minimum-suit pruning).
+    let mut pairs = Vec::new();
+    for c0 in (0..48u8).step_by(4) {
+        for c1 in (c0 + 1)..49u8 {
+            pairs.push((c0, c1));
+        }
+    }
+
+    let partials: Result<Vec<Vec<[f64; 13]>>, String> = pairs
+        .into_par_iter()
+        .map(|(c0, c1)| {
+            let mut acc = vec![[0.0f64; 13]; classes.len()];
+            let mut a_eval: Vec<(u32, u8, u8, f64)> = Vec::with_capacity(ab_combos.len());
+            let mut b_eval: Vec<(u32, u8, u8, f64)> = Vec::with_capacity(ab_combos.len());
+            for c2 in (c1 + 1)..50u8 {
+                if stop_check() {
+                    return Err("stopped before the values were worked out".into());
+                }
+                for c3 in (c2 + 1)..51u8 {
+                    for c4 in (c3 + 1)..52u8 {
+                        let b = [c0, c1, c2, c3, c4];
+                        let mut is_min = true;
+                        let mut stab = 0u32;
+                        for p in &ALL_SUIT_PERMS {
+                            let mut pb = [
+                                (c0 / 4) * 4 + p[(c0 % 4) as usize],
+                                (c1 / 4) * 4 + p[(c1 % 4) as usize],
+                                (c2 / 4) * 4 + p[(c2 % 4) as usize],
+                                (c3 / 4) * 4 + p[(c3 % 4) as usize],
+                                (c4 / 4) * 4 + p[(c4 % 4) as usize],
+                            ];
+                            pb.sort_unstable();
+                            if pb < b {
+                                is_min = false;
+                                break;
+                            }
+                            if pb == b {
+                                stab += 1;
+                            }
+                        }
+                        if !is_min {
+                            continue;
+                        }
+                        let mult = (24u32 / stab) as f64;
+                        let bmask = (1u64 << c0)
+                            | (1u64 << c1)
+                            | (1u64 << c2)
+                            | (1u64 << c3)
+                            | (1u64 << c4);
+                        a_eval.clear();
+                        b_eval.clear();
+                        for &(x1, x2, wa, wb) in &ab_combos {
+                            if ((1u64 << x1) | (1u64 << x2)) & bmask == 0 {
+                                let r = evaluate7(&[c0, c1, c2, c3, c4, x1, x2]);
+                                if wa > 0.0 {
+                                    a_eval.push((r, x1, x2, wa));
+                                }
+                                if wb > 0.0 {
+                                    b_eval.push((r, x1, x2, wb));
+                                }
+                            }
+                        }
+                        if a_eval.is_empty() || b_eval.is_empty() {
+                            continue;
+                        }
+                        a_eval.sort_unstable_by_key(|x| x.0);
+                        b_eval.sort_unstable_by_key(|x| x.0);
+                        for (ci, combos) in class_combos.iter().enumerate() {
+                            for &(h1, h2) in combos {
+                                let hmask = (1u64 << h1) | (1u64 << h2);
+                                if hmask & bmask != 0 {
+                                    continue;
+                                }
+                                let rc = evaluate7(&[c0, c1, c2, c3, c4, h1, h2]);
+                                accumulate_three_way_orders(
+                                    rc,
+                                    hmask,
+                                    &a_eval,
+                                    &b_eval,
+                                    &a_weight,
+                                    mult,
+                                    &mut acc[ci],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(acc)
+        })
+        .collect();
+
+    let mut total = vec![[0.0f64; 13]; classes.len()];
+    for part in partials? {
+        for (ci, row) in part.iter().enumerate() {
+            for k in 0..13 {
+                total[ci][k] += row[k];
+            }
+        }
+    }
+    Ok(total)
 }
 
 /// Exact 13-weak-order weights for fixed hero `(h1, h2)` against two opponent
@@ -780,126 +1171,15 @@ pub fn exact_three_way_orders(h1: Card, h2: Card, range_a: &Range, range_b: &Ran
                             }
                             a_eval.sort_unstable_by_key(|x| x.0);
                             b_eval.sort_unstable_by_key(|x| x.0);
-
-                            let mut tot_a = [0.0f64; 3];
-                            let mut card_a = [[0.0f64; 52]; 3];
-                            for &(r, a1, a2, w) in &a_eval {
-                                let k = if r < rc {
-                                    0
-                                } else if r == rc {
-                                    1
-                                } else {
-                                    2
-                                };
-                                tot_a[k] += w;
-                                card_a[k][a1 as usize] += w;
-                                card_a[k][a2 as usize] += w;
-                            }
-
-                            let mut less_tot = [0.0f64; 3];
-                            let mut less_card = [[0.0f64; 52]; 3];
-                            let mut ai = 0usize;
-                            let mut bi = 0usize;
-                            let mut local = [0.0f64; 13];
-
-                            while bi < b_eval.len() {
-                                let rb_val = b_eval[bi].0;
-                                while ai < a_eval.len() && a_eval[ai].0 < rb_val {
-                                    let (r, a1, a2, w) = a_eval[ai];
-                                    let k = if r < rc {
-                                        0
-                                    } else if r == rc {
-                                        1
-                                    } else {
-                                        2
-                                    };
-                                    less_tot[k] += w;
-                                    less_card[k][a1 as usize] += w;
-                                    less_card[k][a2 as usize] += w;
-                                    ai += 1;
-                                }
-                                let mut eq_tot = 0.0f64;
-                                let mut eq_card = [0.0f64; 52];
-                                let a_eq_start = ai;
-                                while ai < a_eval.len() && a_eval[ai].0 == rb_val {
-                                    let (_, a1, a2, w) = a_eval[ai];
-                                    eq_tot += w;
-                                    eq_card[a1 as usize] += w;
-                                    eq_card[a2 as usize] += w;
-                                    ai += 1;
-                                }
-                                let a_eq_end = ai;
-
-                                let bk = if rb_val < rc {
-                                    0
-                                } else if rb_val == rc {
-                                    1
-                                } else {
-                                    2
-                                };
-                                while bi < b_eval.len() && b_eval[bi].0 == rb_val {
-                                    let (_, bc1, bc2, wb) = b_eval[bi];
-                                    let (u, v) = (bc1 as usize, bc2 as usize);
-                                    let a_self = if a_eq_start < a_eq_end {
-                                        a_weight[combo_index(bc1, bc2)]
-                                    } else {
-                                        0.0
-                                    };
-                                    let w_eq = (eq_tot - eq_card[u] - eq_card[v] + a_self).max(0.0);
-                                    if bk == 0 {
-                                        local[12] += wb
-                                            * (less_tot[0] - less_card[0][u] - less_card[0][v])
-                                                .max(0.0);
-                                        local[10] += wb * w_eq;
-                                        local[11] += wb
-                                            * ((tot_a[0] - less_tot[0] - eq_tot)
-                                                - (card_a[0][u] - less_card[0][u] - eq_card[u])
-                                                - (card_a[0][v] - less_card[0][v] - eq_card[v]))
-                                                .max(0.0);
-                                        local[6] +=
-                                            wb * (tot_a[1] - card_a[1][u] - card_a[1][v]).max(0.0);
-                                        local[7] +=
-                                            wb * (tot_a[2] - card_a[2][u] - card_a[2][v]).max(0.0);
-                                    } else if bk == 1 {
-                                        local[8] +=
-                                            wb * (tot_a[0] - card_a[0][u] - card_a[0][v]).max(0.0);
-                                        local[0] += wb * w_eq;
-                                        local[1] +=
-                                            wb * (tot_a[2] - card_a[2][u] - card_a[2][v]).max(0.0);
-                                    } else {
-                                        local[9] +=
-                                            wb * (tot_a[0] - card_a[0][u] - card_a[0][v]).max(0.0);
-                                        local[4] +=
-                                            wb * (tot_a[1] - card_a[1][u] - card_a[1][v]).max(0.0);
-                                        local[5] += wb
-                                            * (less_tot[2] - less_card[2][u] - less_card[2][v])
-                                                .max(0.0);
-                                        local[2] += wb * w_eq;
-                                        local[3] += wb
-                                            * ((tot_a[2] - less_tot[2] - eq_tot)
-                                                - (card_a[2][u] - less_card[2][u] - eq_card[u])
-                                                - (card_a[2][v] - less_card[2][v] - eq_card[v]))
-                                                .max(0.0);
-                                    }
-                                    bi += 1;
-                                }
-                                for &(r, a1, a2, w) in &a_eval[a_eq_start..a_eq_end] {
-                                    let k = if r < rc {
-                                        0
-                                    } else if r == rc {
-                                        1
-                                    } else {
-                                        2
-                                    };
-                                    less_tot[k] += w;
-                                    less_card[k][a1 as usize] += w;
-                                    less_card[k][a2 as usize] += w;
-                                }
-                            }
-                            let m = mult as f64;
-                            for i in 0..13 {
-                                acc[i] += local[i] * m;
-                            }
+                            accumulate_three_way_orders(
+                                rc,
+                                0,
+                                &a_eval,
+                                &b_eval,
+                                &a_weight,
+                                mult as f64,
+                                &mut acc,
+                            );
                         }
                     }
                 }
@@ -917,14 +1197,20 @@ pub fn exact_three_way_orders(h1: Card, h2: Card, range_a: &Range, range_b: &Ran
         )
 }
 
-/// Evaluate a closing all-in Call vs Fold for 2..=8 live seats on identical deals.
+/// Evaluate a closing all-in Call vs Fold for `2..=8` live seats on a `2..=9`
+/// seat table on identical deals.
 pub fn evaluate_closing_call(
     spot: &ClosingCallSpot,
     hero_cards: (Card, Card),
     eq_table: Option<&EquityTable>,
     opts: JointAllInOptions,
 ) -> Result<JointClosingCall, String> {
+    validate_stacks_and_invested(&spot.start_stacks, &spot.call_invested)?;
+    validate_stacks_and_invested(&spot.start_stacks, &spot.fold_invested)?;
     let n = spot.start_stacks.len();
+    if (spot.call_live >> n) != 0 || (spot.fold_live >> n) != 0 {
+        return Err("invalid live seat mask".into());
+    }
     let k = spot.call_live.count_ones() as usize;
     if !(2..=8).contains(&k) {
         return Err(format!("closing all-in requires 2..=8 live seats, got {k}"));
@@ -950,10 +1236,11 @@ pub fn evaluate_closing_call(
         ));
     }
     let mut seen = 0u32;
-    for &(seat, _) in &spot.opponent_ranges {
+    for &(seat, ref range) in &spot.opponent_ranges {
         if seat >= n || opp_mask & (1 << seat) == 0 || seen & (1 << seat) != 0 {
             return Err(format!("invalid or duplicate opponent seat {seat}"));
         }
+        validate_range(range)?;
         seen |= 1 << seat;
     }
 
@@ -1015,7 +1302,7 @@ pub fn evaluate_closing_call(
                     pw,
                     pt,
                     (1.0 - pw - pt).max(0.0),
-                    opp_combos.len() as u64 * 1_712_304,
+                    (w_tot * 1_712_304.0).round() as u64,
                 )
             } else {
                 // Exact board enumeration over all C(48, 5) boards for arbitrary combo ranges.
@@ -1059,12 +1346,7 @@ pub fn evaluate_closing_call(
                         || (0.0, 0.0, 0.0, 0.0),
                         |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2, a.3 + b.3),
                     );
-                (
-                    sw / tot_w,
-                    st / tot_w,
-                    sl / tot_w,
-                    opp_combos.len() as u64 * 1_712_304,
-                )
+                (sw / tot_w, st / tot_w, sl / tot_w, tot_w.round() as u64)
             };
 
         let call_ev = p_win * v_win + p_tie * v_tie + p_lose * v_lose;
@@ -1178,8 +1460,8 @@ pub fn evaluate_closing_call(
     }
 
     // Paired joint real-deck Monte Carlo for 3..=8 live seats
-    if opts.samples == 0 {
-        return Err("samples must be > 0".into());
+    if opts.samples < 2 {
+        return Err("Monte Carlo evaluation requires at least 2 samples".into());
     }
     let mut opp_seats = Vec::with_capacity(k - 1);
     let mut samplers = Vec::with_capacity(k - 1);
@@ -1208,43 +1490,15 @@ pub fn evaluate_closing_call(
             let mut ranks = [0u32; 9];
             let (mut s_call, mut s_fold, mut s_d2, mut s_chip) = (0.0, 0.0, 0.0, 0.0);
             let (mut s_main, mut s_b_any, mut s_b_nomain, mut s_cash) = (0.0, 0.0, 0.0, 0.0);
-            let max_tries = 10_000usize;
 
             for _ in 0..count {
-                let mut tries = 0usize;
-                let used = loop {
-                    let mut u = hero_mask;
-                    let mut ok = true;
-                    for i in 0..samplers.len() {
-                        let (c1, c2) = samplers[i].sample(&mut rng);
-                        let m = (1u64 << c1) | (1u64 << c2);
-                        if u & m != 0 {
-                            ok = false;
-                            break;
-                        }
-                        u |= m;
-                        opp_hands[i] = (c1, c2);
-                    }
-                    if ok {
-                        break u;
-                    }
-                    tries += 1;
-                    if tries >= max_tries {
-                        return Err("no card-compatible opponent deal found".into());
-                    }
-                };
-                let mut m = 0usize;
-                for c in 0..52u8 {
-                    if used & (1u64 << c) == 0 {
-                        deck[m] = c;
-                        m += 1;
-                    }
-                }
-                for i in 0..5 {
-                    let r = i + rng.below((m - i) as u64) as usize;
-                    deck.swap(i, r);
-                }
-                let b = [deck[0], deck[1], deck[2], deck[3], deck[4]];
+                let (b, _) = sample_opponents_and_board(
+                    &samplers,
+                    hero_mask,
+                    &mut rng,
+                    &mut opp_hands,
+                    &mut deck,
+                )?;
                 ranks[spot.hero] = evaluate7(&[b[0], b[1], b[2], b[3], b[4], h1, h2]);
                 for i in 0..opp_seats.len() {
                     let (c1, c2) = opp_hands[i];
@@ -1282,9 +1536,9 @@ pub fn evaluate_closing_call(
     let call_ev = partials.iter().map(|x| x.0).sum::<f64>() / nf;
     let fold_ev = partials.iter().map(|x| x.1).sum::<f64>() / nf;
     let diff_ev = call_ev - fold_ev;
-    let mean_d2 = partials.iter().map(|x| x.2).sum::<f64>() / nf;
-    let var = (mean_d2 - diff_ev * diff_ev).max(0.0);
-    let diff_ci95 = 1.96 * (var / nf).sqrt();
+    let sum_d2: f64 = partials.iter().map(|x| x.2).sum();
+    let sample_var = ((sum_d2 - nf * diff_ev * diff_ev) / (nf - 1.0)).max(0.0);
+    let diff_ci95 = 1.96 * (sample_var / nf).sqrt();
 
     Ok(JointClosingCall {
         fold_ev,
@@ -1309,6 +1563,47 @@ pub fn evaluate_closing_call(
     })
 }
 
+/// True when `icm` has non-linear payoffs for a table of `n_table` seats
+/// (more than one active paid place, or positive cash-paid table bounties).
+fn is_nonlinear_icm(icm: &IcmConfig, n_table: usize) -> bool {
+    let players = icm.players(n_table);
+    let nonlinear_payouts = icm.payouts.iter().take(players).skip(1).any(|&p| p > 0.0);
+    let nonlinear_bounties = icm
+        .bounties
+        .as_ref()
+        .is_some_and(|b| b.paid > 0.0 && b.seats.iter().any(|&x| x > 0.0));
+    nonlinear_payouts || nonlinear_bounties
+}
+
+/// Check whether at least one card-disjoint deal exists across `ranges` avoiding `excl_mask`.
+fn has_compatible_deal(ranges: &[(usize, Range)], excl_mask: u64) -> bool {
+    fn rec(lists: &[Vec<(Card, Card)>], idx: usize, used: u64) -> bool {
+        if idx == lists.len() {
+            return true;
+        }
+        for &(c1, c2) in &lists[idx] {
+            let m = (1u64 << c1) | (1u64 << c2);
+            if used & m == 0 && rec(lists, idx + 1, used | m) {
+                return true;
+            }
+        }
+        false
+    }
+    let lists: Vec<Vec<(Card, Card)>> = ranges
+        .iter()
+        .map(|(_, r)| {
+            weighted_combos(r, excl_mask)
+                .into_iter()
+                .map(|(c1, c2, _)| (c1, c2))
+                .collect()
+        })
+        .collect();
+    if lists.iter().any(Vec::is_empty) {
+        return false;
+    }
+    rec(&lists, 0, excl_mask)
+}
+
 /// Check whether a terminal node is closed all-in (at most 1 live seat has chips behind).
 fn is_closed_allin_terminal(cfg: &PreflopConfig, nd: &super::PNode) -> bool {
     if nd.kind == KIND_FOLD_WIN {
@@ -1331,6 +1626,7 @@ struct ClosingInfo {
     call_idx: usize,
     fold_node: usize,
     call_node: usize,
+    live_call: usize,
 }
 
 fn inspect_closing_allin(s: &PreflopSolver, node: usize) -> Option<ClosingInfo> {
@@ -1351,8 +1647,8 @@ fn inspect_closing_allin(s: &PreflopSolver, node: usize) -> Option<ClosingInfo> 
     if cnd.live & (1 << actor) == 0 || fnd.live & (1 << actor) != 0 {
         return None;
     }
-    let live_call = cnd.live.count_ones();
-    if !(2..=8).contains(&live_call) {
+    let live_call = cnd.live.count_ones() as usize;
+    if live_call < 2 {
         return None;
     }
     Some(ClosingInfo {
@@ -1361,6 +1657,7 @@ fn inspect_closing_allin(s: &PreflopSolver, node: usize) -> Option<ClosingInfo> 
         call_idx,
         fold_node,
         call_node,
+        live_call,
     })
 }
 
@@ -1370,6 +1667,12 @@ fn build_spot_from_solver(
     info: &ClosingInfo,
     reaches: &[Vec<f32>],
 ) -> Result<ClosingCallSpot, String> {
+    if !(2..=8).contains(&info.live_call) {
+        return Err(format!(
+            "closing all-in evaluation supports 2..=8 live seats, got {}",
+            info.live_call
+        ));
+    }
     if s.cfg.rake_pct > 0.0 || s.cfg.splash > 0.0 {
         return Err("joint_closing_call does not support rake or splash pots".into());
     }
@@ -1412,220 +1715,232 @@ fn build_spot_from_solver(
     })
 }
 
-/// Evaluate all 169 hero classes for a 3..=8 player non-linear ICM closing all-in
-/// inside `PreflopSolver::action_values(&path)`:
-/// 1) Unbiased paired joint real-deck Monte Carlo over all 169 classes simultaneously.
-/// 2) For 3-way spots, exact `O(|A| + |B|)` board-sweep refinement on boundary classes
-///    whose cluster-corrected MC CI95 is near zero (`|diff| < 1.5 * ci95`, up to 6 classes).
-pub(super) fn action_values_for_closing_allin(
-    s: &PreflopSolver,
-    node: usize,
-    reaches: &[Vec<f32>],
-) -> Option<Vec<Option<f32>>> {
-    if s.cfg.rake_pct > 0.0 || s.cfg.splash > 0.0 {
-        return None;
-    }
-    let icm = s.cfg.icm.as_ref()?;
-    let is_nonlinear = icm.bounties.is_some() || icm.payouts.iter().skip(1).any(|&p| p > 0.0);
-    if !is_nonlinear {
-        return None;
-    }
-    let info = inspect_closing_allin(s, node)?;
-    let cnd = &s.nodes[info.call_node];
-    let k = cnd.live.count_ones() as usize;
-    if !(3..=8).contains(&k) {
-        return None;
-    }
-    // Any zero-mass non-actor seat makes the line unreachable -> keep standard path.
-    for (q, r) in reaches.iter().enumerate() {
-        if q != info.actor && r.iter().sum::<f32>() <= 0.0 {
-            return None;
+/// Accumulated paired real-deck draw statistics across all 169 hero classes.
+#[derive(Clone)]
+struct DrawStats {
+    s_call: [f64; NUM_CLASSES],
+    s_fold: [f64; NUM_CLASSES],
+    s_y2: [f64; NUM_CLASSES],
+    s_yn: [f64; NUM_CLASSES],
+    s_n2: [f64; NUM_CLASSES],
+    cnt: [f64; NUM_CLASSES],
+    draws: u64,
+}
+
+impl Default for DrawStats {
+    fn default() -> Self {
+        Self {
+            s_call: [0.0; NUM_CLASSES],
+            s_fold: [0.0; NUM_CLASSES],
+            s_y2: [0.0; NUM_CLASSES],
+            s_yn: [0.0; NUM_CLASSES],
+            s_n2: [0.0; NUM_CLASSES],
+            cnt: [0.0; NUM_CLASSES],
+            draws: 0,
         }
     }
+}
 
-    let spot = build_spot_from_solver(s, node, &info, reaches).ok()?;
-    let settled_call =
-        settle_showdown_pots(&spot.antes, &spot.call_invested, spot.call_live).ok()?;
-    let settled_fold =
-        settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live).ok()?;
-    let pricer_call =
-        BranchPricer::new(&spot.start_stacks, &settled_call, &spot.icm, spot.hero).ok()?;
-    let pricer_fold =
-        BranchPricer::new(&spot.start_stacks, &settled_fold, &spot.icm, spot.hero).ok()?;
-    let (scale, start_eq) = icm_scale_and_start_equity(&spot.start_stacks, &spot.icm);
-    let hero_start = start_eq[spot.hero];
-
-    let mut opp_seats = Vec::with_capacity(k - 1);
-    let mut samplers = Vec::with_capacity(k - 1);
-    for &(seat, ref range) in &spot.opponent_ranges {
-        let sm = WeightedSampler::from_range(range, 0)?;
-        opp_seats.push(seat);
-        samplers.push(sm);
+impl DrawStats {
+    fn add_assign(&mut self, other: &Self) {
+        for h in 0..NUM_CLASSES {
+            self.s_call[h] += other.s_call[h];
+            self.s_fold[h] += other.s_fold[h];
+            self.s_y2[h] += other.s_y2[h];
+            self.s_yn[h] += other.s_yn[h];
+            self.s_n2[h] += other.s_n2[h];
+            self.cnt[h] += other.cnt[h];
+        }
+        self.draws += other.draws;
     }
+}
 
-    // Step 1: 40,000 paired (opponents, board) draws with cluster-corrected ratio SE.
-    const DRAWS: u64 = 40_000;
-    const CHUNKS: usize = 8;
-    let base_per = DRAWS / CHUNKS as u64;
-    let seed_base = 0x7a11_1a01_u64 ^ ((spot.call_live as u64) << 32) ^ (spot.hero as u64);
+/// Per-node cache of paired joint all-in payoffs shared between `iterate()`
+/// (DCFR training) and `action_values()`.
+pub(crate) struct ClosingNodeCache {
+    opp_dists: Vec<Vec<f32>>,
+    stats: DrawStats,
+    fold_bb: [Option<f32>; NUM_CLASSES],
+    call_bb: [Option<f32>; NUM_CLASSES],
+    exact_refined: bool,
+}
 
-    struct ChunkStats {
-        s_call: [f64; NUM_CLASSES],
-        s_fold: [f64; NUM_CLASSES],
-        s_y2: [f64; NUM_CLASSES],
-        s_yn: [f64; NUM_CLASSES],
-        s_n2: [f64; NUM_CLASSES],
-        cnt: [f64; NUM_CLASSES],
+fn normalized_opp_dists(reaches: &[Vec<f32>], opp_seats: &[usize]) -> Option<Vec<Vec<f32>>> {
+    let mut dists = Vec::with_capacity(opp_seats.len());
+    for &q in opp_seats {
+        let sum: f32 = reaches[q].iter().sum();
+        if sum <= 0.0 {
+            return None;
+        }
+        dists.push(reaches[q].iter().map(|&x| x / sum).collect());
     }
+    Some(dists)
+}
 
-    let chunk_res: Vec<ChunkStats> = (0..CHUNKS)
-        .into_par_iter()
-        .map(|cid| {
-            let chunk_seed =
-                Rng::new(seed_base ^ (cid as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)).next_u64();
-            let mut rng = Rng::new(chunk_seed);
-            let mut pc = pricer_call.clone_empty_cache();
-            let mut pf = pricer_fold.clone_empty_cache();
-            let mut st = ChunkStats {
-                s_call: [0.0; NUM_CLASSES],
-                s_fold: [0.0; NUM_CLASSES],
-                s_y2: [0.0; NUM_CLASSES],
-                s_yn: [0.0; NUM_CLASSES],
-                s_n2: [0.0; NUM_CLASSES],
-                cnt: [0.0; NUM_CLASSES],
-            };
-            let mut opp_hands = [(0u8, 0u8); 7];
-            let mut deck = [0u8; 52];
-            let mut ranks = [0u32; 9];
-            let mut unique_r = [0u32; 7];
-            let mut pay_interval = [0.0f64; 15];
+fn max_dist_l1(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+    if a.len() != b.len() {
+        return f32::INFINITY;
+    }
+    a.iter()
+        .zip(b)
+        .map(|(da, db)| da.iter().zip(db).map(|(&x, &y)| (x - y).abs()).sum::<f32>())
+        .fold(0.0f32, f32::max)
+}
 
-            for _ in 0..base_per {
-                let mut tries = 0usize;
-                let used = loop {
-                    let mut u = 0u64;
-                    let mut ok = true;
-                    for i in 0..samplers.len() {
-                        let (c1, c2) = samplers[i].sample(&mut rng);
-                        let m = (1u64 << c1) | (1u64 << c2);
-                        if u & m != 0 {
-                            ok = false;
-                            break;
-                        }
-                        u |= m;
-                        opp_hands[i] = (c1, c2);
-                    }
-                    if ok {
-                        break u;
-                    }
-                    tries += 1;
-                    if tries >= 10_000 {
-                        return st;
-                    }
-                };
-                let mut m = 0usize;
-                for c in 0..52u8 {
-                    if used & (1u64 << c) == 0 {
-                        deck[m] = c;
-                        m += 1;
-                    }
-                }
-                for i in 0..5 {
-                    let r = i + rng.below((m - i) as u64) as usize;
-                    deck.swap(i, r);
-                }
-                let b = [deck[0], deck[1], deck[2], deck[3], deck[4]];
-                let rem = &deck[5..m];
-                for i in 0..opp_seats.len() {
-                    let (c1, c2) = opp_hands[i];
-                    ranks[opp_seats[i]] = evaluate7(&[b[0], b[1], b[2], b[3], b[4], c1, c2]);
-                }
-                let (_, (vf, _, _)) = pf.eval_ranks(&ranks);
+#[allow(clippy::too_many_arguments)]
+fn run_paired_batch(
+    spot: &ClosingCallSpot,
+    pricer_call: &BranchPricer,
+    pricer_fold: &BranchPricer,
+    opp_seats: &[usize],
+    samplers: &[WeightedSampler],
+    draws: u64,
+    seed_base: u64,
+    parallel: bool,
+    stop_check: &(dyn Fn() -> bool + Sync),
+) -> Result<DrawStats, String> {
+    let chunks = if parallel {
+        8usize.min(draws as usize).max(1)
+    } else {
+        1
+    };
+    let base_per = draws / chunks as u64;
+    let extra = draws % chunks as u64;
 
-                // Partition hero rank axis by sorted unique opponent ranks (<= 7 ranks -> <= 15 intervals).
-                let mut ur_len = opp_seats.len();
-                for i in 0..ur_len {
-                    unique_r[i] = ranks[opp_seats[i]];
-                }
-                unique_r[..ur_len].sort_unstable();
-                let mut w = 0usize;
-                for i in 0..ur_len {
-                    if w == 0 || unique_r[i] != unique_r[w - 1] {
-                        unique_r[w] = unique_r[i];
-                        w += 1;
-                    }
-                }
-                ur_len = w;
-                let mut dense_ranks = [0u32; 9];
-                for &s_opp in &opp_seats {
-                    let pos = unique_r[..ur_len]
-                        .iter()
-                        .position(|&x| x == ranks[s_opp])
-                        .unwrap();
-                    dense_ranks[s_opp] = (2 * pos + 2) as u32;
-                }
-                for (slot, pay_slot) in pay_interval.iter_mut().enumerate().take(2 * ur_len + 1) {
-                    dense_ranks[spot.hero] = (slot + 1) as u32;
-                    *pay_slot = pc.eval_ranks(&dense_ranks).1 .0;
-                }
+    let run_chunk = |cid: usize| -> Result<DrawStats, String> {
+        let count = base_per + u64::from((cid as u64) < extra);
+        let chunk_seed =
+            Rng::new(seed_base ^ (cid as u64).wrapping_mul(0xD6E8_FEB8_6659_FD93)).next_u64();
+        let mut rng = Rng::new(chunk_seed);
+        let mut pc = pricer_call.clone_empty_cache();
+        let mut pf = pricer_fold.clone_empty_cache();
+        let mut st = DrawStats::default();
+        let mut opp_hands = [(0u8, 0u8); 7];
+        let mut deck = [0u8; 52];
+        let mut ranks = [0u32; 9];
+        let mut unique_r = [0u32; 7];
+        let mut pay_interval = [0.0f64; 15];
 
-                // Sweep all compatible hero combos from `rem` and track per-draw cluster totals.
-                let mut draw_y = [0.0f64; NUM_CLASSES];
-                let mut draw_n = [0u8; NUM_CLASSES];
-                for i in 0..rem.len() {
-                    let c1 = rem[i];
-                    let r1 = c1 / 4;
-                    let s1 = c1 % 4;
-                    for &c2 in &rem[(i + 1)..] {
-                        let rh = evaluate7(&[b[0], b[1], b[2], b[3], b[4], c1, c2]);
-                        let mut slot = 0usize;
-                        while slot < ur_len && rh > unique_r[slot] {
-                            slot += 1;
-                        }
-                        let idx = if slot < ur_len && rh == unique_r[slot] {
-                            2 * slot + 1
-                        } else {
-                            2 * slot
-                        };
-                        let vc = pay_interval[idx];
-                        let cls = class_index(r1, c2 / 4, s1 == c2 % 4);
-                        st.s_call[cls] += vc;
-                        st.s_fold[cls] += vf;
-                        draw_y[cls] += vc - vf;
-                        draw_n[cls] += 1;
-                    }
-                }
-                for h in 0..NUM_CLASSES {
-                    let n_t = draw_n[h] as f64;
-                    if n_t > 0.0 {
-                        let y_t = draw_y[h];
-                        st.cnt[h] += n_t;
-                        st.s_y2[h] += y_t * y_t;
-                        st.s_yn[h] += y_t * n_t;
-                        st.s_n2[h] += n_t * n_t;
-                    }
+        for step in 0..count {
+            if step & 255 == 0 && stop_check() {
+                return Err("stopped before the values were worked out".into());
+            }
+            let (b, m) =
+                sample_opponents_and_board(samplers, 0, &mut rng, &mut opp_hands, &mut deck)?;
+            let rem = &deck[5..m];
+            for i in 0..opp_seats.len() {
+                let (c1, c2) = opp_hands[i];
+                ranks[opp_seats[i]] = evaluate7(&[b[0], b[1], b[2], b[3], b[4], c1, c2]);
+            }
+            let (_, (vf, _, _)) = pf.eval_ranks(&ranks);
+
+            let mut ur_len = opp_seats.len();
+            for i in 0..ur_len {
+                unique_r[i] = ranks[opp_seats[i]];
+            }
+            unique_r[..ur_len].sort_unstable();
+            let mut w = 0usize;
+            for i in 0..ur_len {
+                if w == 0 || unique_r[i] != unique_r[w - 1] {
+                    unique_r[w] = unique_r[i];
+                    w += 1;
                 }
             }
-            st
-        })
-        .collect();
+            ur_len = w;
+            let mut dense_ranks = [0u32; 9];
+            for &s_opp in opp_seats {
+                let pos = unique_r[..ur_len]
+                    .iter()
+                    .position(|&x| x == ranks[s_opp])
+                    .unwrap();
+                dense_ranks[s_opp] = (2 * pos + 2) as u32;
+            }
+            for (slot, pay_slot) in pay_interval.iter_mut().enumerate().take(2 * ur_len + 1) {
+                dense_ranks[spot.hero] = (slot + 1) as u32;
+                *pay_slot = pc.eval_ranks(&dense_ranks).1 .0;
+            }
 
+            let mut draw_y = [0.0f64; NUM_CLASSES];
+            let mut draw_n = [0u8; NUM_CLASSES];
+            for i in 0..rem.len() {
+                let c1 = rem[i];
+                let r1 = c1 / 4;
+                let s1 = c1 % 4;
+                for &c2 in &rem[(i + 1)..] {
+                    let rh = evaluate7(&[b[0], b[1], b[2], b[3], b[4], c1, c2]);
+                    let mut slot = 0usize;
+                    while slot < ur_len && rh > unique_r[slot] {
+                        slot += 1;
+                    }
+                    let idx = if slot < ur_len && rh == unique_r[slot] {
+                        2 * slot + 1
+                    } else {
+                        2 * slot
+                    };
+                    let vc = pay_interval[idx];
+                    let cls = class_index(r1, c2 / 4, s1 == c2 % 4);
+                    st.s_call[cls] += vc;
+                    st.s_fold[cls] += vf;
+                    draw_y[cls] += vc - vf;
+                    draw_n[cls] += 1;
+                }
+            }
+            for h in 0..NUM_CLASSES {
+                let n_t = draw_n[h] as f64;
+                if n_t > 0.0 {
+                    let y_t = draw_y[h];
+                    st.cnt[h] += n_t;
+                    st.s_y2[h] += y_t * y_t;
+                    st.s_yn[h] += y_t * n_t;
+                    st.s_n2[h] += n_t * n_t;
+                }
+            }
+            st.draws += 1;
+        }
+        Ok(st)
+    };
+
+    let parts: Result<Vec<DrawStats>, String> = if parallel {
+        (0..chunks).into_par_iter().map(run_chunk).collect()
+    } else {
+        (0..chunks).map(run_chunk).collect()
+    };
+    let mut total = DrawStats::default();
+    for p in parts? {
+        total.add_assign(&p);
+    }
+    Ok(total)
+}
+
+type ClassActionEvs = ([Option<f32>; NUM_CLASSES], [Option<f32>; NUM_CLASSES]);
+
+fn finalize_bb_values(
+    s: &PreflopSolver,
+    spot: &ClosingCallSpot,
+    stats: &DrawStats,
+    scale: f64,
+    hero_start: f64,
+    refine_boundary_and_missing: bool,
+) -> Result<ClassActionEvs, String> {
+    let k = spot.call_live.count_ones() as usize;
     let mut fold_prize = [None; NUM_CLASSES];
     let mut call_prize = [None; NUM_CLASSES];
     let mut boundary: Vec<(f64, usize)> = Vec::new();
+    let mut missing: Vec<usize> = Vec::new();
+
     for h in 0..NUM_CLASSES {
-        let n_h: f64 = chunk_res.iter().map(|x| x.cnt[h]).sum();
+        let n_h = stats.cnt[h];
         if n_h < 1.0 {
+            missing.push(h);
             continue;
         }
-        let c_ev = chunk_res.iter().map(|x| x.s_call[h]).sum::<f64>() / n_h;
-        let f_ev = chunk_res.iter().map(|x| x.s_fold[h]).sum::<f64>() / n_h;
+        let c_ev = stats.s_call[h] / n_h;
+        let f_ev = stats.s_fold[h] / n_h;
         let d = c_ev - f_ev;
-        let sum_y2: f64 = chunk_res.iter().map(|x| x.s_y2[h]).sum();
-        let sum_yn: f64 = chunk_res.iter().map(|x| x.s_yn[h]).sum();
-        let sum_n2: f64 = chunk_res.iter().map(|x| x.s_n2[h]).sum();
-        // Ratio-estimator cluster SE over independent (opponents, board) draws.
-        let se = (sum_y2 - 2.0 * d * sum_yn + d * d * sum_n2).max(0.0).sqrt() / n_h;
+        let se = (stats.s_y2[h] - 2.0 * d * stats.s_yn[h] + d * d * stats.s_n2[h])
+            .max(0.0)
+            .sqrt()
+            / n_h;
         let ci95 = 1.96 * se;
         fold_prize[h] = Some(f_ev);
         call_prize[h] = Some(c_ev);
@@ -1634,31 +1949,369 @@ pub(super) fn action_values_for_closing_allin(
         }
     }
 
-    // Step 2: exact 3-way canonical sweep for sign-uncertain boundary classes (capped at 6).
-    if k == 3 && !boundary.is_empty() {
-        boundary.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-        let exact_opts = JointAllInOptions {
-            exact_three_way: true,
-            ..Default::default()
-        };
-        for &(_, h) in boundary.iter().take(6) {
-            if let Ok(exact) =
-                evaluate_closing_call(&spot, canonical_combo(h), Some(&s.eq), exact_opts)
-            {
-                fold_prize[h] = Some(exact.fold_ev);
-                call_prize[h] = Some(exact.call_ev);
+    if refine_boundary_and_missing {
+        if k == 3 {
+            boundary.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut exact_targets: Vec<usize> = boundary.iter().take(6).map(|&(_, h)| h).collect();
+            for h in missing {
+                let (h1, h2) = canonical_combo(h);
+                if has_compatible_deal(&spot.opponent_ranges, (1u64 << h1) | (1u64 << h2)) {
+                    exact_targets.push(h);
+                }
+            }
+            if !exact_targets.is_empty() {
+                let (seat_a, range_a) = &spot.opponent_ranges[0];
+                let (seat_b, range_b) = &spot.opponent_ranges[1];
+                let stop_check = || s.stop_requested();
+                let batch_orders =
+                    exact_three_way_classes_s4(&exact_targets, range_a, range_b, &stop_check)?;
+                let settled_call =
+                    settle_showdown_pots(&spot.antes, &spot.call_invested, spot.call_live)?;
+                let settled_fold =
+                    settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live)?;
+                let mut pricer_call =
+                    BranchPricer::new(&spot.start_stacks, &settled_call, &spot.icm, spot.hero)?;
+                let mut pricer_fold =
+                    BranchPricer::new(&spot.start_stacks, &settled_fold, &spot.icm, spot.hero)?;
+                let mut order_val = [(0.0f64, 0.0f64); 13];
+                for (idx, &(ra, rb, rc)) in THREE_WAY_ORDER_RANKS.iter().enumerate() {
+                    let mut ranks = [0u32; 9];
+                    ranks[*seat_a] = ra;
+                    ranks[*seat_b] = rb;
+                    ranks[spot.hero] = rc;
+                    let vc = pricer_call.eval_ranks(&ranks).1 .0;
+                    let vf = pricer_fold.eval_ranks(&ranks).1 .0;
+                    order_val[idx] = (vf, vc);
+                }
+                for (ci, &h) in exact_targets.iter().enumerate() {
+                    let tot: f64 = batch_orders[ci].iter().sum();
+                    if tot > 0.0 {
+                        let (mut f_ev, mut c_ev) = (0.0, 0.0);
+                        for idx in 0..13 {
+                            let p = batch_orders[ci][idx] / tot;
+                            f_ev += p * order_val[idx].0;
+                            c_ev += p * order_val[idx].1;
+                        }
+                        fold_prize[h] = Some(f_ev);
+                        call_prize[h] = Some(c_ev);
+                    }
+                }
+            }
+        } else {
+            // Explicitly check unobserved classes so rare compatible hands never return false None.
+            for h in missing {
+                if s.stop_requested() {
+                    return Err("stopped before the values were worked out".into());
+                }
+                let (h1, h2) = canonical_combo(h);
+                let hmask = (1u64 << h1) | (1u64 << h2);
+                if !has_compatible_deal(&spot.opponent_ranges, hmask) {
+                    continue;
+                }
+                let opts = JointAllInOptions {
+                    samples: 10_000,
+                    seed: 0x7a11_2b01_u64 ^ (h as u64),
+                    exact_three_way: false,
+                };
+                if let Ok(res) = evaluate_closing_call(spot, (h1, h2), Some(&s.eq), opts) {
+                    fold_prize[h] = Some(res.fold_ev);
+                    call_prize[h] = Some(res.call_ev);
+                }
             }
         }
     }
 
-    let mut out = vec![None; 2 * NUM_CLASSES];
+    let mut fold_bb = [None; NUM_CLASSES];
+    let mut call_bb = [None; NUM_CLASSES];
     for h in 0..NUM_CLASSES {
         if let (Some(f_ev), Some(c_ev)) = (fold_prize[h], call_prize[h]) {
-            out[info.fold_idx * NUM_CLASSES + h] = Some(((f_ev - hero_start) * scale) as f32);
-            out[info.call_idx * NUM_CLASSES + h] = Some(((c_ev - hero_start) * scale) as f32);
+            fold_bb[h] = Some(((f_ev - hero_start) * scale) as f32);
+            call_bb[h] = Some(((c_ev - hero_start) * scale) as f32);
+        }
+    }
+    Ok((fold_bb, call_bb))
+}
+
+/// Compute counterfactual Fold and Call values for DCFR (`iterate()` / `traverse`
+/// `mode == 0`) at a closing 3..=8 player non-linear ICM/PKO all-in node.
+/// Uses the per-node cache so stationary/locked opponent ranges pay full paired
+/// evaluation once and hit cache on all subsequent iterations, while adapting
+/// ranges refresh with fast paired draws (`128..=512` draws) without the bias
+/// of the marginal `icm_terminal_value` model.
+pub(super) fn closing_allin_cfv(
+    s: &PreflopSolver,
+    node: usize,
+    reaches: &[Vec<f32>],
+) -> Option<Vec<Vec<f32>>> {
+    if s.stop_requested() || s.cfg.rake_pct > 0.0 || s.cfg.splash > 0.0 {
+        return None;
+    }
+    let icm = s.cfg.icm.as_ref()?;
+    if !is_nonlinear_icm(icm, s.n) {
+        return None;
+    }
+    let info = inspect_closing_allin(s, node)?;
+    if !(3..=8).contains(&info.live_call) {
+        return None;
+    }
+    for (q, r) in reaches.iter().enumerate() {
+        if q != info.actor && r.iter().sum::<f32>() <= 0.0 {
+            return None;
+        }
+    }
+    let cnd = &s.nodes[info.call_node];
+    let opp_seats: Vec<usize> = (0..s.n)
+        .filter(|&q| q != info.actor && cnd.live & (1 << q) != 0)
+        .collect();
+    let opp_dists = normalized_opp_dists(reaches, &opp_seats)?;
+
+    // Check cache first (fast path when stationary or converged).
+    let (cached_match, prev_stats, prev_l1) = {
+        let guard = s.closing_cache.lock().unwrap();
+        if let Some(entry) = guard.get(&node) {
+            let l1 = max_dist_l1(&entry.opp_dists, &opp_dists);
+            if entry.exact_refined && l1 <= 1e-4 {
+                (Some((entry.fold_bb, entry.call_bb)), None, l1)
+            } else {
+                (None, Some(entry.stats.clone()), l1)
+            }
+        } else {
+            (None, None, f32::INFINITY)
+        }
+    };
+
+    let (fold_bb, call_bb) = if let Some(pair) = cached_match {
+        pair
+    } else {
+        let spot = build_spot_from_solver(s, node, &info, reaches).ok()?;
+        let settled_call =
+            settle_showdown_pots(&spot.antes, &spot.call_invested, spot.call_live).ok()?;
+        let settled_fold =
+            settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live).ok()?;
+        let pricer_call =
+            BranchPricer::new(&spot.start_stacks, &settled_call, &spot.icm, spot.hero).ok()?;
+        let pricer_fold =
+            BranchPricer::new(&spot.start_stacks, &settled_fold, &spot.icm, spot.hero).ok()?;
+        let (scale, start_eq) = icm_scale_and_start_equity(&spot.start_stacks, &spot.icm);
+        let hero_start = start_eq[spot.hero];
+        let mut samplers = Vec::with_capacity(opp_seats.len());
+        for (_, range) in &spot.opponent_ranges {
+            samplers.push(WeightedSampler::from_range(range, 0)?);
+        }
+
+        let all_opps_static = opp_seats.iter().all(|&q| s.seat_static(q));
+        let locked_spot = !s.point_locks.is_empty();
+        let batch_size = if s.n <= 4 { 512u64 } else { 128u64 };
+        let max_accum = if s.n <= 4 { 4_096u64 } else { 2_048u64 };
+        let seed_base = 0x7a11_1a01_u64 ^ ((spot.call_live as u64) << 32) ^ (spot.hero as u64);
+        let stop_check = || s.stop_requested();
+
+        let promote_exact = all_opps_static
+            || locked_spot
+            || (prev_l1 <= 1e-4 && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum));
+
+        if promote_exact {
+            let stats = run_paired_batch(
+                &spot,
+                &pricer_call,
+                &pricer_fold,
+                &opp_seats,
+                &samplers,
+                40_000,
+                seed_base,
+                true,
+                &stop_check,
+            )
+            .ok()?;
+            let (fb, cb) = finalize_bb_values(s, &spot, &stats, scale, hero_start, true).ok()?;
+            let mut guard = s.closing_cache.lock().unwrap();
+            guard.insert(
+                node,
+                ClosingNodeCache {
+                    opp_dists,
+                    stats,
+                    fold_bb: fb,
+                    call_bb: cb,
+                    exact_refined: true,
+                },
+            );
+            (fb, cb)
+        } else if prev_l1 <= 0.02 && prev_stats.as_ref().is_some_and(|st| st.draws >= max_accum) {
+            let guard = s.closing_cache.lock().unwrap();
+            let entry = guard.get(&node)?;
+            (entry.fold_bb, entry.call_bb)
+        } else {
+            let mut stats = if prev_l1 <= 0.02 {
+                prev_stats.unwrap_or_default()
+            } else {
+                DrawStats::default()
+            };
+            let batch_seed = seed_base ^ stats.draws.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let delta = run_paired_batch(
+                &spot,
+                &pricer_call,
+                &pricer_fold,
+                &opp_seats,
+                &samplers,
+                batch_size,
+                batch_seed,
+                false,
+                &stop_check,
+            )
+            .ok()?;
+            stats.add_assign(&delta);
+            let (fb, cb) = finalize_bb_values(s, &spot, &stats, scale, hero_start, false).ok()?;
+            let mut guard = s.closing_cache.lock().unwrap();
+            guard.insert(
+                node,
+                ClosingNodeCache {
+                    opp_dists,
+                    stats,
+                    fold_bb: fb,
+                    call_bb: cb,
+                    exact_refined: false,
+                },
+            );
+            (fb, cb)
+        }
+    };
+
+    let mut mass = [1f64; NUM_CLASSES];
+    if s.cfg.card_removal {
+        removal::reach_chances(info.actor, reaches, &mut mass);
+    } else {
+        let mut plain = 1f64;
+        for (q, r) in reaches.iter().enumerate() {
+            if q != info.actor {
+                plain *= r.iter().sum::<f32>() as f64;
+            }
+        }
+        mass = [plain; NUM_CLASSES];
+    }
+
+    let mut out = vec![vec![0f32; NUM_CLASSES]; 2];
+    for h in 0..NUM_CLASSES {
+        if mass[h] > 1e-12 {
+            if let (Some(f_ev), Some(c_ev)) = (fold_bb[h], call_bb[h]) {
+                out[info.fold_idx][h] = (mass[h] * f_ev as f64) as f32;
+                out[info.call_idx][h] = (mass[h] * c_ev as f64) as f32;
+            }
         }
     }
     Some(out)
+}
+
+/// Evaluate all 169 hero classes for a 3..=8 player non-linear ICM closing all-in
+/// inside `PreflopSolver::action_values(&path)`:
+/// 1) Consistent paired real-deck ratio estimator over 40,000 `(opponents, board)`
+///    draws across all 169 classes simultaneously (with cluster-corrected SE).
+/// 2) For 3-way spots, exact `O(|A| + |B|)` board-sweep refinement on boundary classes
+///    whose cluster-corrected MC CI95 is near zero (`|diff| < 1.5 * ci95`, up to 6 classes),
+///    plus explicit compatibility checks for any unobserved class.
+pub(super) fn action_values_for_closing_allin(
+    s: &PreflopSolver,
+    node: usize,
+    reaches: &[Vec<f32>],
+) -> Result<Option<Vec<Option<f32>>>, String> {
+    if s.cfg.rake_pct > 0.0 || s.cfg.splash > 0.0 {
+        return Ok(None);
+    }
+    let Some(icm) = s.cfg.icm.as_ref() else {
+        return Ok(None);
+    };
+    if !is_nonlinear_icm(icm, s.n) {
+        return Ok(None);
+    }
+    let Some(info) = inspect_closing_allin(s, node) else {
+        return Ok(None);
+    };
+    if !(3..=8).contains(&info.live_call) {
+        return Ok(None);
+    }
+    // Any zero-mass non-actor seat makes the line unreachable -> keep standard path.
+    for (q, r) in reaches.iter().enumerate() {
+        if q != info.actor && r.iter().sum::<f32>() <= 0.0 {
+            return Ok(None);
+        }
+    }
+    if s.stop_requested() {
+        return Err("stopped before the values were worked out".into());
+    }
+
+    let cnd = &s.nodes[info.call_node];
+    let opp_seats: Vec<usize> = (0..s.n)
+        .filter(|&q| q != info.actor && cnd.live & (1 << q) != 0)
+        .collect();
+    let Some(opp_dists) = normalized_opp_dists(reaches, &opp_seats) else {
+        return Ok(None);
+    };
+
+    // Reuse an already exact-refined cache entry if opponent distributions match.
+    {
+        let guard = s.closing_cache.lock().unwrap();
+        if let Some(entry) = guard.get(&node) {
+            if entry.exact_refined && max_dist_l1(&entry.opp_dists, &opp_dists) <= 1e-4 {
+                let mut out = vec![None; 2 * NUM_CLASSES];
+                for h in 0..NUM_CLASSES {
+                    out[info.fold_idx * NUM_CLASSES + h] = entry.fold_bb[h];
+                    out[info.call_idx * NUM_CLASSES + h] = entry.call_bb[h];
+                }
+                return Ok(Some(out));
+            }
+        }
+    }
+
+    let spot = build_spot_from_solver(s, node, &info, reaches)?;
+    let settled_call = settle_showdown_pots(&spot.antes, &spot.call_invested, spot.call_live)?;
+    let settled_fold = settle_showdown_pots(&spot.antes, &spot.fold_invested, spot.fold_live)?;
+    let pricer_call = BranchPricer::new(&spot.start_stacks, &settled_call, &spot.icm, spot.hero)?;
+    let pricer_fold = BranchPricer::new(&spot.start_stacks, &settled_fold, &spot.icm, spot.hero)?;
+    let (scale, start_eq) = icm_scale_and_start_equity(&spot.start_stacks, &spot.icm);
+    let hero_start = start_eq[spot.hero];
+
+    let mut samplers = Vec::with_capacity(opp_seats.len());
+    for &(seat, ref range) in &spot.opponent_ranges {
+        let sm = WeightedSampler::from_range(range, 0)
+            .ok_or_else(|| format!("opponent seat {seat} has empty range"))?;
+        samplers.push(sm);
+    }
+
+    const DRAWS: u64 = 40_000;
+    let seed_base = 0x7a11_1a01_u64 ^ ((spot.call_live as u64) << 32) ^ (spot.hero as u64);
+    let stop_check = || s.stop_requested();
+    let stats = run_paired_batch(
+        &spot,
+        &pricer_call,
+        &pricer_fold,
+        &opp_seats,
+        &samplers,
+        DRAWS,
+        seed_base,
+        true,
+        &stop_check,
+    )?;
+    let (fold_bb, call_bb) = finalize_bb_values(s, &spot, &stats, scale, hero_start, true)?;
+
+    {
+        let mut guard = s.closing_cache.lock().unwrap();
+        guard.insert(
+            node,
+            ClosingNodeCache {
+                opp_dists,
+                stats,
+                fold_bb,
+                call_bb,
+                exact_refined: true,
+            },
+        );
+    }
+
+    let mut out = vec![None; 2 * NUM_CLASSES];
+    for h in 0..NUM_CLASSES {
+        out[info.fold_idx * NUM_CLASSES + h] = fold_bb[h];
+        out[info.call_idx * NUM_CLASSES + h] = call_bb[h];
+    }
+    Ok(Some(out))
 }
 
 impl PreflopSolver {
