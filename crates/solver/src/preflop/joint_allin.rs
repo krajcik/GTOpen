@@ -2190,17 +2190,15 @@ fn refine_boundary_class_stepped(
         if stop_check() {
             return Err("stopped before the values were worked out".into());
         }
-        let (stage_draws, stop_z) = if use_metal {
+        let stop_z = if use_metal {
             if stage_idx >= METAL_STAGES.len() {
                 break;
             }
-            (METAL_STAGES[stage_idx], METAL_STOP_Z)
+            METAL_STOP_Z
         } else {
             let done_samples = pooled.as_ref().map_or(0, |p| p.samples);
-            if stage_idx == 0 {
-                (CPU_STAGES[0], CPU_STOP_Z)
-            } else if done_samples < CPU_TOTAL_CAP {
-                (CPU_TOTAL_CAP - done_samples, CPU_STOP_Z)
+            if stage_idx == 0 || done_samples < CPU_TOTAL_CAP {
+                CPU_STOP_Z
             } else {
                 break;
             }
@@ -2213,7 +2211,7 @@ fn refine_boundary_class_stepped(
         let metal_batch = if use_metal {
             if let Some(prep) = prepared_metal.as_mut() {
                 match prep.run(
-                    stage_draws,
+                    METAL_STAGES[stage_idx],
                     stage_seed,
                     pricer_call,
                     pricer_fold,
@@ -2704,6 +2702,9 @@ pub(super) fn closing_allin_cfv(
             stats.add_assign(&delta);
             let (fb, cb, ci) =
                 finalize_bb_values(s, &spot, &stats, scale, hero_start, false, focus_class)?;
+            if s.stop_requested() {
+                return Err("stopped before the values were worked out".into());
+            }
             let mut guard = s.closing_cache.lock().unwrap();
             guard.insert(
                 node,

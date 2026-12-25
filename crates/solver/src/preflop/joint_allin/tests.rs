@@ -1601,7 +1601,11 @@ fn fixed_45_multiway_boundary_set_and_full_tree_speed() {
 #[cfg(target_os = "macos")]
 #[test]
 fn metal_parity_fractional_positions_sidepots_and_exhaustion() {
-    if !metal::is_available() {
+    if let Some(rc) = metal::init_error_code() {
+        assert_eq!(
+            rc, 2,
+            "Metal init failed with error code {rc} (expected 2 = no Metal device, not shader/pipeline failure)"
+        );
         // Headless macOS without Metal device: verify transparent CPU fallback still works.
         let spot = ClosingCallSpot {
             start_stacks: vec![10.0, 12.0, 18.0],

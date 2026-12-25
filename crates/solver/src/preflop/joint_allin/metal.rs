@@ -34,23 +34,36 @@ extern "C" {
     ) -> i32;
 }
 
-static METAL_ENGINE: OnceLock<Option<Mutex<()>>> = OnceLock::new();
+static METAL_ENGINE: OnceLock<Result<Mutex<()>, i32>> = OnceLock::new();
+
+fn engine_result() -> &'static Result<Mutex<()>, i32> {
+    METAL_ENGINE.get_or_init(|| {
+        let Ok(src) = CString::new(include_str!("paired.metal")) else {
+            return Err(3);
+        };
+        // SAFETY: called once inside OnceLock before any dispatch runs.
+        let rc = unsafe {
+            gtopen_joint_allin_metal_init(src.as_ptr(), METAL_MAX_CHUNK, METAL_MAX_WORDS)
+        };
+        if rc == 0 {
+            Ok(Mutex::new(()))
+        } else {
+            Err(rc)
+        }
+    })
+}
 
 fn engine() -> Option<&'static Mutex<()>> {
-    METAL_ENGINE
-        .get_or_init(|| {
-            let src = CString::new(include_str!("paired.metal")).ok()?;
-            // SAFETY: called once inside OnceLock before any dispatch runs.
-            let rc = unsafe {
-                gtopen_joint_allin_metal_init(src.as_ptr(), METAL_MAX_CHUNK, METAL_MAX_WORDS)
-            };
-            (rc == 0).then(|| Mutex::new(()))
-        })
-        .as_ref()
+    engine_result().as_ref().ok()
 }
 
 pub(super) fn is_available() -> bool {
     engine().is_some()
+}
+
+#[cfg(test)]
+pub(super) fn init_error_code() -> Option<i32> {
+    engine_result().as_ref().err().copied()
 }
 
 #[derive(Default)]
