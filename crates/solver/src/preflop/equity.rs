@@ -23,6 +23,8 @@ use crate::{
 pub const NUM_CLASSES: usize = 169;
 /// The exact table, relative to the GTOpen folder.
 pub const EXACT_PATH: &str = "cache/preflop_eq169_exact.bin";
+/// The exact table, embedded for callers whose working directory is not the repo root.
+static EXACT_EQUITIES: &[u8] = include_bytes!("../../../../cache/preflop_eq169_exact.bin");
 /// How often each pair of classes splits the pot, counted the same way.
 static EXACT_TIES: &[u8] = include_bytes!("../../../../cache/preflop_tie169_exact.bin");
 /// What `EquityTable::samples` and the disk format's header say of an exact table.
@@ -383,7 +385,12 @@ impl EquityTable {
             Some(samples) if samples != EXACT => {
                 Self::load_or_build("cache/preflop_eq169.bin", samples)
             }
-            _ => Self::load_or_build_exact(EXACT_PATH),
+            _ => Self::try_load(EXACT_PATH, EXACT).unwrap_or_else(|| {
+                Self::from_values(
+                    Self::values(EXACT_EQUITIES, EXACT).expect("a table of 169 by 169"),
+                    EXACT,
+                )
+            }),
         }
     }
 

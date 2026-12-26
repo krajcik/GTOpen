@@ -2147,9 +2147,13 @@ fn combine_paired_mc(a: &JointClosingCall, b: &JointClosingCall) -> (f64, f64, f
     (fold_ev, call_ev, diff_ci95)
 }
 
+/// Maximum number of sign-uncertain 4..=8 boundary classes refined per closing node.
+const MAX_BOUNDARY_CLASSES: usize = 48;
+
 /// Stepped geometric refinement for one 4..=8 boundary class, pooling disjoint
-/// paired MC batches via [`combine_paired_mc`] with a Bonferroni-corrected
-/// stopping boundary `|diff| > z * SE` across sequential looks and a hard cap.
+/// paired MC batches via [`combine_paired_mc`] with a familywise Bonferroni
+/// stopping boundary `|diff| > z * SE` across sequential looks and boundary
+/// classes, up to a hard cap.
 #[allow(clippy::too_many_arguments)]
 fn refine_boundary_class_stepped(
     spot: &ClosingCallSpot,
@@ -2163,14 +2167,16 @@ fn refine_boundary_class_stepped(
     seed_base: u64,
     stop_check: &(dyn Fn() -> bool + Sync),
 ) -> Result<(f64, f64, f64), String> {
-    // Two-sided Bonferroni alpha = 0.05 across M sequential looks:
-    // Metal (M = 5, 256k -> 1M -> 4M -> 16M -> 64M): Phi^-1(1 - 0.05 / 10) = 2.575829
-    // CPU   (M = 2, 256k -> 1.28M):                  Phi^-1(1 - 0.05 /  4) = 2.241403
+    // Two-sided familywise Bonferroni alpha = 0.05 across MAX_BOUNDARY_CLASSES (48)
+    // refined classes and M sequential looks, preventing an early 256k tail draw on
+    // a near-zero hand from falsely locking a wrong-sign EV:
+    // Metal (K = 48, M = 5, 256k -> 1M -> 4M -> 16M -> 64M): Phi^-1(1 - 0.05 / 480) = 3.708691
+    // CPU   (K = 48, M = 2, 256k -> 1.28M):                  Phi^-1(1 - 0.05 / 192) = 3.469807
     const METAL_STAGES: &[u64] = &[256_000, 768_000, 3_072_000, 12_288_000, 49_152_000];
-    const METAL_STOP_Z: f64 = 2.575_829_303_548_900_4;
+    const METAL_STOP_Z: f64 = 3.708_691_177_908_668_6;
     const CPU_STAGES: &[u64] = &[256_000, 1_024_000];
     const CPU_TOTAL_CAP: u64 = 1_280_000;
-    const CPU_STOP_Z: f64 = 2.241_402_727_604_947;
+    const CPU_STOP_Z: f64 = 3.469_806_555_161_574_7;
 
     #[cfg(target_os = "macos")]
     let mut prepared_metal = if metal::is_available() {
@@ -2430,7 +2436,11 @@ fn finalize_bb_values(
                     .then_some(fc)
                     .into_iter()
                     .collect(),
-                None => boundary.iter().take(48).map(|&(_, h)| h).collect(),
+                None => boundary
+                    .iter()
+                    .take(MAX_BOUNDARY_CLASSES)
+                    .map(|&(_, h)| h)
+                    .collect(),
             };
             if !refine_targets.is_empty() || !missing.is_empty() {
                 let settled_call =
@@ -2758,12 +2768,12 @@ pub(super) fn closing_allin_cfv(
 ///    - 3-way (`k = 3`): exact `S_4`-canonical board sweep (up to 6 boundary classes +
 ///      any rare compatible unobserved classes).
 ///    - 4..=8-way (`k = 4..=8`): stepped geometric paired MC pooling disjoint stages
-///      via `combine_paired_mc` with a Bonferroni-corrected stopping boundary
-///      `|diff| > z * SE`: `256k -> 1M -> 4M -> 16M -> 64M` (`65,536,000` cap,
-///      `z = 2.576`) on macOS Metal, or `256k -> 1.28M` (`1,280,000` cap,
-///      `z = 2.241`) on CPU fallback, up to 48 classes (or the focused class alone).
-///      Intervals still straddling zero at the cap remain unresolved with their
-///      actual `diff_ci95`.
+///      via `combine_paired_mc` with a familywise Bonferroni stopping boundary
+///      `|diff| > z * SE` across up to 48 boundary classes and sequential looks:
+///      `256k -> 1M -> 4M -> 16M -> 64M` (`65,536,000` cap, `z = 3.709`) on macOS
+///      Metal, or `256k -> 1.28M` (`1,280,000` cap, `z = 3.470`) on CPU fallback,
+///      up to 48 classes (or the focused class alone). Intervals still straddling
+///      zero at the cap remain unresolved with their actual `diff_ci95`.
 ///
 /// Reuses an existing refined cache entry ONLY when normalized opponent distributions
 /// match `stats_anchor` bit-for-bit (`exact_refined && stats_anchor == opp_dists`).
