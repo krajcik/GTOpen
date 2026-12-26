@@ -1004,10 +1004,11 @@ pub struct PreflopSolver {
     strat_sum: Arena,
     arena_len: usize,
     pub iteration: u32,
-    /// Regret-based pruning of zero-mass action subtrees (PREFLOP_PRUNE=0
-    /// disables; tests that mirror traversals bit-for-bit turn it off, and
-    /// so does the learned realization unless PREFLOP_PRUNE is set: see
-    /// install_leaf_net).
+    /// Regret-based pruning of zero-mass learned action subtrees (`PREFLOP_PRUNE=0`
+    /// disables; tests that mirror traversals bit-for-bit turn it off, and so does
+    /// the learned realization unless `PREFLOP_PRUNE` is set: see `install_leaf_net`).
+    /// Zero-mass actions of a `forced_sigma` node are still skipped from iteration 0
+    /// (except in own unconstrained best-response `mode == 2`).
     pub prune: bool,
     /// Loaded for calibrated or balanced; fallbacks preserve each model's semantics.
     pub fit: Option<Arc<RealizationFit>>,
@@ -1066,6 +1067,9 @@ pub struct PreflopSolver {
     /// Optional `(node_idx, optional_hero_class)` focus for paired joint all-in
     /// evaluation during `iterate()` / checkpoint / RNR traversals.
     pub(crate) closing_focus: Option<(usize, Option<usize>)>,
+    /// Strict ancestor `(node_idx, taken_action_idx)` chain from root `0` to
+    /// `closing_focus.0`; used for off-path pruning ONLY when all strict ancestors are fixed.
+    pub(crate) closing_focus_path: Vec<(usize, usize)>,
 }
 
 /// The balanced model's pairwise shares for every class pair: the
@@ -1291,6 +1295,7 @@ impl PreflopSolver {
             balanced_cache: Default::default(),
             closing_cache: Default::default(),
             closing_focus: None,
+            closing_focus_path: Vec::new(),
         };
         let init = root_state(&s.cfg, n);
         // limits sampled once — reading /proc/meminfo per action node costs
@@ -2755,10 +2760,11 @@ impl PreflopSolver {
         mode: u8,
         depth: u32,
     ) -> Vec<f32> {
-        self.traverse_inner(node, p, reaches, mode, depth, true)
+        self.traverse_inner(node, p, reaches, mode, depth, true, false)
             .unwrap_or_else(|| vec![0f32; NUM_CLASSES])
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn traverse_inner(
         &self,
         node: usize,
@@ -2767,6 +2773,7 @@ impl PreflopSolver {
         mode: u8,
         depth: u32,
         ancestors_fixed: bool,
+        focus_prune: bool,
     ) -> Option<Vec<f32>> {
         let kind = self.nodes[node].kind;
         if kind != KIND_ACTION {
@@ -2805,31 +2812,43 @@ impl PreflopSolver {
         // the traversal needs it anyway: the traverser's own regret
         // refresh (periodic, so pruned actions can revive) and mode 2,
         // where best response deviates INTO zero-mass actions by design.
-        // Strategy sums inside a pruned subtree go stale; those nodes are
-        // unreachable under the current strategies (off-path).
+        // At `forced_sigma` nodes, zero-mass actions are skipped from iter 0
+        // even when `prune == false` (except mode 2).
+        // When `focus_prune` is active (all strict ancestors of closing_focus
+        // are fixed), skip off-path sibling subtrees of strict ancestors.
         let updates_here = mode == 0 && forced.is_none() && !frozen;
-        let skipped: Vec<bool> = if self.prune && na > 1 {
-            (0..na)
-                .map(|a| {
-                    if actor == p {
-                        if mode == 2 || (mode == 3 && forced.is_none() && !frozen) {
-                            return false;
-                        }
-                        if updates_here
-                            && (self.iteration < PRUNE_WARMUP
-                                || self.iteration.is_multiple_of(PRUNE_REFRESH))
-                        {
-                            return false;
-                        }
-                    }
-                    sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES]
-                        .iter()
-                        .all(|&x| x == 0.0)
-                })
-                .collect()
+        let focus_only = if focus_prune {
+            self.closing_focus_path
+                .get(depth as usize)
+                .and_then(|&(anc, act)| (anc == node).then_some(act))
         } else {
-            vec![false; na]
+            None
         };
+        let skip_zero = (self.prune || forced.is_some()) && na > 1;
+        let skipped: Vec<bool> = (0..na)
+            .map(|a| {
+                if focus_only.is_some_and(|only| a != only) {
+                    return true;
+                }
+                if !skip_zero {
+                    return false;
+                }
+                if actor == p {
+                    if mode == 2 || (mode == 3 && forced.is_none() && !frozen) {
+                        return false;
+                    }
+                    if updates_here
+                        && (self.iteration < PRUNE_WARMUP
+                            || self.iteration.is_multiple_of(PRUNE_REFRESH))
+                    {
+                        return false;
+                    }
+                }
+                sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES]
+                    .iter()
+                    .all(|&x| x == 0.0)
+            })
+            .collect();
 
         // whose reach scales into the children (p at own nodes for the
         // strat-sum weighting; the actor's otherwise)
@@ -2850,6 +2869,7 @@ impl PreflopSolver {
                     mode,
                     depth,
                     next_fixed,
+                    focus_prune,
                 )?,
             }
         } else {
@@ -2864,6 +2884,7 @@ impl PreflopSolver {
                 mode,
                 depth,
                 next_fixed,
+                focus_prune,
             )?
         };
 
@@ -2930,6 +2951,7 @@ impl PreflopSolver {
         mode: u8,
         depth: u32,
         next_fixed: bool,
+        focus_prune: bool,
     ) -> Option<Vec<Vec<f32>>> {
         if depth < PAR_DEPTH && na > 1 {
             let base: &[Vec<f32>] = reaches;
@@ -2944,7 +2966,7 @@ impl PreflopSolver {
                         r[scaled][h] = base[scaled][h] * sigma[a * NUM_CLASSES + h];
                     }
                     let child = self.children[child_start + a] as usize;
-                    self.traverse_inner(child, p, &mut r, mode, depth + 1, next_fixed)
+                    self.traverse_inner(child, p, &mut r, mode, depth + 1, next_fixed, focus_prune)
                 })
                 .collect()
         } else {
@@ -2959,7 +2981,15 @@ impl PreflopSolver {
                     reaches[scaled][h] = saved[h] * sigma[a * NUM_CLASSES + h];
                 }
                 let child = self.children[child_start + a] as usize;
-                match self.traverse_inner(child, p, reaches, mode, depth + 1, next_fixed) {
+                match self.traverse_inner(
+                    child,
+                    p,
+                    reaches,
+                    mode,
+                    depth + 1,
+                    next_fixed,
+                    focus_prune,
+                ) {
                     Some(v) => vals.push(v),
                     None => {
                         reaches[scaled].copy_from_slice(&saved);
@@ -3018,13 +3048,62 @@ impl PreflopSolver {
         done
     }
 
+    /// True when `closing_focus` has at least one strict ancestor and EVERY strict
+    /// ancestor is fixed (`forced_sigma.is_some() || seat_frozen[actor]`).
+    /// Only then can off-path sibling subtrees of strict ancestors be skipped safely.
+    pub(crate) fn focus_ancestors_all_fixed(&self) -> bool {
+        self.closing_focus.is_some()
+            && !self.closing_focus_path.is_empty()
+            && self.closing_focus_path.iter().all(|&(anc, _)| {
+                let actor = self.nodes[anc].actor as usize;
+                self.forced_sigma(anc).is_some() || self.seat_frozen[actor]
+            })
+    }
+
+    /// Collect all `KIND_ACTION` node indices in the subtree rooted at `root`.
+    pub(crate) fn subtree_action_nodes(&self, root: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut stack = vec![root];
+        while let Some(u) = stack.pop() {
+            let nd = &self.nodes[u];
+            if nd.kind != KIND_ACTION {
+                continue;
+            }
+            out.push(u);
+            let cs = nd.child_start as usize;
+            for a in 0..nd.actions.len() {
+                stack.push(self.children[cs + a] as usize);
+            }
+        }
+        out
+    }
+
+    /// Bitmask of seats that own at least one mutable (unforced, unfrozen) action node
+    /// in the subtree rooted at `root`.
+    fn subtree_mutable_seats(&self, root: usize) -> u32 {
+        let mut mask = 0u32;
+        for u in self.subtree_action_nodes(root) {
+            let actor = self.nodes[u].actor as usize;
+            if !self.seat_frozen[actor] && self.forced_sigma(u).is_none() {
+                mask |= 1u32 << actor;
+            }
+        }
+        mask
+    }
+
     fn try_iterate_inner(&mut self) -> bool {
         if self.rnr_active().is_some() {
             return self.try_iterate_rnr();
         }
         self.pf_free = None;
+        let focus_prune = self.focus_ancestors_all_fixed();
+        let focus_seats = if focus_prune {
+            self.subtree_mutable_seats(self.closing_focus.unwrap().0)
+        } else {
+            u32::MAX
+        };
         for p in 0..self.n {
-            if self.seat_static(p) {
+            if self.seat_static(p) || (focus_seats & (1u32 << p)) == 0 {
                 continue;
             }
             if self.stop_requested() {
@@ -3032,7 +3111,7 @@ impl PreflopSolver {
             }
             let mut reaches = self.root_reaches();
             if self
-                .traverse_inner(0, p, &mut reaches, 0, 0, true)
+                .traverse_inner(0, p, &mut reaches, 0, 0, true, focus_prune)
                 .is_none()
             {
                 return false;
@@ -3049,28 +3128,48 @@ impl PreflopSolver {
         let sd = ((t / (t + 1.0)).powf(DCFR_GAMMA)) as f32;
         // SAFETY: no traversal is running; &mut self guarantees exclusivity
         unsafe {
-            for r in self.regrets.slice_mut().iter_mut() {
-                *r *= if *r > 0.0 { pos } else { neg };
-            }
-            if self.seat_frozen.iter().any(|&f| f) {
-                // Frozen seats' strategy sums receive no additions — that
-                // average IS their play (see reset_learning) — so discounting
-                // them would only decay the pinned averages until they
-                // underflow average_strategy's 1e-12 floor and flip to
-                // uniform. Skip their blocks.
+            if focus_prune {
+                // Only discount nodes inside the focused subtree so skipped off-path
+                // nodes do not decay their learned strategies toward uniform.
+                let focus_nodes = self.subtree_action_nodes(self.closing_focus.unwrap().0);
+                let regs = self.regrets.slice_mut();
                 let ss = self.strat_sum.slice_mut();
-                for node in &self.nodes {
-                    if node.kind != KIND_ACTION || self.seat_frozen[node.actor as usize] {
-                        continue;
-                    }
+                for u in focus_nodes {
+                    let node = &self.nodes[u];
                     let len = node.actions.len() * NUM_CLASSES;
-                    for s in &mut ss[node.data_off..node.data_off + len] {
-                        *s *= sd;
+                    for r in &mut regs[node.data_off..node.data_off + len] {
+                        *r *= if *r > 0.0 { pos } else { neg };
+                    }
+                    if !self.seat_frozen[node.actor as usize] {
+                        for s in &mut ss[node.data_off..node.data_off + len] {
+                            *s *= sd;
+                        }
                     }
                 }
             } else {
-                for s in self.strat_sum.slice_mut().iter_mut() {
-                    *s *= sd;
+                for r in self.regrets.slice_mut().iter_mut() {
+                    *r *= if *r > 0.0 { pos } else { neg };
+                }
+                if self.seat_frozen.iter().any(|&f| f) {
+                    // Frozen seats' strategy sums receive no additions — that
+                    // average IS their play (see reset_learning) — so discounting
+                    // them would only decay the pinned averages until they
+                    // underflow average_strategy's 1e-12 floor and flip to
+                    // uniform. Skip their blocks.
+                    let ss = self.strat_sum.slice_mut();
+                    for node in &self.nodes {
+                        if node.kind != KIND_ACTION || self.seat_frozen[node.actor as usize] {
+                            continue;
+                        }
+                        let len = node.actions.len() * NUM_CLASSES;
+                        for s in &mut ss[node.data_off..node.data_off + len] {
+                            *s *= sd;
+                        }
+                    }
+                } else {
+                    for s in self.strat_sum.slice_mut().iter_mut() {
+                        *s *= sd;
+                    }
                 }
             }
         }
@@ -5509,7 +5608,7 @@ impl PreflopSolver {
         let maximize = actor == p && (br_mode == 2 || (br_mode == 3 && !has_forced && !frozen));
         let child_needs: Vec<CheckpointNeeds> = (0..na)
             .map(|a| {
-                let zero = self.prune
+                let zero = (self.prune || has_forced)
                     && na > 1
                     && sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES]
                         .iter()
@@ -5730,12 +5829,13 @@ impl PreflopSolver {
     /// rake/splash), values are computed jointly on one 52-card deck via a
     /// 40,000-draw paired Monte Carlo ratio estimator plus conditional
     /// refinement for sign-uncertain boundary classes (`|diff| < 1.5 * ci95`:
-    /// exact `S_4` sweep for 3-way, adaptive `250k` + pooled `1M` (`1.25M` total)
-    /// conditional MC for 4..=8-way). Non-boundary classes and 4..=8 intervals
-    /// still straddling zero retain MC sampling variance; use
-    /// [`Self::joint_closing_call`] or [`Self::joint_closing_call_class`] for
-    /// exact 3-way or custom-budget single-hand evaluation with explicit
-    /// `diff_ci95`.
+    /// exact `S_4` sweep for 3-way, stepped geometric paired MC pooling disjoint
+    /// batches with Bonferroni stopping up to `65.536M` draws on macOS Metal or
+    /// `1.28M` draws on CPU fallback for 4..=8-way). Non-boundary classes and
+    /// 4..=8 intervals still straddling zero at the cap retain MC sampling
+    /// variance; use [`Self::joint_closing_call`] or
+    /// [`Self::joint_closing_call_class`] for exact 3-way or custom-budget
+    /// single-hand evaluation with explicit `diff_ci95`.
     pub fn action_values(&self, path: &[usize]) -> Result<Vec<Option<f32>>, String> {
         let (node, reaches) = self.walk(path)?;
         let nd = &self.nodes[node];
