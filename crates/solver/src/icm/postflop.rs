@@ -85,15 +85,16 @@ impl PostflopIcm {
             s[winner] += pot + 2.0 * stake;
             pricer.value_heads_up(s)
         };
-        [0, 1].map(|p| {
-            [
-                after(p, 0.0)[p],
-                after(1 - p, 0.0)[p],
-                after(p, stack)[p],
-                after(1 - p, stack)[p],
-                after(p, stack * 0.999)[p],
-            ]
-        })
+        let win0 = after(0, 0.0);
+        let win1 = after(1, 0.0);
+        let all0 = after(0, stack);
+        let all1 = after(1, stack);
+        let bef0 = after(0, stack * 0.999);
+        let bef1 = after(1, stack * 0.999);
+        [
+            [win0[0], win1[0], all0[0], all1[0], bef0[0]],
+            [win1[1], win0[1], all1[1], all0[1], bef1[1]],
+        ]
     }
 
     pub fn validate(&self, players: usize, effective: f64, rake_pct: f64) -> Result<(), String> {

@@ -13,12 +13,27 @@
 //! field of hundreds of equal stacks costs no more than a few dozen places.
 //! Only states with fewer players placed than there are paid places matter.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use rayon::prelude::*;
+
 pub mod bounty;
 pub mod postflop;
 
 /// Largest dynamic-programming state count priced exactly (table subsets
 /// times group placements, capped at the paid places).
 pub const MAX_STATES: usize = 1 << 19;
+
+/// Canonical IEEE-754 bit pattern for `f64`, normalizing `-0.0` to `+0.0`.
+#[inline]
+pub(crate) fn canonical_f64_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
 
 /// Players of equal stacks at other tables.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -63,66 +78,844 @@ pub fn malmuth_harville_groups(
     if places == 0 || total <= 0.0 {
         return (table, field);
     }
-    let states = state_count(n, &groups, payouts.len()).expect("ICM state space too large");
-    let radix: Vec<usize> = groups.iter().map(|g| g.count.min(places - 1) + 1).collect();
-    let mut mult = vec![1usize << n; groups.len()];
-    for g in 1..groups.len() {
-        mult[g] = mult[g - 1] * radix[g - 1];
+    let _ = state_count(n, &groups, payouts.len()).expect("ICM state space too large");
+    if places == 1 {
+        let p0 = payouts[0];
+        for (o, &s) in table.iter_mut().zip(stacks) {
+            *o = p0 * s / total;
+        }
+        for (o, g) in field.iter_mut().zip(&groups) {
+            *o = p0 * g.stack / total;
+        }
+        return (table, field);
     }
-    let full = 1usize << n;
-    let mut sum = vec![0.0f64; full];
+
+    // Merge identical stacks across both `stacks` and `groups`. Equal stacks
+    // are strictly interchangeable under Malmuth–Harville: multiplicity >= 2
+    // becomes a group (count + 1 < 2^count states) and multiplicity == 1 stays
+    // in the bitmask (no integer division/modulo).
+    let mut distinct_vals: Vec<f64> = Vec::with_capacity(n + groups.len());
+    let mut distinct_bits: Vec<u64> = Vec::with_capacity(n + groups.len());
+    let mut distinct_cnts: Vec<usize> = Vec::with_capacity(n + groups.len());
+    let mut table_bucket = vec![0usize; n];
+    let mut group_bucket = vec![0usize; groups.len()];
+
+    for (i, &s) in stacks.iter().enumerate() {
+        let bits = canonical_f64_bits(s);
+        if let Some(pos) = distinct_bits.iter().position(|&b| b == bits) {
+            distinct_cnts[pos] += 1;
+            table_bucket[i] = pos;
+        } else {
+            let pos = distinct_vals.len();
+            distinct_vals.push(if s == 0.0 { 0.0 } else { s });
+            distinct_bits.push(bits);
+            distinct_cnts.push(1);
+            table_bucket[i] = pos;
+        }
+    }
+    for (g, grp) in groups.iter().enumerate() {
+        let bits = canonical_f64_bits(grp.stack);
+        if let Some(pos) = distinct_bits.iter().position(|&b| b == bits) {
+            distinct_cnts[pos] += grp.count;
+            group_bucket[g] = pos;
+        } else {
+            let pos = distinct_vals.len();
+            distinct_vals.push(if grp.stack == 0.0 { 0.0 } else { grp.stack });
+            distinct_bits.push(bits);
+            distinct_cnts.push(grp.count);
+            group_bucket[g] = pos;
+        }
+    }
+
+    let mut singles: Vec<(f64, usize)> = Vec::new();
+    let mut multis: Vec<(f64, usize, usize)> = Vec::new();
+    for (b, (&val, &cnt)) in distinct_vals.iter().zip(&distinct_cnts).enumerate() {
+        if cnt == 1 {
+            singles.push((val, b));
+        } else {
+            multis.push((val, cnt, b));
+        }
+    }
+
+    // Place the largest-radix group last so ping-pong buffers are minimal.
+    multis.sort_by_key(|&(_, cnt, _)| cnt.min(places - 1) + 1);
+
+    let ns = singles.len();
+    let ng = multis.len();
+    let full = 1usize << ns;
+    let mut sum_mask = vec![0.0f64; full];
     for mask in 1..full {
         let low = mask.trailing_zeros() as usize;
-        sum[mask] = sum[mask & (mask - 1)] + stacks[low];
+        sum_mask[mask] = sum_mask[mask & (mask - 1)] + singles[low].0;
     }
-    // f[state]: probability that exactly this placement fills the top places.
-    let mut f = vec![0.0f64; states];
-    f[0] = 1.0;
-    let mut placed_of = vec![0usize; groups.len()];
-    for idx in 0..states {
-        let pm = f[idx];
-        if pm == 0.0 {
-            continue;
-        }
-        let mask = idx & (full - 1);
-        let mut placed = mask.count_ones() as usize;
-        let mut rest = total - sum[mask];
-        for g in 0..groups.len() {
-            placed_of[g] = (idx / mult[g]) % radix[g];
-            placed += placed_of[g];
-            rest -= placed_of[g] as f64 * groups[g].stack;
-        }
-        if placed >= places || rest <= 0.0 {
-            continue;
-        }
-        let pay = payouts[placed];
-        let more = placed + 1 < places;
-        for i in 0..n {
-            if mask & (1 << i) != 0 {
+
+    let mut bucket_ev = vec![0.0f64; distinct_vals.len()];
+    let all_bits = full - 1;
+
+    if ng == 0 {
+        let mut f = vec![0.0f64; full];
+        let mut s_acc = vec![0.0f64; ns];
+        f[0] = 1.0;
+        for mask in 0..full {
+            let pm = f[mask];
+            if pm == 0.0 {
                 continue;
             }
-            let p = pm * stacks[i] / rest;
-            table[i] += p * pay;
-            if more {
-                f[idx | (1 << i)] += p;
-            }
-        }
-        for g in 0..groups.len() {
-            let left = groups[g].count - placed_of[g];
-            if left == 0 {
+            let placed = mask.count_ones() as usize;
+            if placed >= places {
                 continue;
             }
-            let p = pm * left as f64 * groups[g].stack / rest;
-            field[g] += p * pay;
-            if more {
-                f[idx + mult[g]] += p;
+            let rest = total - sum_mask[mask];
+            if rest <= 0.0 {
+                continue;
+            }
+            let inv = pm / rest;
+            let pay_inv = inv * payouts[placed];
+            let more = placed + 1 < places;
+            let mut rem = (!mask) & all_bits;
+            while rem != 0 {
+                let i = rem.trailing_zeros() as usize;
+                rem &= rem - 1;
+                s_acc[i] += pay_inv;
+                if more {
+                    f[mask | (1 << i)] += inv * singles[i].0;
+                }
             }
         }
+        for i in 0..ns {
+            bucket_ev[singles[i].1] = s_acc[i] * singles[i].0;
+        }
+    } else if ng == 1 {
+        let (g_stack, g_count, g_bucket) = multis[0];
+        let g_radix = g_count.min(places - 1) + 1;
+        let mut cur = vec![0.0f64; full];
+        let mut next = vec![0.0f64; full];
+        let mut s_acc = vec![0.0f64; ns];
+        let mut g_acc = 0.0f64;
+        cur[0] = 1.0;
+        for k in 0..g_radix {
+            let rem_g_chips = (g_count - k) as f64 * g_stack;
+            let rest_base = total - k as f64 * g_stack;
+            if k + ns < places {
+                for mask in 0..full {
+                    let pm = cur[mask];
+                    if pm == 0.0 {
+                        continue;
+                    }
+                    let placed = k + mask.count_ones() as usize;
+                    let rest = rest_base - sum_mask[mask];
+                    if rest <= 0.0 {
+                        continue;
+                    }
+                    let inv = pm / rest;
+                    let pay_inv = inv * payouts[placed];
+                    let mut rem = (!mask) & all_bits;
+                    while rem != 0 {
+                        let i = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        s_acc[i] += pay_inv;
+                        cur[mask | (1 << i)] += inv * singles[i].0;
+                    }
+                    g_acc += pay_inv * rem_g_chips;
+                    next[mask] += inv * rem_g_chips;
+                }
+            } else {
+                for mask in 0..full {
+                    let pm = cur[mask];
+                    if pm == 0.0 {
+                        continue;
+                    }
+                    let placed = k + mask.count_ones() as usize;
+                    if placed >= places {
+                        continue;
+                    }
+                    let rest = rest_base - sum_mask[mask];
+                    if rest <= 0.0 {
+                        continue;
+                    }
+                    let inv = pm / rest;
+                    let pay_inv = inv * payouts[placed];
+                    let more = placed + 1 < places;
+                    let mut rem = (!mask) & all_bits;
+                    while rem != 0 {
+                        let i = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        s_acc[i] += pay_inv;
+                        if more {
+                            cur[mask | (1 << i)] += inv * singles[i].0;
+                        }
+                    }
+                    if rem_g_chips > 0.0 {
+                        g_acc += pay_inv * rem_g_chips;
+                        if more {
+                            next[mask] += inv * rem_g_chips;
+                        }
+                    }
+                }
+            }
+            if k + 1 < g_radix {
+                std::mem::swap(&mut cur, &mut next);
+                next.fill(0.0);
+            }
+        }
+        for i in 0..ns {
+            bucket_ev[singles[i].1] = s_acc[i] * singles[i].0;
+        }
+        bucket_ev[g_bucket] = g_acc / g_count as f64;
+    } else {
+        let last_g = ng - 1;
+        let (lg_stack, lg_count, _) = multis[last_g];
+        let lg_radix = lg_count.min(places - 1) + 1;
+        let inner_g = last_g;
+        let mut radices = Vec::with_capacity(inner_g);
+        let mut mults = Vec::with_capacity(inner_g);
+        let mut inner_states = full;
+        for &(_, cnt, _) in &multis[..inner_g] {
+            let r = cnt.min(places - 1) + 1;
+            radices.push(r);
+            mults.push(inner_states);
+            inner_states *= r;
+        }
+        let mut cur = vec![0.0f64; inner_states];
+        let mut next = vec![0.0f64; inner_states];
+        let mut s_acc = vec![0.0f64; ns];
+        let mut g_acc = vec![0.0f64; ng];
+        cur[0] = 1.0;
+
+        let n_inner_combos = inner_states / full;
+        let mut combo_placed = vec![0usize; n_inner_combos];
+        let mut combo_chips = vec![0.0f64; n_inner_combos];
+        let mut combo_counts = vec![0usize; n_inner_combos * inner_g];
+        for c in 0..n_inner_combos {
+            let mut rem_c = c;
+            let mut p = 0usize;
+            let mut ch = 0.0f64;
+            for g in 0..inner_g {
+                let kg = rem_c % radices[g];
+                rem_c /= radices[g];
+                combo_counts[c * inner_g + g] = kg;
+                p += kg;
+                ch += kg as f64 * multis[g].0;
+            }
+            combo_placed[c] = p;
+            combo_chips[c] = ch;
+        }
+
+        for kl in 0..lg_radix {
+            let rem_lg_chips = (lg_count - kl) as f64 * lg_stack;
+            let rest_kl = total - kl as f64 * lg_stack;
+            for c in 0..n_inner_combos {
+                let p_base = kl + combo_placed[c];
+                if p_base >= places {
+                    continue;
+                }
+                let rest_base = rest_kl - combo_chips[c];
+                let base_idx = c * full;
+                let counts = &combo_counts[c * inner_g..(c + 1) * inner_g];
+                for (mask, &sm) in sum_mask.iter().enumerate() {
+                    let idx = base_idx + mask;
+                    let pm = cur[idx];
+                    if pm == 0.0 {
+                        continue;
+                    }
+                    let placed = p_base + mask.count_ones() as usize;
+                    if placed >= places {
+                        continue;
+                    }
+                    let rest = rest_base - sm;
+                    if rest <= 0.0 {
+                        continue;
+                    }
+                    let inv = pm / rest;
+                    let pay_inv = inv * payouts[placed];
+                    let more = placed + 1 < places;
+                    let mut rem = (!mask) & all_bits;
+                    while rem != 0 {
+                        let i = rem.trailing_zeros() as usize;
+                        rem &= rem - 1;
+                        s_acc[i] += pay_inv;
+                        if more {
+                            cur[idx | (1 << i)] += inv * singles[i].0;
+                        }
+                    }
+                    for g in 0..inner_g {
+                        let left = multis[g].1 - counts[g];
+                        if left == 0 {
+                            continue;
+                        }
+                        let ch = left as f64 * multis[g].0;
+                        g_acc[g] += pay_inv * ch;
+                        if more {
+                            cur[idx + mults[g]] += inv * ch;
+                        }
+                    }
+                    if rem_lg_chips > 0.0 {
+                        g_acc[last_g] += pay_inv * rem_lg_chips;
+                        if more {
+                            next[idx] += inv * rem_lg_chips;
+                        }
+                    }
+                }
+            }
+            if kl + 1 < lg_radix {
+                std::mem::swap(&mut cur, &mut next);
+                next.fill(0.0);
+            }
+        }
+        for i in 0..ns {
+            bucket_ev[singles[i].1] = s_acc[i] * singles[i].0;
+        }
+        for g in 0..ng {
+            bucket_ev[multis[g].2] = g_acc[g] / multis[g].1 as f64;
+        }
     }
-    for (e, g) in field.iter_mut().zip(&groups) {
-        *e /= g.count as f64;
+
+    for i in 0..n {
+        table[i] = bucket_ev[table_bucket[i]];
+    }
+    for g in 0..groups.len() {
+        field[g] = bucket_ev[group_bucket[g]];
     }
     (table, field)
+}
+
+/// 4-wide exact Malmuth–Harville DP for `NS` distinct singleton stacks (`NS <= 8`)
+/// against a single off-table group `(g_stack, g_count)` with `places >= 2`.
+fn mh_batch4_1g<const NS: usize>(
+    stacks_t: &[[f64; 4]; NS],
+    g_stack: f64,
+    g_count: usize,
+    payouts: &[f64],
+) -> [[f64; 4]; NS] {
+    let full = 1usize << NS;
+    let places = payouts.len().min(NS + g_count);
+    let g_radix = g_count.min(places - 1) + 1;
+    let mut total = [g_stack * g_count as f64; 4];
+    for row in stacks_t {
+        for (t, &s) in total.iter_mut().zip(row) {
+            *t += s;
+        }
+    }
+
+    let mut sum_mask = [[0.0f64; 4]; 256];
+    for mask in 1..full {
+        let low = mask.trailing_zeros() as usize;
+        let prev = mask & (mask - 1);
+        for b in 0..4 {
+            sum_mask[mask][b] = sum_mask[prev][b] + stacks_t[low][b];
+        }
+    }
+
+    let mut cur = [[0.0f64; 4]; 256];
+    let mut next = [[0.0f64; 4]; 256];
+    let mut s_acc = [[0.0f64; 4]; NS];
+    cur[0] = [1.0; 4];
+
+    let mut by_pc_len = [0usize; 9];
+    let mut by_pc = [[0u8; 72]; 9];
+    for mask in 0..full {
+        let pc = mask.count_ones() as usize;
+        by_pc[pc][by_pc_len[pc]] = mask as u8;
+        by_pc_len[pc] += 1;
+    }
+
+    for k in 0..g_radix {
+        let rem_g_chips = (g_count - k) as f64 * g_stack;
+        let rest_base = [0, 1, 2, 3].map(|b| total[b] - k as f64 * g_stack);
+        let max_pc = NS.min(places.saturating_sub(k));
+        for pc in 0..=max_pc {
+            let placed = k + pc;
+            if placed >= places {
+                break;
+            }
+            let pay = payouts[placed];
+            let more = placed + 1 < places;
+            let masks = &by_pc[pc][..by_pc_len[pc]];
+            if more {
+                for &m8 in masks {
+                    let mask = m8 as usize;
+                    let pm = cur[mask];
+                    let sm = sum_mask[mask];
+                    let mut inv = [0.0f64; 4];
+                    let mut pay_inv = [0.0f64; 4];
+                    for b in 0..4 {
+                        inv[b] = pm[b] / (rest_base[b] - sm[b]);
+                        pay_inv[b] = inv[b] * pay;
+                        next[mask][b] = inv[b] * rem_g_chips;
+                    }
+                    for i in 0..NS {
+                        if mask & (1 << i) == 0 {
+                            let dst = mask | (1 << i);
+                            let st = stacks_t[i];
+                            for b in 0..4 {
+                                s_acc[i][b] += pay_inv[b];
+                                cur[dst][b] += inv[b] * st[b];
+                            }
+                        }
+                    }
+                }
+            } else {
+                for &m8 in masks {
+                    let mask = m8 as usize;
+                    let pm = cur[mask];
+                    let sm = sum_mask[mask];
+                    let mut pay_inv = [0.0f64; 4];
+                    for b in 0..4 {
+                        pay_inv[b] = (pm[b] / (rest_base[b] - sm[b])) * pay;
+                    }
+                    for (i, acc) in s_acc.iter_mut().enumerate() {
+                        if mask & (1 << i) == 0 {
+                            for b in 0..4 {
+                                acc[b] += pay_inv[b];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if k + 1 < g_radix {
+            std::mem::swap(&mut cur, &mut next);
+            for slot in &mut next[..full] {
+                *slot = [0.0; 4];
+            }
+        }
+    }
+
+    let mut out = [[0.0f64; 4]; NS];
+    for i in 0..NS {
+        for b in 0..4 {
+            out[i][b] = s_acc[i][b] * stacks_t[i][b];
+        }
+    }
+    out
+}
+
+fn run_batch4_1g_indices<const NS: usize>(
+    indices: &[usize],
+    items: &[&[f64]],
+    g_stack: f64,
+    g_count: usize,
+    payouts: &[f64],
+) -> Vec<(usize, Vec<f64>)> {
+    indices
+        .par_chunks(4)
+        .flat_map_iter(|chunk| {
+            let mut st_t = [[0.0f64; 4]; NS];
+            let last = items[chunk[chunk.len() - 1]];
+            for b in 0..4 {
+                let s = if b < chunk.len() {
+                    items[chunk[b]]
+                } else {
+                    last
+                };
+                for i in 0..NS {
+                    st_t[i][b] = s[i];
+                }
+            }
+            let evs = mh_batch4_1g::<NS>(&st_t, g_stack, g_count, payouts);
+            let len = chunk.len();
+            let mut out = Vec::with_capacity(len);
+            for (b, &idx) in chunk.iter().enumerate() {
+                let mut v = Vec::with_capacity(NS);
+                for row in &evs {
+                    v.push(row[b]);
+                }
+                out.push((idx, v));
+            }
+            out
+        })
+        .collect()
+}
+
+/// Normalize off-table groups: keep `count > 0`, merge equal stacks by exact
+/// canonical `f64` bits, and sort canonically by `(stack_bits, count)`.
+fn normalize_groups(groups: &[Group]) -> Vec<Group> {
+    let mut out: Vec<Group> = Vec::new();
+    for &g in groups {
+        if g.count == 0 {
+            continue;
+        }
+        let bits = canonical_f64_bits(g.stack);
+        if let Some(existing) = out.iter_mut().find(|e| canonical_f64_bits(e.stack) == bits) {
+            existing.count += g.count;
+        } else {
+            out.push(Group {
+                stack: if g.stack == 0.0 { 0.0 } else { g.stack },
+                count: g.count,
+            });
+        }
+    }
+    out.sort_by_key(|g| (canonical_f64_bits(g.stack), g.count));
+    out
+}
+
+/// Exact parallel batch evaluation of `malmuth_harville_groups(item, groups, payouts).0`.
+pub(crate) fn malmuth_harville_batch(
+    items: &[&[f64]],
+    groups: &[Group],
+    payouts: &[f64],
+) -> Vec<Vec<f64>> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let norm = normalize_groups(groups);
+    if norm.len() == 1 && norm[0].count >= 2 && norm[0].stack > 0.0 && payouts.len() >= 2 {
+        let g = norm[0];
+        let g_bits = canonical_f64_bits(g.stack);
+        let mut by_ns: [Vec<usize>; 9] = std::array::from_fn(|_| Vec::new());
+        let mut fallback = Vec::new();
+        for (idx, &item) in items.iter().enumerate() {
+            let n = item.len();
+            let eligible = (1..=8).contains(&n)
+                && item
+                    .iter()
+                    .all(|&s| s > 0.0 && canonical_f64_bits(s) != g_bits)
+                && (0..n).all(|i| {
+                    let bi = canonical_f64_bits(item[i]);
+                    (i + 1..n).all(|j| canonical_f64_bits(item[j]) != bi)
+                })
+                && state_count(n, &norm, payouts.len()).is_some();
+            if eligible {
+                by_ns[n].push(idx);
+            } else {
+                fallback.push(idx);
+            }
+        }
+        let mut out = vec![Vec::new(); items.len()];
+        let mut fill = |pairs: Vec<(usize, Vec<f64>)>| {
+            for (idx, v) in pairs {
+                out[idx] = v;
+            }
+        };
+        if !by_ns[1].is_empty() {
+            fill(run_batch4_1g_indices::<1>(
+                &by_ns[1], items, g.stack, g.count, payouts,
+            ));
+        }
+        if !by_ns[2].is_empty() {
+            fill(run_batch4_1g_indices::<2>(
+                &by_ns[2], items, g.stack, g.count, payouts,
+            ));
+        }
+        if !by_ns[3].is_empty() {
+            fill(run_batch4_1g_indices::<3>(
+                &by_ns[3], items, g.stack, g.count, payouts,
+            ));
+        }
+        if !by_ns[4].is_empty() {
+            fill(run_batch4_1g_indices::<4>(
+                &by_ns[4], items, g.stack, g.count, payouts,
+            ));
+        }
+        if !by_ns[5].is_empty() {
+            fill(run_batch4_1g_indices::<5>(
+                &by_ns[5], items, g.stack, g.count, payouts,
+            ));
+        }
+        if !by_ns[6].is_empty() {
+            fill(run_batch4_1g_indices::<6>(
+                &by_ns[6], items, g.stack, g.count, payouts,
+            ));
+        }
+        if !by_ns[7].is_empty() {
+            fill(run_batch4_1g_indices::<7>(
+                &by_ns[7], items, g.stack, g.count, payouts,
+            ));
+        }
+        if !by_ns[8].is_empty() {
+            fill(run_batch4_1g_indices::<8>(
+                &by_ns[8], items, g.stack, g.count, payouts,
+            ));
+        }
+        if !fallback.is_empty() {
+            let pairs: Vec<(usize, Vec<f64>)> = fallback
+                .par_iter()
+                .map(|&idx| (idx, malmuth_harville_groups(items[idx], &norm, payouts).0))
+                .collect();
+            fill(pairs);
+        }
+        return out;
+    }
+    items
+        .par_iter()
+        .map(|&item| malmuth_harville_groups(item, &norm, payouts).0)
+        .collect()
+}
+
+/// Complete, exact key for off-table field groups and payout structure.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct MhFieldKey {
+    groups: Vec<(u64, usize)>,
+    payouts: Vec<u64>,
+}
+
+/// Exact canonical key for up to 9 sorted alive table stacks (zero heap alloc).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SmallStackKey {
+    len: u8,
+    bits: [u64; 9],
+}
+
+impl SmallStackKey {
+    #[inline]
+    fn from_sorted_slice(stacks: &[f64]) -> Option<Self> {
+        if stacks.len() > 9 {
+            return None;
+        }
+        let mut bits = [0u64; 9];
+        for (dst, &s) in bits.iter_mut().zip(stacks) {
+            *dst = canonical_f64_bits(s);
+        }
+        Some(Self {
+            len: stacks.len() as u8,
+            bits,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SmallEv {
+    len: u8,
+    evs: [f64; 9],
+}
+
+impl SmallEv {
+    #[inline]
+    fn from_slice(v: &[f64]) -> Self {
+        let mut evs = [0.0f64; 9];
+        evs[..v.len()].copy_from_slice(v);
+        Self {
+            len: v.len() as u8,
+            evs,
+        }
+    }
+
+    #[inline]
+    fn to_vec(self) -> Vec<f64> {
+        self.evs[..self.len as usize].to_vec()
+    }
+}
+
+struct MhFieldBucket {
+    key: MhFieldKey,
+    map: HashMap<SmallStackKey, SmallEv>,
+}
+
+/// Bounded cross-call cache for exact Malmuth–Harville table equities.
+///
+/// Keyed strictly by canonical `(groups, payouts)` and exact 64-bit IEEE-754
+/// bits of the sorted alive stacks. Bounties, starting-stack bust ordering,
+/// `clockwise_bust_order`, `stack_off`, action menus and payout-net versions
+/// live outside this cache and are never conflated.
+struct MhCache {
+    buckets: Vec<MhFieldBucket>,
+    total_entries: usize,
+}
+
+const MH_CACHE_MAX_FIELDS: usize = 4;
+const MH_CACHE_MAX_ENTRIES: usize = 262_144;
+
+impl MhCache {
+    fn new() -> Self {
+        Self {
+            buckets: Vec::new(),
+            total_entries: 0,
+        }
+    }
+
+    fn touch_bucket(&mut self, key: &MhFieldKey) -> Option<&MhFieldBucket> {
+        let pos = self.buckets.iter().position(|b| &b.key == key)?;
+        let last = self.buckets.len() - 1;
+        if pos != last {
+            let b = self.buckets.remove(pos);
+            self.buckets.push(b);
+        }
+        self.buckets.last()
+    }
+
+    fn insert_batch(&mut self, key: MhFieldKey, entries: &[(SmallStackKey, SmallEv)]) {
+        if entries.is_empty() {
+            return;
+        }
+        let pos = match self.buckets.iter().position(|b| b.key == key) {
+            Some(p) => {
+                let last = self.buckets.len() - 1;
+                if p != last {
+                    let b = self.buckets.remove(p);
+                    self.buckets.push(b);
+                }
+                self.buckets.len() - 1
+            }
+            None => {
+                while self.buckets.len() >= MH_CACHE_MAX_FIELDS {
+                    let evicted = self.buckets.remove(0);
+                    self.total_entries = self.total_entries.saturating_sub(evicted.map.len());
+                }
+                self.buckets.push(MhFieldBucket {
+                    key,
+                    map: HashMap::new(),
+                });
+                self.buckets.len() - 1
+            }
+        };
+
+        // Evict oldest other field buckets first if we would exceed the entry cap.
+        let mut target_idx = pos;
+        while target_idx > 0 && self.total_entries + entries.len() > MH_CACHE_MAX_ENTRIES {
+            let evicted = self.buckets.remove(0);
+            self.total_entries = self.total_entries.saturating_sub(evicted.map.len());
+            target_idx -= 1;
+        }
+
+        let bucket = &mut self.buckets[target_idx];
+        let room = MH_CACHE_MAX_ENTRIES.saturating_sub(self.total_entries);
+        let take = entries.len().min(room);
+        if take == 0 {
+            return;
+        }
+        bucket.map.reserve(take);
+        for &(k, v) in &entries[..take] {
+            if bucket.map.insert(k, v).is_none() {
+                self.total_entries += 1;
+            }
+        }
+    }
+}
+
+fn mh_cache() -> &'static Mutex<MhCache> {
+    static CACHE: OnceLock<Mutex<MhCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(MhCache::new()))
+}
+
+#[cfg(test)]
+pub(crate) fn clear_mh_cache() {
+    let mut cache = mh_cache().lock().unwrap_or_else(|e| e.into_inner());
+    cache.buckets.clear();
+    cache.total_entries = 0;
+}
+
+/// Evaluate a batch of sorted alive-stack slices against `(groups, payouts)`,
+/// reusing exact cached results from earlier calls on the same tournament
+/// field/payouts without holding the cache lock during parallel DP work.
+pub(crate) fn malmuth_harville_cached_batch(
+    sorted_items: &[&[f64]],
+    groups: &[Group],
+    payouts: &[f64],
+) -> Vec<Vec<f64>> {
+    if sorted_items.is_empty() {
+        return Vec::new();
+    }
+    let norm = normalize_groups(groups);
+    let field_key = MhFieldKey {
+        groups: norm
+            .iter()
+            .map(|g| (canonical_f64_bits(g.stack), g.count))
+            .collect(),
+        payouts: payouts.iter().map(|&p| canonical_f64_bits(p)).collect(),
+    };
+
+    let mut out = vec![Vec::new(); sorted_items.len()];
+    let mut miss_idx: Vec<usize> = Vec::new();
+    let mut miss_keys: Vec<Option<SmallStackKey>> = Vec::new();
+    let mut miss_slices: Vec<&[f64]> = Vec::new();
+
+    {
+        let mut cache = mh_cache().lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = cache.touch_bucket(&field_key);
+        for (i, &item) in sorted_items.iter().enumerate() {
+            if let Some(sk) = SmallStackKey::from_sorted_slice(item) {
+                if let Some(ev) = bucket.and_then(|b| b.map.get(&sk)) {
+                    out[i] = ev.to_vec();
+                    continue;
+                }
+                miss_idx.push(i);
+                miss_keys.push(Some(sk));
+                miss_slices.push(item);
+            } else {
+                miss_idx.push(i);
+                miss_keys.push(None);
+                miss_slices.push(item);
+            }
+        }
+    }
+
+    if miss_slices.is_empty() {
+        return out;
+    }
+
+    let computed = malmuth_harville_batch(&miss_slices, &norm, payouts);
+    let mut to_insert: Vec<(SmallStackKey, SmallEv)> = Vec::with_capacity(computed.len());
+    for ((idx, key), ev) in miss_idx.into_iter().zip(miss_keys).zip(computed) {
+        if let Some(sk) = key {
+            to_insert.push((sk, SmallEv::from_slice(&ev)));
+        }
+        out[idx] = ev;
+    }
+    if !to_insert.is_empty() {
+        let mut cache = mh_cache().lock().unwrap_or_else(|e| e.into_inner());
+        cache.insert_batch(field_key, &to_insert);
+    }
+    out
+}
+
+/// Fill prize payouts for every busted player (`after[i] <= 1e-12 * max(before, 1)`),
+/// preserving starting-stack order and optional clockwise GG tie-breaking.
+pub(crate) fn fill_busted_payouts(
+    before: &[f64],
+    after: &[f64],
+    field_count: usize,
+    payouts: &[f64],
+    clockwise_bust_order: bool,
+    out: &mut [f64],
+) {
+    let n = before.len();
+    debug_assert_eq!(after.len(), n);
+    debug_assert_eq!(out.len(), n);
+    let scale = before.iter().copied().fold(1.0f64, f64::max);
+    let bust_eps = 1e-12 * scale;
+    let tie_eps = 1e-9 * scale;
+    let mut alive_count = 0usize;
+    let mut busted: Vec<usize> = Vec::new();
+    for (i, &x) in after.iter().enumerate() {
+        if x > bust_eps {
+            alive_count += 1;
+        } else {
+            busted.push(i);
+        }
+    }
+    if busted.is_empty() {
+        return;
+    }
+    busted.sort_by(|&a, &b| before[b].total_cmp(&before[a]));
+    let pay = |place: usize| payouts.get(place).copied().unwrap_or(0.0);
+    let mut place = alive_count + field_count;
+    let clockwise_pos = |seat: usize| -> usize {
+        let btn = if n <= 2 { 0 } else { n - 3 };
+        match (seat + n - btn) % n {
+            0 => n,
+            d => d,
+        }
+    };
+    let mut i = 0;
+    while i < busted.len() {
+        let mut j = i + 1;
+        while j < busted.len() && (before[busted[j]] - before[busted[i]]).abs() <= tie_eps {
+            j += 1;
+        }
+        if clockwise_bust_order && j - i > 1 {
+            busted[i..j].sort_by_key(|&s| clockwise_pos(s));
+            for (k, &b) in busted[i..j].iter().enumerate() {
+                out[b] = pay(place + k);
+            }
+        } else {
+            let share = (place..place + (j - i)).map(pay).sum::<f64>() / (j - i) as f64;
+            for &b in &busted[i..j] {
+                out[b] = share;
+            }
+        }
+        place += j - i;
+        i = j;
+    }
 }
 
 /// Expected prize of each player under Malmuth–Harville, every player
@@ -163,7 +956,6 @@ pub fn icm_after_hand_ordered(
     assert_eq!(after.len(), n);
     let scale = before.iter().copied().fold(1.0f64, f64::max);
     let bust_eps = 1e-12 * scale;
-    let tie_eps = 1e-9 * scale;
     let alive: Vec<usize> = (0..n).filter(|&i| after[i] > bust_eps).collect();
     let mut out = vec![0.0; n];
     let alive_stacks: Vec<f64> = alive.iter().map(|&i| after[i]).collect();
@@ -171,37 +963,15 @@ pub fn icm_after_hand_ordered(
     for (k, v) in table.into_iter().enumerate() {
         out[alive[k]] = v;
     }
-    let mut busted: Vec<usize> = (0..n).filter(|&i| after[i] <= bust_eps).collect();
-    busted.sort_by(|&a, &b| before[b].total_cmp(&before[a]));
-    let pay = |place: usize| payouts.get(place).copied().unwrap_or(0.0);
-    let mut place = alive.len() + groups.iter().map(|g| g.count).sum::<usize>();
-    let clockwise_pos = |seat: usize| -> usize {
-        let btn = if n <= 2 { 0 } else { n - 3 };
-        match (seat + n - btn) % n {
-            0 => n,
-            d => d,
-        }
-    };
-    let mut i = 0;
-    while i < busted.len() {
-        let mut j = i + 1;
-        while j < busted.len() && (before[busted[j]] - before[busted[i]]).abs() <= tie_eps {
-            j += 1;
-        }
-        if clockwise_bust_order && j - i > 1 {
-            busted[i..j].sort_by_key(|&s| clockwise_pos(s));
-            for (k, &b) in busted[i..j].iter().enumerate() {
-                out[b] = pay(place + k);
-            }
-        } else {
-            let share = (place..place + (j - i)).map(pay).sum::<f64>() / (j - i) as f64;
-            for &b in &busted[i..j] {
-                out[b] = share;
-            }
-        }
-        place += j - i;
-        i = j;
-    }
+    let field_count = groups.iter().map(|g| g.count).sum::<usize>();
+    fill_busted_payouts(
+        before,
+        after,
+        field_count,
+        payouts,
+        clockwise_bust_order,
+        &mut out,
+    );
     (out, field)
 }
 
@@ -362,6 +1132,248 @@ mod tests {
                 4000
             ),
             None
+        );
+    }
+
+    /// Reference ungrouped Malmuth–Harville DP matching the original algorithm,
+    /// used to verify the grouped/vectorized fast paths and cache.
+    fn reference_mh_groups(
+        stacks: &[f64],
+        groups: &[Group],
+        payouts: &[f64],
+    ) -> (Vec<f64>, Vec<f64>) {
+        let n = stacks.len();
+        let groups: Vec<Group> = groups.iter().copied().filter(|g| g.count > 0).collect();
+        let mut table = vec![0.0; n];
+        let mut field = vec![0.0; groups.len()];
+        let players = n + groups.iter().map(|g| g.count).sum::<usize>();
+        let places = payouts.len().min(players);
+        let total: f64 = stacks.iter().sum::<f64>()
+            + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
+        if places == 0 || total <= 0.0 {
+            return (table, field);
+        }
+        let states = state_count(n, &groups, payouts.len()).expect("ICM state space too large");
+        let radix: Vec<usize> = groups.iter().map(|g| g.count.min(places - 1) + 1).collect();
+        let mut mult = vec![1usize << n; groups.len()];
+        for g in 1..groups.len() {
+            mult[g] = mult[g - 1] * radix[g - 1];
+        }
+        let full = 1usize << n;
+        let mut sum = vec![0.0f64; full];
+        for mask in 1..full {
+            let low = mask.trailing_zeros() as usize;
+            sum[mask] = sum[mask & (mask - 1)] + stacks[low];
+        }
+        let mut f = vec![0.0f64; states];
+        f[0] = 1.0;
+        let mut placed_of = vec![0usize; groups.len()];
+        for idx in 0..states {
+            let pm = f[idx];
+            if pm == 0.0 {
+                continue;
+            }
+            let mask = idx & (full - 1);
+            let mut placed = mask.count_ones() as usize;
+            let mut rest = total - sum[mask];
+            for g in 0..groups.len() {
+                placed_of[g] = (idx / mult[g]) % radix[g];
+                placed += placed_of[g];
+                rest -= placed_of[g] as f64 * groups[g].stack;
+            }
+            if placed >= places || rest <= 0.0 {
+                continue;
+            }
+            let pay = payouts[placed];
+            let more = placed + 1 < places;
+            for i in 0..n {
+                if mask & (1 << i) != 0 {
+                    continue;
+                }
+                let p = pm * stacks[i] / rest;
+                table[i] += p * pay;
+                if more {
+                    f[idx | (1 << i)] += p;
+                }
+            }
+            for g in 0..groups.len() {
+                let left = groups[g].count - placed_of[g];
+                if left == 0 {
+                    continue;
+                }
+                let p = pm * left as f64 * groups[g].stack / rest;
+                field[g] += p * pay;
+                if more {
+                    f[idx + mult[g]] += p;
+                }
+            }
+        }
+        for (e, g) in field.iter_mut().zip(&groups) {
+            *e /= g.count as f64;
+        }
+        (table, field)
+    }
+
+    #[test]
+    fn fast_mh_and_batch_match_reference_on_equal_varied_and_one_chip() {
+        let payouts_70: Vec<f64> = (0..70)
+            .map(|i| if i == 0 { 35734.0 } else { 35714.0 })
+            .collect();
+        let g_492 = [Group {
+            stack: 100.0,
+            count: 492,
+        }];
+        let g_multi = [
+            Group {
+                stack: 25.0,
+                count: 6,
+            },
+            Group {
+                stack: 12.0,
+                count: 4,
+            },
+        ];
+        let cases: Vec<(Vec<f64>, Vec<Group>, Vec<f64>)> = vec![
+            // 8-max equal stacks colliding with each other and with field
+            (
+                vec![99.85, 99.85, 99.85, 99.85, 99.85, 100.0, 95.85, 104.0],
+                g_492.to_vec(),
+                payouts_70.clone(),
+            ),
+            // 8-max varied distinct stacks (exercises 4-wide batch path)
+            (
+                vec![105.55, 94.85, 111.85, 83.85, 124.85, 75.85, 107.85, 90.85],
+                g_492.to_vec(),
+                payouts_70.clone(),
+            ),
+            // One-chip variation (99.85 vs 99.84 at BB=100)
+            (
+                vec![105.55, 94.85, 111.85, 83.85, 124.85, 75.85, 107.85, 90.84],
+                g_492.to_vec(),
+                payouts_70.clone(),
+            ),
+            // Deep one-chip variation above 2^24 (f32 would collide!)
+            (
+                vec![20_000_001.0, 20_000_000.0, 15_000_000.0],
+                vec![Group {
+                    stack: 20_000_000.0,
+                    count: 5,
+                }],
+                vec![500.0, 300.0, 200.0, 100.0],
+            ),
+            // Multi-group field
+            (
+                vec![30.0, 25.0, 12.0, 12.0, 8.0],
+                g_multi.to_vec(),
+                vec![40.0, 25.0, 15.0, 10.0, 6.0, 4.0],
+            ),
+            // Winner-take-all (places == 1)
+            (
+                vec![10.0, 20.0, 30.0],
+                vec![Group {
+                    stack: 15.0,
+                    count: 4,
+                }],
+                vec![100.0],
+            ),
+        ];
+        for (stacks, groups, payouts) in &cases {
+            let (rt, rf) = reference_mh_groups(stacks, groups, payouts);
+            let (ft, ff) = malmuth_harville_groups(stacks, groups, payouts);
+            let scale = payouts.iter().sum::<f64>().max(1.0);
+            for (a, b) in rt.iter().zip(&ft) {
+                assert!((a - b).abs() <= 1e-11 * scale, "{a} vs {b}");
+            }
+            for (a, b) in rf.iter().zip(&ff) {
+                assert!((a - b).abs() <= 1e-11 * scale, "{a} vs {b}");
+            }
+        }
+        // Batch path (including non-multiple-of-4 tail and cached batch)
+        let batch_inputs: Vec<Vec<f64>> = (0..6)
+            .map(|k| {
+                let mut v = vec![
+                    105.55 + k as f64 * 0.01,
+                    94.85 - k as f64 * 0.01,
+                    111.85,
+                    83.85,
+                    124.85,
+                    75.85,
+                    107.85,
+                    90.85,
+                ];
+                v.sort_by(f64::total_cmp);
+                v
+            })
+            .collect();
+        let slices: Vec<&[f64]> = batch_inputs.iter().map(Vec::as_slice).collect();
+        let batch_out = malmuth_harville_batch(&slices, &g_492, &payouts_70);
+        let cached_cold = malmuth_harville_cached_batch(&slices, &g_492, &payouts_70);
+        let cached_warm = malmuth_harville_cached_batch(&slices, &g_492, &payouts_70);
+        let scale: f64 = payouts_70.iter().sum();
+        for (i, s) in batch_inputs.iter().enumerate() {
+            let (rt, _) = reference_mh_groups(s, &g_492, &payouts_70);
+            for j in 0..s.len() {
+                assert!((batch_out[i][j] - rt[j]).abs() <= 1e-11 * scale);
+                assert_eq!(cached_cold[i][j].to_bits(), cached_warm[i][j].to_bits());
+                assert!((cached_cold[i][j] - rt[j]).abs() <= 1e-11 * scale);
+            }
+        }
+    }
+
+    #[test]
+    fn mh_cache_isolates_one_chip_field_payouts_and_bounds_entries() {
+        // Test isolation & eviction on a fresh local cache instance so parallel
+        // tests never interfere with each other.
+        let mut cache = MhCache::new();
+        let make_key = |field_stack: f64, payout0: f64| MhFieldKey {
+            groups: vec![(canonical_f64_bits(field_stack), 10)],
+            payouts: vec![canonical_f64_bits(payout0), canonical_f64_bits(30.0)],
+        };
+        let sk_a = SmallStackKey::from_sorted_slice(&[20_000_000.0, 20_000_000.0]).unwrap();
+        let sk_b = SmallStackKey::from_sorted_slice(&[20_000_000.0, 20_000_001.0]).unwrap();
+        assert_ne!(
+            sk_a, sk_b,
+            "one-chip difference above 2^24 must not collide"
+        );
+
+        let k1 = make_key(100.0, 50.0);
+        let k2 = make_key(100.01, 50.0);
+        let k3 = make_key(100.0, 50.01);
+        assert_ne!(k1, k2);
+        assert_ne!(k1, k3);
+
+        cache.insert_batch(k1.clone(), &[(sk_a, SmallEv::from_slice(&[10.0, 10.0]))]);
+        cache.insert_batch(k1.clone(), &[(sk_b, SmallEv::from_slice(&[9.9, 10.1]))]);
+        assert_eq!(cache.touch_bucket(&k1).unwrap().map[&sk_a].evs[0], 10.0);
+        assert_eq!(cache.touch_bucket(&k1).unwrap().map[&sk_b].evs[1], 10.1);
+        assert!(cache.touch_bucket(&k2).is_none());
+        assert!(cache.touch_bucket(&k3).is_none());
+
+        // Inserting more than MH_CACHE_MAX_FIELDS distinct field keys evicts oldest.
+        for f in 0..(MH_CACHE_MAX_FIELDS + 3) {
+            let kf = make_key(100.0 + f as f64, 50.0);
+            cache.insert_batch(kf, &[(sk_a, SmallEv::from_slice(&[f as f64, f as f64]))]);
+            assert!(cache.buckets.len() <= MH_CACHE_MAX_FIELDS);
+            assert!(cache.total_entries <= MH_CACHE_MAX_ENTRIES);
+        }
+        assert!(cache.touch_bucket(&make_key(100.0, 50.0)).is_none());
+        assert!(cache
+            .touch_bucket(&make_key(100.0 + (MH_CACHE_MAX_FIELDS + 2) as f64, 50.0))
+            .is_some());
+
+        // Global cached batch must distinguish 1-chip difference above 2^24.
+        let s1 = [20_000_000.0, 20_000_000.0];
+        let s2 = [20_000_000.0, 20_000_001.0];
+        let g = [Group {
+            stack: 20_000_000.0,
+            count: 4,
+        }];
+        let p = [500.0, 300.0, 200.0];
+        let out = malmuth_harville_cached_batch(&[&s1, &s2], &g, &p);
+        assert!((out[0][0] - out[0][1]).abs() < 1e-12);
+        assert!(
+            out[1][1] > out[1][0],
+            "1-chip deeper stack must have higher ICM equity"
         );
     }
 }

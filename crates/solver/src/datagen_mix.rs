@@ -929,8 +929,8 @@ fn draw_random(
 
 // ------------------------------------------------------------- SHA-256 ----
 
-/// SHA-256 of `data` as 64 lower-case hex digits (FIPS 180-4).
-pub fn sha256_hex(data: &[u8]) -> String {
+/// Zero-copy SHA-256 of `data` as 32 raw bytes (FIPS 180-4).
+pub(crate) fn sha256_bytes(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
         0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
@@ -947,16 +947,10 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
-    for block in msg.as_chunks::<64>().0 {
+    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
         let mut w = [0u32; 64];
         for (i, word) in block.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -966,7 +960,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
                 .wrapping_add(w[i - 7])
                 .wrapping_add(s1);
         }
-        let mut v = h;
+        let mut v = *h;
         for i in 0..64 {
             let s1 = v[4].rotate_right(6) ^ v[4].rotate_right(11) ^ v[4].rotate_right(25);
             let ch = (v[4] & v[5]) ^ (!v[4] & v[6]);
@@ -992,8 +986,53 @@ pub fn sha256_hex(data: &[u8]) -> String {
         for i in 0..8 {
             h[i] = h[i].wrapping_add(v[i]);
         }
+    };
+    let (blocks, tail) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut h, block);
     }
-    h.iter().map(|x| format!("{x:08x}")).collect()
+    let mut pad = [0u8; 128];
+    pad[..tail.len()].copy_from_slice(tail);
+    pad[tail.len()] = 0x80;
+    let pad_len = if tail.len() < 56 { 64 } else { 128 };
+    pad[pad_len - 8..pad_len].copy_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    compress(&mut h, pad[..64].try_into().unwrap());
+    if pad_len == 128 {
+        compress(&mut h, pad[64..128].try_into().unwrap());
+    }
+    let mut out = [0u8; 32];
+    for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+        *dst = word.to_be_bytes();
+    }
+    out
+}
+
+/// Cryptographic full-file content fingerprint `(byte_len, sha256_root)`.
+/// Uses direct SHA-256 for files up to 1 MiB and a parallel 1 MiB chunk
+/// Merkle SHA-256 for larger files so every single byte is hashed without
+/// relying on file timestamps.
+pub(crate) fn content_digest(data: &[u8]) -> (u64, [u8; 32]) {
+    use rayon::prelude::*;
+    const CHUNK: usize = 1 << 20;
+    let len = data.len() as u64;
+    if data.len() <= CHUNK {
+        return (len, sha256_bytes(data));
+    }
+    let leaves: Vec<[u8; 32]> = data.par_chunks(CHUNK).map(sha256_bytes).collect();
+    let mut root_in = Vec::with_capacity(8 + leaves.len() * 32);
+    root_in.extend_from_slice(&len.to_le_bytes());
+    for leaf in leaves {
+        root_in.extend_from_slice(&leaf);
+    }
+    (len, sha256_bytes(&root_in))
+}
+
+/// SHA-256 of `data` as 64 lower-case hex digits (FIPS 180-4).
+pub fn sha256_hex(data: &[u8]) -> String {
+    sha256_bytes(data)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 // ---------------------------------------------------------------- sync ----

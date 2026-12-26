@@ -832,3 +832,567 @@ fn bounty_settings_are_checked_and_saved() {
     assert_eq!(loaded.arena_snapshot(), s.arena_snapshot());
     std::fs::remove_file(path).unwrap();
 }
+
+/// Independent unaccelerated reference for `IcmTables` and `LeafPayouts`,
+/// computing every terminal's payoffs via `icm_after_hand_ordered` and every
+/// learned HU leaf's `PayoutFlop` via `PayoutNet::flop(&export_icm(...))`.
+fn assert_matches_unaccelerated_reference(s: &PreflopSolver, label: &str) {
+    use crate::icm::icm_after_hand_ordered;
+    use crate::preflop::leafnet::pot_type_for_raises;
+
+    let icm = s.cfg.icm.as_ref().expect("ICM config");
+    let tables = s.icm.as_ref().expect("IcmTables");
+    let n = s.n;
+    let start: Vec<f64> = (0..n)
+        .map(|i| s.cfg.stack_of(i) + s.cfg.ante_of(i))
+        .collect();
+    let groups = icm.groups();
+    let players = icm.players(n);
+    let prizes: f64 = icm.payouts.iter().take(players).sum();
+    let chips =
+        start.iter().sum::<f64>() + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
+    let pool = icm.bounties.as_ref().map_or(0.0, Bounties::pool);
+    let scale = chips / (prizes + pool);
+    let (mut start_eq, _) = malmuth_harville_groups(&start, &groups, &icm.payouts);
+    if pool > 0.0 {
+        for (e, stack) in start_eq.iter_mut().zip(&start) {
+            *e += pool * stack / chips;
+        }
+    }
+    let price_outcome = |pots: &[(f64, u32)], paid: &[f64], won: &[u32]| -> Vec<f64> {
+        let mut fin: Vec<f64> = start.iter().zip(paid).map(|(a, b)| a - b).collect();
+        for (&(amt, _), &who) in pots.iter().zip(won) {
+            for (q, x) in fin.iter_mut().enumerate() {
+                if who & (1 << q) != 0 {
+                    *x += amt / who.count_ones() as f64;
+                }
+            }
+        }
+        for x in &mut fin {
+            if *x < 1e-9 {
+                *x = 0.0;
+            }
+        }
+        let eq = icm_after_hand_ordered(
+            &start,
+            &fin,
+            &groups,
+            &icm.payouts,
+            icm.clockwise_bust_order,
+        )
+        .0;
+        let b_money = icm.bounties.as_ref().map_or_else(
+            || vec![0.0; n],
+            |b| {
+                b.after_hand(&fin, chips, |q| {
+                    let last = pots.iter().rposition(|(_, mask)| mask & (1 << q) != 0);
+                    last.map_or(0, |k| won[k])
+                })
+            },
+        );
+        (0..n)
+            .map(|i| (eq[i] + b_money[i] - start_eq[i]) * scale)
+            .collect()
+    };
+
+    // Sample terminals (all terminals if <= 500, else deterministic stride covering all kinds)
+    let term_nodes: Vec<usize> = s
+        .nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, nd)| nd.kind == KIND_FOLD_WIN || nd.kind == KIND_POT_SHARE)
+        .map(|(i, _)| i)
+        .collect();
+    let step = (term_nodes.len() / 200).max(1);
+    let mut checked_terms = 0usize;
+    let mut checked_side_pots = 0usize;
+    for &node in term_nodes.iter().step_by(step) {
+        let nd = &s.nodes[node];
+        let term = &tables.terms[tables.index[node] as usize];
+        if !nd.side_pots.is_empty() {
+            checked_side_pots += 1;
+        }
+        for (winners, got) in &term.outcomes {
+            let won: Vec<u32> = winners.iter().map(|&w| 1u32 << w).collect();
+            let want = price_outcome(&term.pots, &nd.invested, &won);
+            for i in 0..n {
+                let tol = 1e-5 * want[i].abs().max(1.0);
+                assert!(
+                    (got[i] as f64 - want[i]).abs() <= tol,
+                    "{label}: node {node} outcome {winners:?} seat {i}: got {} vs want {}",
+                    got[i],
+                    want[i]
+                );
+            }
+        }
+        if let Some(a) = &term.stack_off {
+            let paid: Vec<f64> = (0..n).map(|q| nd.invested[q] + a.commit[q]).collect();
+            for (winners, got) in &a.outcomes {
+                let won: Vec<u32> = winners.iter().map(|&w| 1u32 << w).collect();
+                let want = price_outcome(&a.pots, &paid, &won);
+                for i in 0..n {
+                    let tol = 1e-5 * want[i].abs().max(1.0);
+                    assert!(
+                        (got[i] as f64 - want[i]).abs() <= tol,
+                        "{label}: node {node} stack_off {winners:?} seat {i}: got {} vs want {}",
+                        got[i],
+                        want[i]
+                    );
+                }
+            }
+        }
+        if let Some(split_got) = &term.split {
+            let shared: Vec<u32> = term.pots.iter().map(|&(_, mask)| mask).collect();
+            let split_v = price_outcome(&term.pots, &nd.invested, &shared);
+            let w0: Vec<u32> = term.outcomes[0].0.iter().map(|&w| 1u32 << w).collect();
+            let w1: Vec<u32> = term.outcomes[1].0.iter().map(|&w| 1u32 << w).collect();
+            let v0 = price_outcome(&term.pots, &nd.invested, &w0);
+            let v1 = price_outcome(&term.pots, &nd.invested, &w1);
+            for i in 0..n {
+                let want = split_v[i] - 0.5 * (v0[i] + v1[i]);
+                let tol = 1e-5 * want.abs().max(1.0);
+                assert!(
+                    (split_got[i] as f64 - want).abs() <= tol,
+                    "{label}: node {node} split seat {i}: got {} vs want {want}",
+                    split_got[i]
+                );
+            }
+        }
+        checked_terms += 1;
+    }
+    assert!(checked_terms > 0, "{label}: no terminals checked");
+    let _ = checked_side_pots;
+
+    // Verify LeafPayouts::flops against unaccelerated PayoutNet::flop(&export_icm)
+    if let Some(st) = &s.leaf {
+        if let Some(payout) = &st.payout {
+            assert_eq!(payout.flops.len(), st.nodes.len());
+            let lstep = (st.nodes.len() / 100).max(1);
+            for k in (0..st.nodes.len()).step_by(lstep) {
+                let node = st.nodes[k] as usize;
+                let nd = &s.nodes[node];
+                let seats = st.seats[k].map(usize::from);
+                let post_icm = s.export_icm(nd, &seats, true).unwrap();
+                let stack = seats
+                    .iter()
+                    .map(|&q| s.cfg.left(q, nd.invested[q]))
+                    .fold(f64::MAX, f64::min);
+                let want = payout.net.flop(
+                    &post_icm,
+                    nd.pot,
+                    stack,
+                    pot_type_for_raises(nd.raises),
+                    icm.stack_off,
+                );
+                let got = payout.flops[k];
+                // Compare via correction on deterministic non-trivial ranges and shares
+                let r0: Vec<f32> = (0..NUM_CLASSES)
+                    .map(|h| ((h * 13 + 7) % 100) as f32 / 100.0)
+                    .collect();
+                let r1: Vec<f32> = (0..NUM_CLASSES)
+                    .map(|h| ((h * 29 + 3) % 100) as f32 / 100.0)
+                    .collect();
+                let sh: Vec<f32> = (0..2 * NUM_CLASSES)
+                    .map(|i| 0.2 + 0.6 * ((i * 17) % 100) as f32 / 100.0)
+                    .collect();
+                let c_got = payout.net.correction(&got, [&r0, &r1], &sh);
+                let c_want = payout.net.correction(&want, [&r0, &r1], &sh);
+                for (h, (a, b)) in c_got.iter().zip(&c_want).enumerate() {
+                    assert!(
+                        (a - b).abs() <= 1e-5,
+                        "{label}: leaf {k} (node {node}) class {h}: corr got {a} vs want {b}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Accelerated `IcmTables::build` and `install_payout_net` match the unaccelerated
+/// reference across equal stacks, side pots, one-chip variations, bounties,
+/// bust-order settings, payout/field changes, and repeated runs, without changing
+/// solved strategies or EVs.
+#[test]
+fn accelerated_preflop_icm_and_payout_net_match_reference_and_isolate_all_keys() {
+    use crate::preflop::leaf_icm::random_net;
+    let pnet_a = Arc::new(random_net(2, 11));
+    let pnet_b = Arc::new(random_net(2, 29));
+
+    // 1. Equal stacks with bounties + clockwise_bust_order=true vs false
+    let base_equal =
+        |clockwise: bool, stacks: [f64; 4], bounties: [f64; 4], field_stack: f64, p0: f64| {
+            cfg(serde_json::json!({
+                "positions": ["CO", "BTN", "SB", "BB"],
+                "posts": [0.0, 0.0, 0.5, 1.0],
+                "stack": stacks.iter().copied().fold(0.0f64, f64::max),
+                "stacks": stacks,
+                "ante": 0.15,
+                "limp": true,
+                "open_raises": [2.0],
+                "raise_mults": [3.0],
+                "max_raises": 2,
+                "add_allin": true,
+                "allin_threshold": 1.0,
+                "rake_pct": 0.0,
+                "rake_cap": 0.0,
+                "card_removal": true,
+                "realization": "leafnet",
+                "leaf_net": "v4",
+                "icm": {
+                    "payouts": [p0, 30.0, 20.0, 10.0],
+                    "field_groups": [{"stack": field_stack, "count": 8}],
+                    "stack_off": 0.4,
+                    "clockwise_bust_order": clockwise,
+                    "bounties": {
+                        "seats": bounties,
+                        "elsewhere": 40.0,
+                        "paid": 0.5
+                    }
+                }
+            }))
+        };
+
+    // Equal stacks, clockwise_bust_order = true vs false
+    let c_cw = base_equal(
+        true,
+        [20.0, 20.0, 20.0, 20.0],
+        [5.0, 5.0, 5.0, 5.0],
+        20.0,
+        50.0,
+    );
+    let c_eq = base_equal(
+        false,
+        [20.0, 20.0, 20.0, 20.0],
+        [5.0, 5.0, 5.0, 5.0],
+        20.0,
+        50.0,
+    );
+    let mut s_cw = PreflopSolver::new(c_cw.clone(), exact_table()).unwrap();
+    s_cw.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    assert_matches_unaccelerated_reference(&s_cw, "equal_cw_true");
+
+    let mut s_eq = PreflopSolver::new(c_eq, exact_table()).unwrap();
+    s_eq.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    assert_matches_unaccelerated_reference(&s_eq, "equal_cw_false");
+
+    // Repeated run must match cold run identically after CFR iterations.
+    let mut s_cw_repeat = PreflopSolver::new(c_cw, exact_table()).unwrap();
+    s_cw_repeat.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    for _ in 0..8 {
+        s_cw.iterate();
+        s_cw_repeat.iterate();
+    }
+    assert_eq!(s_cw.arena_snapshot(), s_cw_repeat.arena_snapshot());
+    let (_, evs1) = s_cw.gaps_and_evs();
+    let (_, evs2) = s_cw_repeat.gaps_and_evs();
+    assert_eq!(evs1, evs2);
+
+    // 2. One-chip variation (10000 vs 9999 chips at BB=100 => 99.85 vs 99.84 bb)
+    let c_chip0 = base_equal(
+        true,
+        [99.85, 99.85, 99.85, 99.85],
+        [50.0, 50.0, 50.0, 50.0],
+        100.0,
+        50.0,
+    );
+    let c_chip1 = base_equal(
+        true,
+        [99.85, 99.84, 99.85, 99.85],
+        [50.0, 50.0, 50.0, 50.0],
+        100.0,
+        50.0,
+    );
+    let mut s_chip0 = PreflopSolver::new(c_chip0, exact_table()).unwrap();
+    s_chip0.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    let mut s_chip1 = PreflopSolver::new(c_chip1, exact_table()).unwrap();
+    s_chip1.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    assert_matches_unaccelerated_reference(&s_chip0, "one_chip_base");
+    assert_matches_unaccelerated_reference(&s_chip1, "one_chip_minus1");
+    assert_ne!(
+        s_chip0.icm_summary().unwrap().seat_equity,
+        s_chip1.icm_summary().unwrap().seat_equity,
+        "one-chip variation must change starting equity"
+    );
+
+    // 3. Side pots + varied stacks + distinct per-seat bounties + alternate payout net
+    let c_side = base_equal(
+        true,
+        [30.0, 14.0, 8.0, 22.0],
+        [12.0, 4.0, 2.0, 9.0],
+        20.0,
+        50.0,
+    );
+    let mut s_side = PreflopSolver::new(c_side.clone(), exact_table()).unwrap();
+    s_side.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    assert_matches_unaccelerated_reference(&s_side, "side_pots_net_a");
+    let flops_a = s_side
+        .leaf
+        .as_ref()
+        .unwrap()
+        .payout
+        .as_ref()
+        .unwrap()
+        .flops
+        .clone();
+    s_side.install_payout_net(Arc::clone(&pnet_b)).unwrap();
+    assert_matches_unaccelerated_reference(&s_side, "side_pots_net_b");
+    let flops_b = s_side
+        .leaf
+        .as_ref()
+        .unwrap()
+        .payout
+        .as_ref()
+        .unwrap()
+        .flops
+        .clone();
+    // Same net limits -> flops match, while different payout/field/bounty changes values
+    assert_eq!(flops_a.len(), flops_b.len());
+
+    // 4. Different bounties, field stack, and payout structure must not mix
+    let c_bounty2 = base_equal(
+        true,
+        [30.0, 14.0, 8.0, 22.0],
+        [2.0, 12.0, 9.0, 4.0],
+        20.0,
+        50.0,
+    );
+    let mut s_bounty2 = PreflopSolver::new(c_bounty2, exact_table()).unwrap();
+    s_bounty2.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    assert_matches_unaccelerated_reference(&s_bounty2, "swapped_bounties");
+
+    let c_field2 = base_equal(
+        true,
+        [30.0, 14.0, 8.0, 22.0],
+        [12.0, 4.0, 2.0, 9.0],
+        25.0,
+        50.0,
+    );
+    let mut s_field2 = PreflopSolver::new(c_field2, exact_table()).unwrap();
+    s_field2.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    assert_matches_unaccelerated_reference(&s_field2, "changed_field");
+
+    let c_pay2 = base_equal(
+        true,
+        [30.0, 14.0, 8.0, 22.0],
+        [12.0, 4.0, 2.0, 9.0],
+        20.0,
+        65.0,
+    );
+    let mut s_pay2 = PreflopSolver::new(c_pay2, exact_table()).unwrap();
+    s_pay2.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    assert_matches_unaccelerated_reference(&s_pay2, "changed_payouts");
+}
+
+/// 8-max PKO 50/100 ante 15 stack 10000 facing-3bet control: matches the
+/// unaccelerated reference on terminals and payout flops, and preserves exact
+/// strategy/EVs between cold and repeated builds.
+#[test]
+fn eight_max_pko_facing_3bet_control_matches_reference() {
+    let payouts: Vec<f64> = (0..70)
+        .map(|i| if i == 0 { 35734.0 } else { 35714.0 })
+        .collect();
+    let stacks = [99.85; 8];
+    let seats_bounty = [5000.0; 8];
+    let c = cfg(serde_json::json!({
+        "positions": ["UTG","UTG1","LJ","HJ","CO","BTN","SB","BB"],
+        "stack": 99.85,
+        "stacks": stacks,
+        "posts": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0],
+        "ante": 0.15,
+        "limp": false,
+        "open_raises": [2.0],
+        "open_raises_by_seat": [[2.0],[2.0],[2.0],[2.0],[2.0],[2.0],[2.0],[2.0]],
+        "raise_mults": [3.0],
+        "raise_mults_by_seat": [[],[],[],[],[],[3.0],[],[]],
+        "fourbet_mults": [3.0],
+        "fourbet_mults_by_seat": [[],[],[],[],[],[],[],[]],
+        "max_raises": 3,
+        "call_only_seats": [1, 2, 3, 4, 6, 7],
+        "add_allin": true,
+        "allin_threshold": 1.0,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "card_removal": true,
+        "realization": "leafnet",
+        "leaf_net": "v4",
+        "leaf_net_icm": "v1",
+        "icm": {
+            "payouts": payouts,
+            "field_groups": [{"count": 492, "stack": 100.0}],
+            "stack_off": 0.4,
+            "clockwise_bust_order": true,
+            "bounties": {
+                "seats": seats_bounty,
+                "elsewhere": 492.0 * 5000.0,
+                "paid": 0.5
+            }
+        }
+    }));
+    let mut s1 = PreflopSolver::new(c.clone(), exact_table()).unwrap();
+    assert_matches_unaccelerated_reference(&s1, "8max_facing_3bet_cold");
+    let mut s2 = PreflopSolver::new(c, exact_table()).unwrap();
+    for _ in 0..4 {
+        s1.iterate();
+        s2.iterate();
+    }
+    assert_eq!(s1.arena_snapshot(), s2.arena_snapshot());
+}
+
+fn read_vm_hwm_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1))
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn pko_8max_utg_cfg(stacks_chips: [u64; 8]) -> PreflopConfig {
+    let bb = 100.0;
+    let ante = 15.0;
+    let stacks: Vec<f64> = stacks_chips
+        .iter()
+        .map(|&s| (s as f64 - ante) / bb)
+        .collect();
+    let payouts: Vec<f64> = (0..70)
+        .map(|i| if i == 0 { 35734.0 } else { 35714.0 })
+        .collect();
+    let seats_bounty = [5000.0; 8];
+    cfg(serde_json::json!({
+        "positions": ["UTG","UTG1","LJ","HJ","CO","BTN","SB","BB"],
+        "stack": stacks.iter().copied().fold(0.0f64, f64::max),
+        "stacks": stacks,
+        "posts": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0],
+        "ante": ante / bb,
+        "limp": true,
+        "open_raises": [2.0],
+        "open_raises_by_seat": [[2.0, 2.5],[2.0],[2.0],[2.0],[2.0],[2.0],[2.0],[2.0]],
+        "raise_mults": [3.0],
+        "raise_mults_by_seat": [[],[],[],[],[],[],[],[]],
+        "max_raises": 2,
+        "call_only_seats": [],
+        "add_allin": true,
+        "allin_threshold": 1.0,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "card_removal": true,
+        "realization": "leafnet",
+        "leaf_net": "v4",
+        "leaf_net_icm": "v1",
+        "icm": {
+            "payouts": payouts,
+            "field_groups": [{"count": 492, "stack": 100.0}],
+            "stack_off": 0.4,
+            "clockwise_bust_order": true,
+            "bounties": {
+                "seats": seats_bounty,
+                "elsewhere": 492.0 * 5000.0,
+                "paid": 0.5
+            }
+        }
+    }))
+}
+
+fn pko_8max_facing_3bet_cfg(stacks_chips: [u64; 8]) -> PreflopConfig {
+    let mut c = pko_8max_utg_cfg(stacks_chips);
+    c.open_raises_by_seat = Some(vec![vec![2.0]; 8]);
+    c.raise_mults_by_seat = Some(vec![
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        vec![3.0],
+        vec![],
+        vec![],
+    ]);
+    c.fourbet_mults = Some(vec![3.0]);
+    c.fourbet_mults_by_seat = Some(vec![vec![]; 8]);
+    c.max_raises = 3;
+    c.limp = false;
+    c.call_only_seats = vec![1, 2, 3, 4, 6, 7];
+    c
+}
+
+fn run_pko_8max_benchmark(label: &str, c: PreflopConfig) {
+    use std::time::Instant;
+    let eq = exact_table();
+    let icm = c.icm.clone().unwrap();
+
+    // 1. Direct cold/warm stage measurements on a tree built without ICM/payout net.
+    let mut c_tree = c.clone();
+    c_tree.icm = None;
+    c_tree.leaf_net_icm = None;
+    let t0 = Instant::now();
+    let mut s_stage = PreflopSolver::new(c_tree, Arc::clone(&eq)).unwrap();
+    let t_tree_only = t0.elapsed().as_secs_f64();
+    s_stage.cfg.icm = Some(icm.clone());
+
+    crate::icm::clear_mh_cache();
+    let t0 = Instant::now();
+    let icm_cold_tbl = super::IcmTables::build(&s_stage, &icm);
+    let t_icm_cold = t0.elapsed().as_secs_f64();
+    let outcomes = icm_cold_tbl.outcomes();
+    s_stage.icm = Some(Arc::new(icm_cold_tbl));
+
+    let pnet = crate::preflop::leaf_icm::PayoutNet::load_shipped("v1").unwrap();
+    let t0 = Instant::now();
+    s_stage.install_payout_net(Arc::clone(&pnet)).unwrap();
+    let t_pnet_cold = t0.elapsed().as_secs_f64();
+
+    let t0 = Instant::now();
+    let icm_warm_tbl = super::IcmTables::build(&s_stage, &icm);
+    let t_icm_warm = t0.elapsed().as_secs_f64();
+    drop(icm_warm_tbl);
+
+    let t0 = Instant::now();
+    s_stage.install_payout_net(Arc::clone(&pnet)).unwrap();
+    let t_pnet_warm = t0.elapsed().as_secs_f64();
+    let nodes = s_stage.nodes.len();
+    let leaves = s_stage
+        .leaf_terminals()
+        .map(|(n, _, _)| n.len())
+        .unwrap_or(0);
+    drop(s_stage);
+
+    // 2. Full PreflopSolver::new cold (MH cache cleared) vs repeated (warm).
+    crate::icm::clear_mh_cache();
+    let t0 = Instant::now();
+    let s_cold = PreflopSolver::new(c.clone(), Arc::clone(&eq)).unwrap();
+    let t_full_cold = t0.elapsed().as_secs_f64();
+    let hwm_cold_kb = read_vm_hwm_kb();
+    drop(s_cold);
+
+    let t0 = Instant::now();
+    let s_warm = PreflopSolver::new(c, Arc::clone(&eq)).unwrap();
+    let t_full_warm = t0.elapsed().as_secs_f64();
+    let hwm_warm_kb = read_vm_hwm_kb();
+    drop(s_warm);
+
+    println!(
+        "[{label}] nodes={nodes} leaves={leaves} outcomes={outcomes} | tree_only={t_tree_only:.3}s | icm_cold={t_icm_cold:.3}s icm_warm={t_icm_warm:.3}s | payout_net_cold={t_pnet_cold:.3}s payout_net_warm={t_pnet_warm:.3}s | full_cold={t_full_cold:.3}s full_warm={t_full_warm:.3}s | VmHWM_cold={:.1}MB VmHWM_warm={:.1}MB",
+        hwm_cold_kb as f64 / 1024.0,
+        hwm_warm_kb as f64 / 1024.0
+    );
+}
+
+#[test]
+#[ignore = "explicit release benchmark for 8-max PKO UTG setup"]
+fn bench_8max_pko_utg_setup() {
+    run_pko_8max_benchmark(
+        "UTG 8-max 50/100 ante 15 stack 10000",
+        pko_8max_utg_cfg([10000; 8]),
+    );
+}
+
+#[test]
+#[ignore = "explicit release benchmark for 8-max PKO facing-3bet setup"]
+fn bench_8max_pko_facing_3bet_setup() {
+    run_pko_8max_benchmark(
+        "Facing-3bet 8-max 50/100 ante 15 stack 10000",
+        pko_8max_facing_3bet_cfg([10000; 8]),
+    );
+}

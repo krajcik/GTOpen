@@ -20,7 +20,10 @@
 //! On for a game that names a shipped net (`PreflopConfig::leaf_net_icm`),
 //! under realization "leafnet", with tournament payouts at the default
 //! `stack_off`, the one it was trained with.
-use std::{path::Path, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
+};
 
 use super::equity::{class_combos, class_parts, NUM_CLASSES};
 use crate::icm::postflop::PostflopIcm;
@@ -218,28 +221,65 @@ impl PayoutNet {
         Self::from_bytes(&bytes).map_err(|e| format!("{}: {e}", p.display()))
     }
 
+    /// Load a payout net from `path` as a shared `Arc`, cached by exact
+    /// full-file cryptographic content digest `(len, sha256)` (bounded to 4
+    /// entries so replacing a file with identical size and timestamp never
+    /// serves stale weights).
+    pub(crate) fn load_path_shared(path: &Path) -> Result<Arc<Self>, String> {
+        type CacheEntry = ((u64, [u8; 32]), Arc<PayoutNet>);
+        static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let key = crate::datagen_mix::content_digest(&bytes);
+        {
+            let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                let entry = guard.remove(pos);
+                let net = Arc::clone(&entry.1);
+                guard.push(entry);
+                return Ok(net);
+            }
+        }
+        let loaded =
+            Arc::new(Self::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?);
+        {
+            let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(k, _)| *k != key);
+            while guard.len() >= 4 {
+                guard.remove(0);
+            }
+            guard.push((key, Arc::clone(&loaded)));
+        }
+        Ok(loaded)
+    }
+
     /// A shipped net by its name, from cache/ (the server runs from the repo
-    /// root, tests from crates/solver).
+    /// root, tests from crates/solver). Cached by exact full-file content
+    /// digest `(len, sha256)` so repeated builds skip reparsing while any
+    /// on-disk weight change reloads immediately.
     pub fn load_shipped(name: &str) -> Result<Arc<Self>, String> {
         let file = shipped_icm(name)?.file;
-        Self::load(format!("cache/{file}"))
-            .or_else(|_| Self::load(format!("../../cache/{file}")))
-            .map(Arc::new)
+        let p1 = PathBuf::from(format!("cache/{file}"));
+        let p2 = PathBuf::from(format!("../../cache/{file}"));
+        Self::load_path_shared(&p1)
+            .or_else(|_| Self::load_path_shared(&p2))
             .map_err(|e| format!("payout net {name}: {e}"))
     }
 
-    /// What the payouts make of a flop with `pot` in the middle and `stack`
-    /// behind. `stack_off` is the formula's (`icm.stack_off`).
-    pub fn flop(
+    /// Build [`PayoutFlop`] from precomputed `[win, lose, win_all, lose_all, before]`
+    /// values per side (any common additive shift or positive scale factor cancels
+    /// out identically across every ratio of differences).
+    pub(crate) fn flop_from_prices(
         &self,
-        icm: &PostflopIcm,
+        prices: [[f64; 5]; 2],
         pot: f64,
         stack: f64,
         pot_type: usize,
         stack_off: f64,
     ) -> PayoutFlop {
         let spr = stack / pot;
-        let prices = icm.flop_prices(pot, stack);
         // gain, risk and bounty: money.py, money_inputs
         let adds = prices.map(|[win, lose, win_all, lose_all, before]| {
             let unit = win - lose;
@@ -281,6 +321,19 @@ impl PayoutNet {
             flop.bounds[side] = [low.min(0.0) as f32, (low + all).max(1.0) as f32];
         }
         flop
+    }
+
+    /// What the payouts make of a flop with `pot` in the middle and `stack`
+    /// behind. `stack_off` is the formula's (`icm.stack_off`).
+    pub fn flop(
+        &self,
+        icm: &PostflopIcm,
+        pot: f64,
+        stack: f64,
+        pot_type: usize,
+        stack_off: f64,
+    ) -> PayoutFlop {
+        self.flop_from_prices(icm.flop_prices(pot, stack), pot, stack, pot_type, stack_off)
     }
 
     /// Per class, out of position first, what to add to its share of the
@@ -403,9 +456,9 @@ impl Member {
     }
 }
 
-/// A file of random nets, for tests.
+/// Bytes of a random payout net, for tests.
 #[cfg(test)]
-pub(crate) fn random_net(members: usize, seed: u64) -> PayoutNet {
+pub(crate) fn random_net_bytes(members: usize, seed: u64) -> Vec<u8> {
     let (width, pool) = (32usize, 12usize);
     let mut x = seed.wrapping_mul(0x9E3779B97F4A7C15) | 1;
     let mut next = move || {
@@ -438,7 +491,13 @@ pub(crate) fn random_net(members: usize, seed: u64) -> PayoutNet {
             }
         }
     }
-    PayoutNet::from_bytes(&bytes).expect("random payout net")
+    bytes
+}
+
+/// A file of random nets, for tests.
+#[cfg(test)]
+pub(crate) fn random_net(members: usize, seed: u64) -> PayoutNet {
+    PayoutNet::from_bytes(&random_net_bytes(members, seed)).expect("random payout net")
 }
 
 #[cfg(test)]
@@ -502,5 +561,43 @@ mod tests {
         for x in net.correction(&flop, range, &c.share) {
             assert!(x.abs() < 1e-5, "{x}");
         }
+    }
+
+    #[test]
+    fn cached_payout_net_detects_same_size_same_mtime_replacement() {
+        let bytes_a = random_net_bytes(2, 101);
+        let bytes_b = random_net_bytes(2, 202);
+        assert_eq!(bytes_a.len(), bytes_b.len());
+        assert_ne!(bytes_a, bytes_b);
+
+        let path = std::env::temp_dir().join(format!(
+            "gtopen-payout-cache-test-{}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &bytes_a).unwrap();
+        let mtime_a = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let net_a1 = PayoutNet::load_path_shared(&path).unwrap();
+        let net_a2 = PayoutNet::load_path_shared(&path).unwrap();
+        assert!(Arc::ptr_eq(&net_a1, &net_a2));
+
+        // Replace with another checkpoint of identical size and preserved mtime.
+        std::fs::write(&path, &bytes_b).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(mtime_a).unwrap();
+        drop(f);
+
+        let meta_b = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta_b.len() as usize, bytes_a.len());
+        assert_eq!(meta_b.modified().unwrap(), mtime_a);
+
+        let net_b = PayoutNet::load_path_shared(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!Arc::ptr_eq(&net_a1, &net_b));
+        assert_ne!(net_a1.members[0].hand[0].w, net_b.members[0].hand[0].w);
+        assert_eq!(
+            net_b.members[0].hand[0].w,
+            PayoutNet::from_bytes(&bytes_b).unwrap().members[0].hand[0].w
+        );
     }
 }

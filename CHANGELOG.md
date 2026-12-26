@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.6 - 2026-12-26
+
+- Preflop Lab: building large tournament and progressive knockout games (such as 8-max with a field and bounties) is much faster before the first iteration, with the same ICM payouts, frequencies and one-chip precision.
+
 ## 1.71.5 - 2026-12-26
 
 - Preflop Lab: multiway tournament all-in boundary checks (4 to 8 players) no longer stop early on a noisy 256k-deal estimate and lock a close hand to the wrong side of zero; they now use a stricter familywise threshold across all refined hands before skipping the deeper pass.

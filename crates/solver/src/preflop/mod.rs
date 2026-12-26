@@ -776,9 +776,13 @@ pub struct RealizationFit {
 
 impl RealizationFit {
     pub fn load(path: &str) -> Result<RealizationFit, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        Self::from_bytes(path, &bytes)
+    }
+
+    fn from_bytes(path: &str, bytes: &[u8]) -> Result<RealizationFit, String> {
         let v: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
+            serde_json::from_slice(bytes).map_err(|e| format!("{path}: {e}"))?;
         if v.get("version").and_then(|x| x.as_i64()) != Some(5) {
             return Err(format!("{path}: expected fit table version 5"));
         }
@@ -847,6 +851,52 @@ impl RealizationFit {
         }
         Self::load("cache/realization_fit.json")
             .or_else(|_| Self::load("../../cache/realization_fit.json"))
+    }
+
+    /// Like [`Self::load_default`], cached by exact full-file content digest
+    /// `(len, sha256)` so repeated solver builds skip reparsing JSON while
+    /// same-size same-mtime replacements never serve stale weights.
+    pub(crate) fn load_default_shared() -> Result<Arc<RealizationFit>, String> {
+        use std::path::PathBuf;
+        use std::sync::{Mutex, OnceLock};
+
+        type CacheEntry = ((u64, [u8; 32]), Arc<RealizationFit>);
+        static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+
+        let path = if let Ok(p) = std::env::var("REALIZATION_FIT") {
+            PathBuf::from(p)
+        } else {
+            let p1 = PathBuf::from("cache/realization_fit.json");
+            if p1.is_file() {
+                p1
+            } else {
+                PathBuf::from("../../cache/realization_fit.json")
+            }
+        };
+        let label = path.to_string_lossy();
+        let bytes = std::fs::read(&path).map_err(|e| format!("{label}: {e}"))?;
+        let key = crate::datagen_mix::content_digest(&bytes);
+        {
+            let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                let entry = guard.remove(pos);
+                let fit = Arc::clone(&entry.1);
+                guard.push(entry);
+                return Ok(fit);
+            }
+        }
+        let loaded = Arc::new(Self::from_bytes(&label, &bytes)?);
+        {
+            let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(k, _)| *k != key);
+            while guard.len() >= 2 {
+                guard.remove(0);
+            }
+            guard.push((key, Arc::clone(&loaded)));
+        }
+        Ok(loaded)
     }
 
     fn spr_bucket(&self, spr: f64) -> usize {
@@ -1225,8 +1275,8 @@ impl PreflopSolver {
     pub fn new(cfg: PreflopConfig, eq: Arc<EquityTable>) -> Result<Self, String> {
         let mut realization_note = String::new();
         let fit = if cfg.realization == "calibrated" || balanced_family(&cfg.realization) {
-            match RealizationFit::load_default() {
-                Ok(f) => Some(Arc::new(f)),
+            match RealizationFit::load_default_shared() {
+                Ok(f) => Some(f),
                 Err(e) => {
                     realization_note =
                         format!("realization fit unavailable ({e}) — balanced uses raw equity; legacy calibrated uses positional values");

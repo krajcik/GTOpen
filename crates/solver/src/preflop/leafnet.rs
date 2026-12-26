@@ -258,6 +258,18 @@ impl LeafNet {
 
     /// A shipped net's file under cache/ (the server runs from the repo
     /// root, tests from crates/solver).
+    fn shipped_path(file: &str) -> Option<std::path::PathBuf> {
+        let p1 = std::path::PathBuf::from(format!("cache/{file}"));
+        if p1.is_file() {
+            return Some(p1);
+        }
+        let p2 = std::path::PathBuf::from(format!("../../cache/{file}"));
+        if p2.is_file() {
+            return Some(p2);
+        }
+        None
+    }
+
     fn load_shipped(file: &str) -> Result<Self, String> {
         Self::load(format!("cache/{file}")).or_else(|_| Self::load(format!("../../cache/{file}")))
     }
@@ -285,6 +297,66 @@ impl LeafNet {
                 None => Self::load(research_net_path(n)?),
             },
         }
+    }
+
+    /// Load a net from `path` as a shared `Arc`, cached by its exact full-file
+    /// cryptographic content digest `(len, sha256)` (bounded to 2 entries so
+    /// memory stays capped and replacing a file in-place—even with identical
+    /// byte length and preserved timestamp—always reloads the new weights).
+    pub(crate) fn load_path_shared(path: &Path) -> Result<std::sync::Arc<Self>, String> {
+        use std::sync::{Arc, Mutex, OnceLock};
+
+        type CacheEntry = ((u64, [u8; 32]), Arc<LeafNet>);
+        static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
+
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let key = crate::datagen_mix::content_digest(&bytes);
+        {
+            let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = guard.iter().position(|(k, _)| *k == key) {
+                let entry = guard.remove(pos);
+                let net = Arc::clone(&entry.1);
+                guard.push(entry);
+                return Ok(net);
+            }
+        }
+        let loaded =
+            Arc::new(Self::from_bytes(&bytes).map_err(|e| format!("{}: {e}", path.display()))?);
+        {
+            let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|(k, _)| *k != key);
+            while guard.len() >= 2 {
+                guard.remove(0);
+            }
+            guard.push((key, Arc::clone(&loaded)));
+        }
+        Ok(loaded)
+    }
+
+    /// Like [`Self::load_named`], returning a shared `Arc` cached by exact
+    /// full-file content digest `(len, sha256)`.
+    pub(crate) fn load_named_shared(name: Option<&str>) -> Result<std::sync::Arc<Self>, String> {
+        use super::leafnet_catalog::{research_net_path, shipped, SHIPPED};
+        use std::path::PathBuf;
+
+        let path = match name {
+            None | Some("") | Some(SHIPPED) => {
+                if let Ok(p) = std::env::var("LEAF_NET") {
+                    PathBuf::from(p)
+                } else {
+                    Self::shipped_path("leaf_net_v1.bin")
+                        .unwrap_or_else(|| PathBuf::from("cache/leaf_net_v1.bin"))
+                }
+            }
+            Some(n) => match shipped(n) {
+                Some(net) => Self::shipped_path(net.file)
+                    .unwrap_or_else(|| PathBuf::from(format!("cache/{}", net.file))),
+                None => research_net_path(n)?,
+            },
+        };
+        Self::load_path_shared(&path)
     }
 
     /// The file bytes (tests). The header is written as it was read, so this is for nets that
@@ -987,5 +1059,43 @@ mod tests {
         let mut bytes = tiny_net(1);
         bytes.truncate(bytes.len() - 4);
         assert!(LeafNet::from_bytes(&bytes).is_err());
+    }
+
+    #[test]
+    fn cached_leaf_net_detects_same_size_same_mtime_replacement() {
+        use std::sync::Arc;
+        let bytes_a = tiny_net(11);
+        let bytes_b = tiny_net(22);
+        assert_eq!(bytes_a.len(), bytes_b.len());
+        assert_ne!(bytes_a, bytes_b);
+
+        let path =
+            std::env::temp_dir().join(format!("gtopen-leaf-cache-test-{}.bin", std::process::id()));
+        std::fs::write(&path, &bytes_a).unwrap();
+        let mtime_a = std::fs::metadata(&path).unwrap().modified().unwrap();
+
+        let net_a1 = LeafNet::load_path_shared(&path).unwrap();
+        let net_a2 = LeafNet::load_path_shared(&path).unwrap();
+        assert!(Arc::ptr_eq(&net_a1, &net_a2));
+
+        // Replace with another checkpoint of identical size and preserved mtime.
+        std::fs::write(&path, &bytes_b).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.set_modified(mtime_a).unwrap();
+        drop(f);
+
+        let meta_b = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta_b.len() as usize, bytes_a.len());
+        assert_eq!(meta_b.modified().unwrap(), mtime_a);
+
+        let net_b = LeafNet::load_path_shared(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert!(!Arc::ptr_eq(&net_a1, &net_b));
+        let xs = test_inputs(1);
+        assert_ne!(net_a1.residual(&xs[0]), net_b.residual(&xs[0]));
+        assert_eq!(
+            net_b.residual(&xs[0]),
+            LeafNet::from_bytes(&bytes_b).unwrap().residual(&xs[0])
+        );
     }
 }

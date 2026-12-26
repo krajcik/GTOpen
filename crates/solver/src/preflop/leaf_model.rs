@@ -202,9 +202,9 @@ struct LeafPred {
 impl PreflopSolver {
     /// Load the net and find the learned terminals (called from `new`).
     pub(super) fn install_leaf_model(&mut self) -> Result<(), String> {
-        let net = LeafNet::load_named(self.cfg.leaf_net.as_deref())
+        let net = LeafNet::load_named_shared(self.cfg.leaf_net.as_deref())
             .map_err(|e| format!("the learned realization needs its leaf net ({e}); set LEAF_NET or pick another realization"))?;
-        self.install_leaf_net(Arc::new(net))
+        self.install_leaf_net(net)
     }
 
     /// Use a specific net (tests; research).
@@ -292,34 +292,253 @@ impl PreflopSolver {
     /// or with another `stack_off` than the net was trained with, nothing
     /// changes.
     pub fn install_payout_net(&mut self, net: Arc<PayoutNet>) -> Result<(), String> {
+        use std::collections::HashMap;
+
+        use crate::icm::{canonical_f64_bits, malmuth_harville_cached_batch};
+
         let Some(st) = self.leaf.as_ref() else {
             return Err("the payout net corrects a leaf net, and this game has none".into());
         };
-        let stack_off = match &self.cfg.icm {
-            Some(icm) if icm.stack_off == super::icm::default_stack_off() => icm.stack_off,
-            _ => return Ok(()),
+        let Some(icm) = self.cfg.icm.as_ref() else {
+            return Ok(());
         };
-        let flops = st
-            .nodes
-            .par_iter()
-            .zip(&st.seats)
-            .map(|(&node, seats)| {
-                let nd = &self.nodes[node as usize];
-                let seats = seats.map(usize::from);
-                let icm = self
-                    .export_icm(nd, &seats, true)
-                    .expect("a tournament game");
-                let stack = seats
-                    .iter()
-                    .map(|&q| self.cfg.left(q, nd.invested[q]))
-                    .fold(f64::MAX, f64::min);
-                net.flop(
-                    &icm,
-                    nd.pot,
+        if icm.stack_off != super::icm::default_stack_off() {
+            return Ok(());
+        }
+        let stack_off = icm.stack_off;
+
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct FlopPriceKey {
+            behind: [u64; 2],
+            folded_len: u8,
+            folded: [u64; 7],
+            bounties: Option<([u64; 2], u64)>,
+            pot: u64,
+        }
+
+        struct UniqueFlopSpec {
+            behind: [f64; 2],
+            folded: [f64; 7],
+            folded_len: usize,
+            bounties: Option<([f64; 2], f64)>,
+            pot: f64,
+            stack: f64,
+        }
+
+        let field_groups = icm.groups();
+        let field_count: usize = field_groups.iter().map(|g| g.count).sum();
+        let field_chips: f64 = field_groups.iter().map(|g| g.stack * g.count as f64).sum();
+        let paid_share = icm.bounties.as_ref().map_or(0.0, |b| b.paid);
+
+        // Deduplicate flop price evaluations across all learned HU leaves using
+        // exact canonical keys (sorted folded stacks + side-swap symmetry).
+        let mut spec_map: HashMap<FlopPriceKey, usize> = HashMap::new();
+        let mut unique_specs: Vec<UniqueFlopSpec> = Vec::new();
+        let mut leaf_refs: Vec<(usize, bool, f64, f64, usize)> = Vec::with_capacity(st.nodes.len());
+
+        for (&node, seats) in st.nodes.iter().zip(&st.seats) {
+            let nd = &self.nodes[node as usize];
+            let oop = seats[0] as usize;
+            let ip = seats[1] as usize;
+            let behind = [
+                self.cfg.left(oop, nd.invested[oop]),
+                self.cfg.left(ip, nd.invested[ip]),
+            ];
+            let stack = behind[0].min(behind[1]);
+            let pot = nd.pot;
+            let pot_type = pot_type_for_raises(nd.raises);
+
+            let mut folded = [0.0f64; 7];
+            let mut folded_len = 0usize;
+            for (i, &inv) in nd.invested.iter().enumerate().take(self.n) {
+                if i == oop || i == ip {
+                    continue;
+                }
+                let x = self.cfg.left(i, inv);
+                if x > 1e-9 {
+                    folded[folded_len] = x;
+                    folded_len += 1;
+                }
+            }
+            folded[..folded_len].sort_by(f64::total_cmp);
+            let mut folded_bits = [0u64; 7];
+            for (dst, &v) in folded_bits[..folded_len]
+                .iter_mut()
+                .zip(&folded[..folded_len])
+            {
+                *dst = canonical_f64_bits(v);
+            }
+
+            let bounties_info = icm.bounties.as_ref().map(|b| {
+                let b_seats = [b.seats[oop], b.seats[ip]];
+                let elsewhere = (0..self.n)
+                    .filter(|&i| i != oop && i != ip)
+                    .fold(b.elsewhere, |sum, i| sum + b.seats[i]);
+                (b_seats, elsewhere)
+            });
+
+            let side0 = (
+                canonical_f64_bits(behind[0]),
+                bounties_info.map(|(s, _)| canonical_f64_bits(s[0])),
+            );
+            let side1 = (
+                canonical_f64_bits(behind[1]),
+                bounties_info.map(|(s, _)| canonical_f64_bits(s[1])),
+            );
+            let swapped = side0 > side1;
+            let c_behind = if swapped {
+                [behind[1], behind[0]]
+            } else {
+                behind
+            };
+            let c_bounties =
+                bounties_info.map(|(s, e)| if swapped { ([s[1], s[0]], e) } else { (s, e) });
+
+            let key = FlopPriceKey {
+                behind: c_behind.map(canonical_f64_bits),
+                folded_len: folded_len as u8,
+                folded: folded_bits,
+                bounties: c_bounties
+                    .map(|(s, e)| (s.map(canonical_f64_bits), canonical_f64_bits(e))),
+                pot: canonical_f64_bits(pot),
+            };
+            let spec_id = *spec_map.entry(key).or_insert_with(|| {
+                let id = unique_specs.len();
+                unique_specs.push(UniqueFlopSpec {
+                    behind: c_behind,
+                    folded,
+                    folded_len,
+                    bounties: c_bounties,
+                    pot,
                     stack,
-                    pot_type_for_raises(nd.raises),
-                    stack_off,
-                )
+                });
+                id
+            });
+            leaf_refs.push((spec_id, swapped, pot, stack, pot_type));
+        }
+
+        // Collect all unique sorted alive-stack multisets across the 6 outcomes
+        // (win0, win1, all0, all1, bef0, bef1) of every unique flop spec.
+        // The 4 non-0.999 outcomes share the exact same alive-stack multisets
+        // that `IcmTables::build` already populated in the MH cache, and the
+        // reference (`start_equity`) cancels out identically in `flop_from_prices`.
+        let mut alive_map: HashMap<(u8, [u64; 9]), usize> = HashMap::new();
+        let mut unique_alive: Vec<([f64; 9], usize)> = Vec::new();
+        let mut outcome_alive: Vec<usize> = Vec::with_capacity(unique_specs.len() * 6);
+        let mut outcome_fin: Vec<[f64; 2]> = Vec::with_capacity(unique_specs.len() * 6);
+
+        for spec in &unique_specs {
+            let half = spec.pot / 2.0;
+            let reference = [spec.behind[0] + half, spec.behind[1] + half];
+            let gone = 1e-12 * reference[0].max(reference[1]).max(1.0);
+            let outcomes = [
+                (0usize, 0.0),
+                (1, 0.0),
+                (0, spec.stack),
+                (1, spec.stack),
+                (0, spec.stack * 0.999),
+                (1, spec.stack * 0.999),
+            ];
+            for (winner, stake) in outcomes {
+                let mut s = [reference[0] - half - stake, reference[1] - half - stake];
+                s[winner] += spec.pot + 2.0 * stake;
+                let fin = [
+                    if s[0] < gone { 0.0 } else { s[0] },
+                    if s[1] < gone { 0.0 } else { s[1] },
+                ];
+                let mut alive_vals = [0.0f64; 9];
+                let mut k = 0usize;
+                for &x in &fin {
+                    if x > gone {
+                        alive_vals[k] = x;
+                        k += 1;
+                    }
+                }
+                for &x in &spec.folded[..spec.folded_len] {
+                    alive_vals[k] = x;
+                    k += 1;
+                }
+                alive_vals[..k].sort_by(f64::total_cmp);
+                let mut key_bits = [0u64; 9];
+                for (dst, &v) in key_bits[..k].iter_mut().zip(&alive_vals[..k]) {
+                    *dst = canonical_f64_bits(v);
+                }
+                let uid = *alive_map.entry((k as u8, key_bits)).or_insert_with(|| {
+                    let id = unique_alive.len();
+                    unique_alive.push((alive_vals, k));
+                    id
+                });
+                outcome_alive.push(uid);
+                outcome_fin.push(fin);
+            }
+        }
+
+        let alive_slices: Vec<&[f64]> = unique_alive.iter().map(|(vals, k)| &vals[..*k]).collect();
+        let alive_evs = malmuth_harville_cached_batch(&alive_slices, &field_groups, &icm.payouts);
+
+        let mut unique_prices: Vec<[[f64; 5]; 2]> = Vec::with_capacity(unique_specs.len());
+        for (si, spec) in unique_specs.iter().enumerate() {
+            let half = spec.pot / 2.0;
+            let reference = [spec.behind[0] + half, spec.behind[1] + half];
+            let gone = 1e-12 * reference[0].max(reference[1]).max(1.0);
+            let chips = reference[0]
+                + reference[1]
+                + spec.folded[..spec.folded_len].iter().sum::<f64>()
+                + field_chips;
+            let bust_pay = icm
+                .payouts
+                .get(1 + spec.folded_len + field_count)
+                .copied()
+                .unwrap_or(0.0);
+
+            let mut vals = [[0.0f64; 2]; 6];
+            for (m, val_slot) in vals.iter_mut().enumerate() {
+                let idx = si * 6 + m;
+                let fin = outcome_fin[idx];
+                let uid = outcome_alive[idx];
+                let (ref u_vals, u_len) = unique_alive[uid];
+                let u_ev = &alive_evs[uid];
+                let mut eq = [0.0f64; 2];
+                for p in 0..2 {
+                    if fin[p] > gone {
+                        let target = canonical_f64_bits(fin[p]);
+                        let pos = u_vals[..u_len]
+                            .iter()
+                            .position(|&v| canonical_f64_bits(v) == target)
+                            .expect("alive flop stack present in multiset");
+                        eq[p] = u_ev[pos];
+                    } else {
+                        eq[p] = bust_pay;
+                    }
+                }
+                if let Some((b_seats, b_elsewhere)) = spec.bounties {
+                    let mut left = b_seats[0] + b_seats[1] + b_elsewhere;
+                    let mut money = [0.0f64; 2];
+                    for q in 0..2 {
+                        if fin[q] <= 0.0 {
+                            let cash = paid_share * b_seats[q];
+                            left -= cash;
+                            money[1 - q] += cash;
+                        }
+                    }
+                    for p in 0..2 {
+                        eq[p] += money[p] + left * fin[p] / chips;
+                    }
+                }
+                *val_slot = eq;
+            }
+            unique_prices.push([
+                [vals[0][0], vals[1][0], vals[2][0], vals[3][0], vals[4][0]],
+                [vals[1][1], vals[0][1], vals[3][1], vals[2][1], vals[5][1]],
+            ]);
+        }
+
+        let flops = leaf_refs
+            .into_iter()
+            .map(|(spec_id, swapped, pot, stack, pot_type)| {
+                let p = unique_prices[spec_id];
+                let p = if swapped { [p[1], p[0]] } else { p };
+                net.flop_from_prices(p, pot, stack, pot_type, stack_off)
             })
             .collect();
         if let Some(st) = self.leaf.as_mut() {
