@@ -2304,14 +2304,70 @@ impl Drop for PfGapErrGuard {
     }
 }
 
-fn pf_try_gaps_and_evs(s: &solver::preflop::PreflopSolver) -> Result<(Vec<f64>, Vec<f64>), String> {
-    #[cfg(test)]
-    if let Some(err) = PF_GAP_ERR_INJECT
+#[cfg(test)]
+fn pf_injected_gap_err(s: &solver::preflop::PreflopSolver) -> Option<String> {
+    PF_GAP_ERR_INJECT
         .lock()
         .unwrap()
         .get(&(std::ptr::from_ref(s) as usize))
         .cloned()
+}
+
+#[cfg(test)]
+fn pf_apply_gap_err_inject(
+    s: &solver::preflop::PreflopSolver,
+    measured: Result<(Vec<f64>, Vec<f64>), String>,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
+    measured.and_then(|ge| match pf_injected_gap_err(s) {
+        Some(err) => Err(err),
+        None => Ok(ge),
+    })
+}
+
+#[cfg(test)]
+static PF_TRUST_HALT_INJECT: std::sync::LazyLock<Mutex<std::collections::HashSet<usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+#[cfg(test)]
+struct PfTrustHaltGuard {
+    key: usize,
+}
+
+#[cfg(test)]
+impl PfTrustHaltGuard {
+    fn new(s: &solver::preflop::PreflopSolver) -> Self {
+        let key = std::ptr::from_ref(s) as usize;
+        PF_TRUST_HALT_INJECT.lock().unwrap().insert(key);
+        Self { key }
+    }
+}
+
+#[cfg(test)]
+impl Drop for PfTrustHaltGuard {
+    fn drop(&mut self) {
+        PF_TRUST_HALT_INJECT.lock().unwrap().remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+fn pf_maybe_halt_during_trust_readout(
+    s: &solver::preflop::PreflopSolver,
+    abandon: &AtomicBool,
+    stop: &AtomicBool,
+) {
+    if PF_TRUST_HALT_INJECT
+        .lock()
+        .unwrap()
+        .contains(&(std::ptr::from_ref(s) as usize))
     {
+        abandon.store(true, Ordering::Relaxed);
+        stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn pf_try_gaps_and_evs(s: &solver::preflop::PreflopSolver) -> Result<(Vec<f64>, Vec<f64>), String> {
+    #[cfg(test)]
+    if let Some(err) = pf_injected_gap_err(s) {
         return Err(err);
     }
     s.try_gaps_and_evs()
@@ -3092,6 +3148,8 @@ async fn pf_solve(
                     };
                     #[cfg(not(feature = "gpu"))]
                     let measured = pf_measured_gaps(&mut s);
+                    #[cfg(test)]
+                    let measured = pf_apply_gap_err_inject(&s, measured);
                     // Failed GPU transfers can leave an older host snapshot for
                     // CPU evaluation; label the generation actually measured.
                     let iteration = s.iteration;
@@ -3125,6 +3183,8 @@ async fn pf_solve(
                     };
                     // the trust dial's readout (hero mode with a dial), measured
                     // on the same snapshot as the gaps
+                    #[cfg(test)]
+                    pf_maybe_halt_during_trust_readout(&s, &abandon, &stop);
                     #[cfg(feature = "gpu")]
                     let trust_readout = match gpu.as_mut() {
                         Some(g) => g.trust_readout().and_then(|r| {
@@ -3135,6 +3195,13 @@ async fn pf_solve(
                     };
                     #[cfg(not(feature = "gpu"))]
                     let trust_readout = s.trust_readout().ok();
+                    if abandon.load(Ordering::Relaxed) {
+                        // session replacement arrived during the trust readout —
+                        // drop this checkpoint and let the loop head finish without
+                        // publishing metrics or marking target_reached
+                        stop.store(true, Ordering::Relaxed);
+                        continue;
+                    }
                     // Convergence is measured on the seats still LEARNING: a
                     // frozen or fully-ruled seat's gap is its bleed against its
                     // pinned strategy and never converges, so summing it made

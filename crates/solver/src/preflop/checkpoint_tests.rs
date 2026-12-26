@@ -612,6 +612,45 @@ fn try_gaps_and_evs_matches_reference_and_legacy_on_success() {
             assert_eq!(before, s.arena_snapshot());
         }
     }
+
+    // ICM prize units preserve exact parity with reference and legacy gaps_and_evs.
+    let mut icm_cfg = fixture(3, false).cfg;
+    icm_cfg.rake_pct = 0.0;
+    icm_cfg.rake_cap = 0.0;
+    icm_cfg.icm =
+        Some(serde_json::from_value(serde_json::json!({"payouts": [50.0, 30.0, 20.0]})).unwrap());
+    let mut icm_s = PreflopSolver::new(icm_cfg, table()).unwrap();
+    seed(&mut icm_s, true);
+    for prune in [false, true] {
+        icm_s.prune = prune;
+        let before = icm_s.arena_snapshot();
+        let expected = reference(&icm_s);
+        let fallible = icm_s.try_gaps_and_evs().expect("ICM completed evaluation");
+        let legacy_out = icm_s.gaps_and_evs();
+        assert_eq!(f64_bits(&fallible.0), f64_bits(&expected.0));
+        assert_eq!(f64_bits(&fallible.1), f64_bits(&expected.1));
+        assert_eq!(f64_bits(&fallible.0), f64_bits(&legacy_out.0));
+        assert_eq!(f64_bits(&fallible.1), f64_bits(&legacy_out.1));
+        assert_eq!(before, icm_s.arena_snapshot());
+    }
+
+    // Trust-dial (RNR) mode preserves exact parity on success and fails on cancellation.
+    let mut rnr_s = fixture(3, false);
+    seed(&mut rnr_s, true);
+    rnr_s
+        .set_table_keep(vec![false; 3], vec![None, Some(profile(false)), None])
+        .unwrap();
+    rnr_s.set_hero(Some(0)).unwrap();
+    rnr_s.set_trust(Some(0.5)).unwrap();
+    rnr_s.iterate();
+    let rnr_fallible = rnr_s.try_gaps_and_evs().expect("RNR completed evaluation");
+    let rnr_legacy = rnr_s.gaps_and_evs();
+    assert_eq!(f64_bits(&rnr_fallible.0), f64_bits(&rnr_legacy.0));
+    assert_eq!(f64_bits(&rnr_fallible.1), f64_bits(&rnr_legacy.1));
+    let stop = Arc::new(AtomicBool::new(true));
+    rnr_s.set_stop_flag(Some(stop));
+    assert!(rnr_s.try_gaps_and_evs().is_err());
+    assert_eq!(rnr_s.gaps_and_evs(), (vec![0.0; 3], vec![0.0; 3]));
 }
 
 #[test]
@@ -683,6 +722,37 @@ fn try_gaps_and_evs_fails_on_cancellation_before_and_during_traversal() {
             assert_eq!(f64_bits(&recovered.0), f64_bits(&expected.0));
             assert_eq!(f64_bits(&recovered.1), f64_bits(&expected.1));
         });
+
+    // Multi-threaded parallel mid-traversal cancellation also yields Err and recovers cleanly.
+    let mut s = fixture(4, true);
+    seed(&mut s, true);
+    let stop = Arc::new(AtomicBool::new(false));
+    s.set_stop_flag(Some(stop.clone()));
+    let before = s.arena_snapshot();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .start_handler(|_| {
+            TRACE.with(|t| {
+                *t.borrow_mut() = Some(Trace {
+                    cancel_at: Some(8),
+                    ..Trace::default()
+                });
+            });
+        })
+        .build()
+        .unwrap();
+    let par_err = pool.install(|| s.try_gaps_and_evs()).unwrap_err();
+    assert!(!par_err.trim().is_empty());
+    assert!(stop.load(Ordering::Relaxed));
+    drop(pool);
+    assert_eq!(before, s.arena_snapshot());
+    stop.store(false, Ordering::Relaxed);
+    let expected = reference(&s);
+    let recovered = s
+        .try_gaps_and_evs()
+        .expect("recovered after parallel abort");
+    assert_eq!(f64_bits(&recovered.0), f64_bits(&expected.0));
+    assert_eq!(f64_bits(&recovered.1), f64_bits(&expected.1));
 }
 
 #[test]
@@ -725,10 +795,16 @@ fn try_gaps_and_evs_fails_on_closing_allin_cfv_error_without_stop_flag() {
         .expect("BTN call action");
     s.lock_point(&[jam_idx], Some(call_aa.clone())).unwrap();
     let (sb_node, _) = s.walk(&[jam_idx, btn_call]).unwrap();
-    assert!(s.nodes[sb_node].actions.iter().any(|a| a.kind == "call"));
+    let sb_call = s.nodes[sb_node]
+        .actions
+        .iter()
+        .position(|a| a.kind == "call")
+        .expect("SB call action");
     s.lock_point(&[jam_idx, btn_call], Some(call_aa)).unwrap();
 
     assert!(s.stop_flag.is_none());
+    // Confirm the closing all-in evaluator itself fails at BB's decision.
+    assert!(s.action_values(&[jam_idx, btn_call, sb_call]).is_err());
     let before = s.arena_snapshot();
     let err = s.try_gaps_and_evs().unwrap_err();
     assert!(!err.trim().is_empty());

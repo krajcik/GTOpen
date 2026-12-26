@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.4 - 2026-12-26
+
+- Preflop Lab: replacing a Hero-mode session while the trust readout is being calculated now cancels the checkpoint cleanly instead of publishing partial accuracy numbers or marking the target as reached.
+
 ## 1.71.3 - 2026-12-26
 
 - Preflop Lab: if an accuracy check cannot finish calculating EVs, the solve now stops with an error instead of showing a 0 bb gap and marking the target as reached.

@@ -254,10 +254,19 @@ async fn gap_measurement_error_stops_solve_instead_of_reaching_target() {
         let sess = guard.as_ref().unwrap();
         (sess.solver.clone(), sess.abandon.clone())
     };
-    let _inject = PfGapErrGuard::new(
+    let inject = PfGapErrGuard::new(
         &solver.lock().unwrap(),
         "injected closing all-in EV failure",
     );
+    // Common measurement boundary applies the guard even to a pre-computed Ok(ge)
+    // (such as a GPU checkpoint result) and passes Ok through once dropped.
+    {
+        let s = solver.lock().unwrap();
+        assert_eq!(
+            pf_apply_gap_err_inject(&s, Ok((vec![0.0; 3], vec![0.0; 3]))).unwrap_err(),
+            "injected closing all-in EV failure"
+        );
+    }
     assert!(!abandon.load(Ordering::Relaxed));
 
     let (code, out) = post_json(
@@ -270,6 +279,14 @@ async fn gap_measurement_error_stops_solve_instead_of_reaching_target() {
     assert_eq!(out, serde_json::json!({"ok": true}));
 
     let st = join(&state).await;
+    drop(inject);
+    {
+        let s = solver.lock().unwrap();
+        assert_eq!(
+            pf_apply_gap_err_inject(&s, Ok((vec![1.0; 3], vec![2.0; 3]))).unwrap(),
+            (vec![1.0; 3], vec![2.0; 3])
+        );
+    }
     assert!(!abandon.load(Ordering::Relaxed));
     assert_eq!(st.state, "stopped");
     assert_eq!(st.stop_reason, "error");
@@ -435,4 +452,92 @@ async fn gap_measurement_genuine_target_attainment_on_success() {
     let (gaps, evs) = pf_measured_gaps(&mut solver.lock().unwrap()).unwrap();
     assert_close(&st.gaps, &gaps);
     assert_close(&st.evs, &evs);
+}
+
+#[tokio::test]
+async fn gap_measurement_abandon_during_trust_readout_discards_checkpoint() {
+    let state = session(serde_json::json!({"realization": "raw"}));
+    let (solver, abandon) = {
+        let guard = state.preflop.lock().unwrap();
+        let sess = guard.as_ref().unwrap();
+        (sess.solver.clone(), sess.abandon.clone())
+    };
+    {
+        let mut s = solver.lock().unwrap();
+        for _ in 0..5 {
+            s.iterate();
+        }
+        let mut profiles = vec![None; 3];
+        for (seat, name) in [(1, "Maniac"), (2, "Calling station")] {
+            let stats = solver::preflop::archetypes()
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            profiles[seat] = Some(s.generate_profile(seat, &stats, name).unwrap().0);
+        }
+        s.set_table(vec![false; 3], profiles).unwrap();
+        for _ in 0..5 {
+            s.iterate();
+        }
+        s.set_hero(Some(0)).unwrap();
+        s.set_trust(Some(0.5)).unwrap();
+    }
+
+    let halt_guard = PfTrustHaltGuard::new(&solver.lock().unwrap());
+    let (code, out) = post_json(
+        &state,
+        "/api/preflop/solve",
+        serde_json::json!({"iterations": 10, "check_every": 1, "target_gap": 100.0}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+
+    let st = join(&state).await;
+    drop(halt_guard);
+    assert!(abandon.load(Ordering::Relaxed));
+    assert_eq!(
+        (
+            st.state.as_str(),
+            st.stop_reason.as_str(),
+            st.phase.as_str()
+        ),
+        ("stopped", "stopped", "idle"),
+        "{}",
+        st.error
+    );
+    assert!(st.error.is_empty(), "{}", st.error);
+    assert_eq!(st.accuracy_iteration, None);
+    assert!(st.gaps.is_empty());
+    assert!(st.evs.is_empty());
+    assert!(st.trust_readout.is_none());
+    assert!(!st.publication().converged);
+    assert!(
+        st.preview_note.contains("accuracy has not been measured"),
+        "{}",
+        st.preview_note
+    );
+
+    let http = http_status(&state).await;
+    assert_eq!(http["state"], "stopped");
+    assert_eq!(http["stop_reason"], "stopped");
+    assert!(http["accuracy_iteration"].is_null());
+    assert_eq!(http["gaps"], serde_json::json!([]));
+    assert_eq!(http["evs"], serde_json::json!([]));
+    assert!(http["trust_readout"].is_null());
+
+    // Without replacement, the same trust-dial solve publishes metrics and reaches the target.
+    let (code, out) = post_json(
+        &state,
+        "/api/preflop/solve",
+        serde_json::json!({"iterations": 10, "check_every": 1, "target_gap": 100.0}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let st = join(&state).await;
+    assert_eq!(st.state, "done");
+    assert_eq!(st.stop_reason, "target_reached");
+    assert_eq!(st.accuracy_iteration, Some(st.iteration));
+    assert!(st.trust_readout.is_some());
+    assert!(st.publication().converged);
 }
