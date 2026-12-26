@@ -14,6 +14,7 @@ fn app(state: &Arc<AppState>) -> Router {
         .route("/api/preflop/solve", post(pf_solve))
         .route("/api/preflop/stop", post(pf_stop))
         .route("/api/preflop/status", get(pf_status))
+        .route("/api/preflop/evaluate", get(pf_evaluate))
         .with_state(state.clone())
 }
 
@@ -157,7 +158,7 @@ async fn stop_ends_with_the_gap_of_the_strategies_it_leaves() {
     {
         let mut s = solver.lock().unwrap();
         assert_eq!(s.iteration, st.iteration);
-        let (gaps, evs) = pf_measured_gaps(&mut s);
+        let (gaps, evs) = pf_measured_gaps(&mut s).unwrap();
         assert_close(&st.gaps, &gaps);
         assert_close(&st.evs, &evs);
         assert_close(&[st.gap_total], &[gaps.iter().sum::<f64>()]);
@@ -182,7 +183,7 @@ async fn stop_during_a_check_keeps_that_check() {
     );
     assert_eq!(st.accuracy_iteration, Some(st.iteration));
     let (solver, _, _) = pf_session(&state).unwrap();
-    let (gaps, _) = pf_measured_gaps(&mut solver.lock().unwrap());
+    let (gaps, _) = pf_measured_gaps(&mut solver.lock().unwrap()).unwrap();
     assert_close(&st.gaps, &gaps);
 }
 
@@ -243,4 +244,195 @@ async fn status_says_a_stop_is_on_its_way_while_the_solve_is_still_running() {
     assert_eq!(http_status(&state).await["stopping"], false);
     stop.store(true, Ordering::Relaxed);
     assert_eq!(http_status(&state).await["stopping"], true);
+}
+
+#[tokio::test]
+async fn gap_measurement_error_stops_solve_instead_of_reaching_target() {
+    let state = session(serde_json::json!({"realization": "raw"}));
+    let (solver, abandon) = {
+        let guard = state.preflop.lock().unwrap();
+        let sess = guard.as_ref().unwrap();
+        (sess.solver.clone(), sess.abandon.clone())
+    };
+    let _inject = PfGapErrGuard::new(
+        &solver.lock().unwrap(),
+        "injected closing all-in EV failure",
+    );
+    assert!(!abandon.load(Ordering::Relaxed));
+
+    let (code, out) = post_json(
+        &state,
+        "/api/preflop/solve",
+        serde_json::json!({"iterations": 10, "check_every": 1, "target_gap": 100.0}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out, serde_json::json!({"ok": true}));
+
+    let st = join(&state).await;
+    assert!(!abandon.load(Ordering::Relaxed));
+    assert_eq!(st.state, "stopped");
+    assert_eq!(st.stop_reason, "error");
+    assert_eq!(st.phase, "idle");
+    assert!(!st.error.trim().is_empty());
+    assert!(st.error.contains("injected closing all-in EV failure"));
+    assert_eq!(st.accuracy_iteration, None);
+    assert!(st.gaps.is_empty());
+    assert!(st.evs.is_empty());
+    assert!(!st.publication().converged);
+    assert_eq!(st.publication().accuracy_iteration, None);
+    assert_eq!(st.publication().gap_total, None);
+
+    let http = http_status(&state).await;
+    assert_eq!(http["state"], "stopped");
+    assert_eq!(http["stop_reason"], "error");
+    assert_eq!(http["phase"], "idle");
+    assert!(http["accuracy_iteration"].is_null());
+    assert_eq!(http["gaps"], serde_json::json!([]));
+    assert_eq!(http["evs"], serde_json::json!([]));
+    assert!(http["error"]
+        .as_str()
+        .is_some_and(|e| e.contains("injected closing all-in EV failure")));
+}
+
+#[tokio::test]
+async fn gap_measurement_evaluate_returns_500_on_error_and_200_on_success() {
+    let state = session(serde_json::json!({"realization": "raw"}));
+    let (solver, _, _) = pf_session(&state).unwrap();
+    {
+        let mut s = solver.lock().unwrap();
+        s.iterate();
+        s.iterate();
+    }
+
+    // Successful evaluation preserves HTTP 200 JSON payload.
+    let (code, out) = call(
+        &state,
+        Request::get("/api/preflop/evaluate")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out["iteration"], 2);
+    let expected = pf_measured_gaps(&mut solver.lock().unwrap()).unwrap();
+    let got_gaps: Vec<f64> = serde_json::from_value(out["gaps"].clone()).unwrap();
+    let got_evs: Vec<f64> = serde_json::from_value(out["evs"].clone()).unwrap();
+    assert_close(&got_gaps, &expected.0);
+    assert_close(&got_evs, &expected.1);
+
+    // Real try_gaps_and_evs failure (stop flag set) returns HTTP 500 with nonempty text.
+    solver
+        .lock()
+        .unwrap()
+        .set_stop_flag(Some(Arc::new(AtomicBool::new(true))));
+    let (code, err_body) = call(
+        &state,
+        Request::get("/api/preflop/evaluate")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(err_body.as_str().is_some_and(|s| !s.trim().is_empty()));
+    solver.lock().unwrap().set_stop_flag(None);
+
+    // Deterministic injected error without stop flag also returns HTTP 500.
+    let inject = PfGapErrGuard::new(&solver.lock().unwrap(), "closing all-in evaluation failed");
+    let (code, err_body) = call(
+        &state,
+        Request::get("/api/preflop/evaluate")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(err_body.as_str(), Some("closing all-in evaluation failed"));
+    drop(inject);
+
+    // Succeeds again once the failure condition is cleared.
+    let (code, _) = call(
+        &state,
+        Request::get("/api/preflop/evaluate")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn gap_measurement_cleans_up_leafnet_state_on_error() {
+    let state = session(serde_json::json!({"realization": "leafnet", "leaf_net": "v1"}));
+    let (solver, _, _) = pf_session(&state).unwrap();
+    {
+        let mut s = solver.lock().unwrap();
+        s.iterate();
+        let corr_before = s.leaf_terminals().expect("leafnet active").2.to_vec();
+        let ver_before = s.leaf_version();
+        let _inject = PfGapErrGuard::new(&s, "leafnet measurement failed");
+        let err = pf_measured_gaps(&mut s).unwrap_err();
+        assert_eq!(err, "leafnet measurement failed");
+        // leaf_measure_begin swapped in fresh predictions (+1) and leaf_measure_end
+        // restored the blended corrections (+1) even on Err.
+        assert_eq!(s.leaf_version(), ver_before + 2);
+        assert_eq!(s.leaf_terminals().unwrap().2, corr_before.as_slice());
+        // No leaked `aside` state: a follow-up leaf_measure_end is a no-op.
+        s.leaf_measure_end();
+        assert_eq!(s.leaf_version(), ver_before + 2);
+    }
+
+    // Same cleanup and error propagation through the production solve loop.
+    let _inject = PfGapErrGuard::new(&solver.lock().unwrap(), "leafnet solve check failed");
+    let (code, out) = post_json(
+        &state,
+        "/api/preflop/solve",
+        serde_json::json!({"iterations": 5, "check_every": 1, "target_gap": 100.0}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    let st = join(&state).await;
+    assert_eq!(st.state, "stopped");
+    assert_eq!(st.stop_reason, "error");
+    assert_eq!(st.phase, "idle");
+    assert!(st.error.contains("leafnet solve check failed"));
+    assert_eq!(st.accuracy_iteration, None);
+    assert!(st.gaps.is_empty());
+    assert!(st.evs.is_empty());
+    assert!(!st.publication().converged);
+    {
+        let mut s = solver.lock().unwrap();
+        let ver_after = s.leaf_version();
+        s.leaf_measure_end();
+        assert_eq!(s.leaf_version(), ver_after);
+    }
+}
+
+#[tokio::test]
+async fn gap_measurement_genuine_target_attainment_on_success() {
+    let state = session(serde_json::json!({"realization": "raw"}));
+    let (code, out) = post_json(
+        &state,
+        "/api/preflop/solve",
+        serde_json::json!({"iterations": 20, "check_every": 1, "target_gap": 100.0}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{out}");
+    assert_eq!(out, serde_json::json!({"ok": true}));
+
+    let st = join(&state).await;
+    assert_eq!(st.state, "done");
+    assert_eq!(st.stop_reason, "target_reached");
+    assert_eq!(st.phase, "idle");
+    assert!(st.error.is_empty(), "{}", st.error);
+    assert_eq!(st.accuracy_iteration, Some(st.iteration));
+    assert_eq!(st.gaps.len(), 3);
+    assert_eq!(st.evs.len(), 3);
+    assert!(st.gap_total > 0.0 && st.gap_total < 100.0);
+    assert!(st.publication().converged);
+
+    let (solver, _, _) = pf_session(&state).unwrap();
+    let (gaps, evs) = pf_measured_gaps(&mut solver.lock().unwrap()).unwrap();
+    assert_close(&st.gaps, &gaps);
+    assert_close(&st.evs, &evs);
 }

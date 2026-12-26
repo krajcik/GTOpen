@@ -2,6 +2,11 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.3 - 2026-12-26
+
+- Preflop Lab: if an accuracy check cannot finish calculating EVs, the solve now stops with an error instead of showing a 0 bb gap and marking the target as reached.
+- Evaluating a spot directly now reports an error when the calculation cannot finish instead of returning zero gaps and EVs.
+
 ## 1.71.2 - 2026-12-26
 
 - Three-player tournament spots with very deep chip stacks (over 16.7 million chips) no longer mix up terminal payoffs when two lines end one chip apart. Leaving one chip behind keeps a player and their bounty alive, while putting the last chip in awards the bounty to the winner.

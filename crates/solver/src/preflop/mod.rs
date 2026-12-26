@@ -2986,8 +2986,8 @@ impl PreflopSolver {
         self.seat_frozen[p] || (self.hero != Some(p) && fully_ruled(&self.seat_profiles[p]))
     }
 
-    /// Install (or clear) the cooperative stop flag consulted by `iterate`
-    /// and `gaps_and_evs`.
+    /// Install (or clear) the cooperative stop flag consulted by `iterate`,
+    /// `gaps_and_evs` and `try_gaps_and_evs`.
     pub fn set_stop_flag(&mut self, flag: Option<Arc<AtomicBool>>) {
         self.stop_flag = flag;
     }
@@ -3082,6 +3082,21 @@ impl PreflopSolver {
     /// their forced actions when measuring this constrained convergence gap.
     pub fn br_gaps(&self) -> Vec<f64> {
         self.gaps_and_evs().0
+    }
+
+    /// Best-response gaps and average-strategy EVs. The paired traversal shares
+    /// terminal evaluation but preserves each output's own pruning/reduction.
+    /// Returns an error if the evaluation traversal did not complete (for
+    /// example due to cancellation or a closing all-in EV calculation failure),
+    /// even if the stop flag has since been cleared.
+    pub fn try_gaps_and_evs(&self) -> Result<(Vec<f64>, Vec<f64>), String> {
+        self.checkpoint_gaps_and_evs().ok_or_else(|| {
+            if self.stop_requested() {
+                "preflop gap and EV calculation stopped before completion".into()
+            } else {
+                "preflop gap and EV calculation did not complete".into()
+            }
+        })
     }
 
     /// Best-response gaps and average-strategy EVs. The paired traversal shares
@@ -5663,7 +5678,7 @@ impl PreflopSolver {
         if self.rnr_active().is_some() && self.pf_free.is_some() {
             return self.rnr_gaps_and_evs();
         }
-        let pairs: Vec<(f64, f64)> = (0..self.n)
+        let pairs = (0..self.n)
             .into_par_iter()
             .map(|p| {
                 let mut reaches = self.root_reaches();
@@ -5690,7 +5705,10 @@ impl PreflopSolver {
                 }
                 Some((gap, ev))
             })
-            .collect::<Option<Vec<_>>>()?;
+            .collect::<Option<Vec<_>>>();
+        #[cfg(test)]
+        checkpoint_tests::observe_checkpoint_after_collect(self, pairs.is_none());
+        let pairs = pairs?;
         if self.stop_requested() {
             return None;
         }

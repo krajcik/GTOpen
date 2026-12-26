@@ -2279,12 +2279,52 @@ fn pf_publish_gpu_snapshot(
     Ok(())
 }
 
+#[cfg(test)]
+static PF_GAP_ERR_INJECT: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+#[cfg(test)]
+struct PfGapErrGuard {
+    key: usize,
+}
+
+#[cfg(test)]
+impl PfGapErrGuard {
+    fn new(s: &solver::preflop::PreflopSolver, err: impl Into<String>) -> Self {
+        let key = std::ptr::from_ref(s) as usize;
+        PF_GAP_ERR_INJECT.lock().unwrap().insert(key, err.into());
+        Self { key }
+    }
+}
+
+#[cfg(test)]
+impl Drop for PfGapErrGuard {
+    fn drop(&mut self) {
+        PF_GAP_ERR_INJECT.lock().unwrap().remove(&self.key);
+    }
+}
+
+fn pf_try_gaps_and_evs(s: &solver::preflop::PreflopSolver) -> Result<(Vec<f64>, Vec<f64>), String> {
+    #[cfg(test)]
+    if let Some(err) = PF_GAP_ERR_INJECT
+        .lock()
+        .unwrap()
+        .get(&(std::ptr::from_ref(s) as usize))
+        .cloned()
+    {
+        return Err(err);
+    }
+    s.try_gaps_and_evs()
+}
+
 /// Best-response gaps and EVs on the CPU as a solve reports them. Under the
 /// learned realization they are measured against the net's output at the
 /// strategies being measured, not the blend the solve iterates on.
-fn pf_measured_gaps(s: &mut solver::preflop::PreflopSolver) -> (Vec<f64>, Vec<f64>) {
+fn pf_measured_gaps(
+    s: &mut solver::preflop::PreflopSolver,
+) -> Result<(Vec<f64>, Vec<f64>), String> {
     s.leaf_measure_begin();
-    let out = s.gaps_and_evs();
+    let out = pf_try_gaps_and_evs(s);
     s.leaf_measure_end();
     out
 }
@@ -2902,7 +2942,7 @@ async fn pf_solve(
                     // running becomes the solve's last one. Only `abandon` does.
                     s.set_stop_flag(Some(abandon.clone()));
                     #[cfg(feature = "gpu")]
-                    let (gaps, evs) = {
+                    let measured: Result<(Vec<f64>, Vec<f64>), String> = {
                         // a failed checkpoint download counts as a GPU failure
                         // too: the device can no longer keep the CPU in sync,
                         // so fall back instead of silently serving stale data
@@ -3045,13 +3085,44 @@ async fn pf_solve(
                             pf_measured_gaps(&mut s)
                         } else {
                             match ge_gpu {
-                                Some(ge) => ge,
+                                Some(ge) => Ok(ge),
                                 None => pf_measured_gaps(&mut s),
                             }
                         }
                     };
                     #[cfg(not(feature = "gpu"))]
-                    let (gaps, evs) = pf_measured_gaps(&mut s);
+                    let measured = pf_measured_gaps(&mut s);
+                    // Failed GPU transfers can leave an older host snapshot for
+                    // CPU evaluation; label the generation actually measured.
+                    let iteration = s.iteration;
+                    // Update the snapshot tag while holding the same solver lock as
+                    // its arenas. Node/export cannot observe mixed generations.
+                    status.lock().unwrap().published_iteration = s.iteration;
+                    if abandon.load(Ordering::Relaxed) {
+                        // the accuracy pass was cut short — its numbers are
+                        // partial; the loop head ends the solve without them
+                        stop.store(true, Ordering::Relaxed);
+                        continue;
+                    }
+                    let (gaps, evs) = match measured {
+                        Ok(ge) => ge,
+                        Err(err) => {
+                            let msg = if err.trim().is_empty() {
+                                "preflop gap/EV calculation failed".to_string()
+                            } else {
+                                err
+                            };
+                            eprintln!("preflop gap measurement failed: {msg}");
+                            pf_finish_preflop(
+                                &mut s,
+                                &status,
+                                "error",
+                                PfEnd::Interrupted,
+                                Some(msg),
+                            );
+                            return;
+                        }
+                    };
                     // the trust dial's readout (hero mode with a dial), measured
                     // on the same snapshot as the gaps
                     #[cfg(feature = "gpu")]
@@ -3071,18 +3142,6 @@ async fn pf_solve(
                     // ran to max iterations) and turned the "BR gap" readout into
                     // a bleed total.
                     let live = s.live_seats();
-                    // Failed GPU transfers can leave an older host snapshot for
-                    // CPU evaluation; label the generation actually measured.
-                    let iteration = s.iteration;
-                    // Update the snapshot tag while holding the same solver lock as
-                    // its arenas. Node/export cannot observe mixed generations.
-                    status.lock().unwrap().published_iteration = s.iteration;
-                    if abandon.load(Ordering::Relaxed) {
-                        // the accuracy pass was cut short — its numbers are
-                        // partial; the loop head ends the solve without them
-                        stop.store(true, Ordering::Relaxed);
-                        continue;
-                    }
                     // a STOP that came during the check: this was the last one
                     let stopping = stopping || stop.load(Ordering::Relaxed);
                     let total: f64 = gaps
@@ -3224,7 +3283,14 @@ async fn pf_evaluate(
         // learned realization: the table's rules may have changed since the
         // flop corrections were computed, so price the strategies as they are now
         s.leaf_settle(true);
-        let (gaps, evs) = s.gaps_and_evs();
+        let (gaps, evs) = pf_try_gaps_and_evs(&s).map_err(|err| {
+            let msg = if err.trim().is_empty() {
+                "preflop gap/EV calculation failed".to_string()
+            } else {
+                err
+            };
+            (StatusCode::INTERNAL_SERVER_ERROR, msg)
+        })?;
         Ok::<serde_json::Value, ApiError>(
             serde_json::json!({ "iteration": s.iteration, "gaps": gaps, "evs": evs }),
         )

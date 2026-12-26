@@ -8,6 +8,7 @@ struct Trace {
     terminals: usize,
     visits: usize,
     cancel_at: Option<usize>,
+    clear_after_abort: bool,
 }
 thread_local! { static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) }; }
 pub(super) fn observe_terminal() {
@@ -32,6 +33,17 @@ pub(super) fn observe_checkpoint_visit(s: &PreflopSolver) {
             .as_ref()
             .expect("installed test stop flag")
             .store(true, Ordering::Relaxed);
+    }
+}
+pub(super) fn observe_checkpoint_after_collect(s: &PreflopSolver, aborted: bool) {
+    if !aborted {
+        return;
+    }
+    let clear = TRACE.with(|t| t.borrow().as_ref().is_some_and(|t| t.clear_after_abort));
+    if clear {
+        if let Some(flag) = s.stop_flag.as_ref() {
+            flag.store(false, Ordering::Relaxed);
+        }
     }
 }
 fn table() -> Arc<EquityTable> {
@@ -580,4 +592,147 @@ fn action_values_add_up_to_the_best_reply_and_a_fold_costs_what_is_in() {
         }
     }
     assert!(fixture(2, false).action_values(&[9]).is_err());
+}
+
+#[test]
+fn try_gaps_and_evs_matches_reference_and_legacy_on_success() {
+    for (n, legacy) in [(2, false), (3, false), (4, true), (4, false)] {
+        let mut s = fixture(n, legacy);
+        seed(&mut s, true);
+        for prune in [false, true] {
+            s.prune = prune;
+            let before = s.arena_snapshot();
+            let expected = reference(&s);
+            let fallible = s.try_gaps_and_evs().expect("completed evaluation");
+            let legacy_out = s.gaps_and_evs();
+            assert_eq!(f64_bits(&fallible.0), f64_bits(&expected.0));
+            assert_eq!(f64_bits(&fallible.1), f64_bits(&expected.1));
+            assert_eq!(f64_bits(&fallible.0), f64_bits(&legacy_out.0));
+            assert_eq!(f64_bits(&fallible.1), f64_bits(&legacy_out.1));
+            assert_eq!(before, s.arena_snapshot());
+        }
+    }
+}
+
+#[test]
+fn try_gaps_and_evs_fails_on_cancellation_before_and_during_traversal() {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut s = fixture(3, false);
+            seed(&mut s, true);
+            let expected = reference(&s);
+            let before = s.arena_snapshot();
+
+            // Pre-set stop flag: fallible API returns Err, legacy API returns zeros.
+            let stop = Arc::new(AtomicBool::new(true));
+            s.set_stop_flag(Some(stop.clone()));
+            let pre_err = s.try_gaps_and_evs().unwrap_err();
+            assert!(!pre_err.trim().is_empty());
+            assert_eq!(s.gaps_and_evs(), (vec![0.0; 3], vec![0.0; 3]));
+            assert_eq!(before, s.arena_snapshot());
+
+            // Mid-traversal cancellation (flag remains set).
+            stop.store(false, Ordering::Relaxed);
+            TRACE.with(|t| {
+                *t.borrow_mut() = Some(Trace {
+                    cancel_at: Some(8),
+                    ..Trace::default()
+                });
+            });
+            let mid_err = s.try_gaps_and_evs().unwrap_err();
+            let trace = TRACE.with(|t| t.borrow_mut().take().unwrap());
+            assert!(!mid_err.trim().is_empty());
+            assert!(trace.visits >= 8);
+            assert!(stop.load(Ordering::Relaxed));
+
+            // Legacy compatibility on mid-traversal cancellation.
+            stop.store(false, Ordering::Relaxed);
+            TRACE.with(|t| {
+                *t.borrow_mut() = Some(Trace {
+                    cancel_at: Some(8),
+                    ..Trace::default()
+                });
+            });
+            assert_eq!(s.gaps_and_evs(), (vec![0.0; 3], vec![0.0; 3]));
+            let _ = TRACE.with(|t| t.borrow_mut().take());
+
+            // Mid-traversal cancellation latched even when the stop flag clears before return.
+            stop.store(false, Ordering::Relaxed);
+            TRACE.with(|t| {
+                *t.borrow_mut() = Some(Trace {
+                    cancel_at: Some(8),
+                    clear_after_abort: true,
+                    ..Trace::default()
+                });
+            });
+            let cleared_err = s.try_gaps_and_evs().unwrap_err();
+            let trace = TRACE.with(|t| t.borrow_mut().take().unwrap());
+            assert!(!cleared_err.trim().is_empty());
+            assert!(trace.visits >= 8);
+            assert!(
+                !stop.load(Ordering::Relaxed),
+                "stop flag cleared after abort must still yield Err"
+            );
+            assert_eq!(before, s.arena_snapshot());
+
+            // Clearing the stop flag without a fault restores exact parity.
+            let recovered = s.try_gaps_and_evs().expect("recovered evaluation");
+            assert_eq!(f64_bits(&recovered.0), f64_bits(&expected.0));
+            assert_eq!(f64_bits(&recovered.1), f64_bits(&expected.1));
+        });
+}
+
+#[test]
+fn try_gaps_and_evs_fails_on_closing_allin_cfv_error_without_stop_flag() {
+    let cfg = serde_json::from_value(serde_json::json!({
+        "positions": ["CO", "BTN", "SB", "BB"],
+        "posts": [0.0, 0.0, 0.5, 1.0],
+        "stack": 5.0,
+        "limp": false,
+        "open_raises": [],
+        "raise_mults": [3.0],
+        "max_raises": 1,
+        "add_allin": true,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "realization": "raw",
+        "icm": {"payouts": [50.0, 30.0, 20.0]}
+    }))
+    .unwrap();
+    let mut s = PreflopSolver::new(cfg, table()).unwrap();
+    // Lock three opponents to jam/call exclusively with AA (class 0): 3 seats
+    // cannot simultaneously hold AA from a 4-ace deck, so closing_allin_cfv
+    // deterministically fails with no stop flag set.
+    let mut jam_aa = policy(0.0, 0.0);
+    jam_aa.jam[0] = 1.0;
+    let mut call_aa = policy(0.0, 0.0);
+    call_aa.call[0] = 1.0;
+
+    let jam_idx = s.nodes[0]
+        .actions
+        .iter()
+        .position(|a| a.kind == "jam")
+        .expect("CO jam action");
+    s.lock_point(&[], Some(jam_aa)).unwrap();
+    let (btn_node, _) = s.walk(&[jam_idx]).unwrap();
+    let btn_call = s.nodes[btn_node]
+        .actions
+        .iter()
+        .position(|a| a.kind == "call")
+        .expect("BTN call action");
+    s.lock_point(&[jam_idx], Some(call_aa.clone())).unwrap();
+    let (sb_node, _) = s.walk(&[jam_idx, btn_call]).unwrap();
+    assert!(s.nodes[sb_node].actions.iter().any(|a| a.kind == "call"));
+    s.lock_point(&[jam_idx, btn_call], Some(call_aa)).unwrap();
+
+    assert!(s.stop_flag.is_none());
+    let before = s.arena_snapshot();
+    let err = s.try_gaps_and_evs().unwrap_err();
+    assert!(!err.trim().is_empty());
+    // Legacy gaps_and_evs keeps its zero-vector fallback.
+    assert_eq!(s.gaps_and_evs(), (vec![0.0; 4], vec![0.0; 4]));
+    assert_eq!(before, s.arena_snapshot());
 }
