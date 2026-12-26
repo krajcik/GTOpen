@@ -834,3 +834,758 @@ fn bounties_follow_the_side_pots() {
         );
     }
 }
+
+/// Regression: above 2^24 chips, two terminals in the same tree can share an
+/// identical `live` mask and identical rounded `f32` `put` bits while differing
+/// by 1 chip in exact `f64` contributions (1 chip left vs busted at 0).
+/// Both cache population orders must price `values`, `table`, and `order`
+/// identically to an independent exact reference.
+#[test]
+fn icm_large_stacks_no_f32_cache_collision() {
+    use super::icm::{MwIcm, Priced};
+    use crate::cards::parse_cards;
+    use crate::icm::{bounty::Bounties, icm_after_hand, malmuth_harville_groups, Group};
+    use crate::tree::{BetSize as B, StreetSizing};
+
+    let board = parse_cards("Ks9d4c7h2s").unwrap();
+    let bmask: u64 = board.iter().fold(0, |m, &c| m | (1u64 << c));
+
+    let pot = 6_000_000.0;
+    let share = pot / 3.0; // 2_000_000.0 exact
+    let stacks = [24_000_000.0, 18_000_001.0, 21_000_000.0];
+    let root = stacks.map(|s| s + share); // [26_000_000, 20_000_001, 23_000_000]
+    let others = [19_000_000.0, 27_000_000.0];
+    let payouts = [50.0, 30.0, 15.0, 10.0, 5.0];
+    let heads = [400.0, 1200.0, 800.0];
+    let elsewhere = 1600.0;
+    let paid = 0.5;
+
+    let mut icm = icm_cfg(&payouts, &others);
+    icm.bounties = Some(Bounties {
+        start: 0.0,
+        seats: heads.to_vec(),
+        elsewhere,
+        paid,
+    });
+
+    // Independent exact reference (no MwIcm / IcmPricer calls).
+    let groups: Vec<Group> = others
+        .iter()
+        .map(|&stack| Group { stack, count: 1 })
+        .collect();
+    let total_chips: f64 = root.iter().sum::<f64>() + others.iter().sum::<f64>();
+    let bounty_pool: f64 = heads.iter().sum::<f64>() + elsewhere;
+    let total_prizes: f64 = payouts.iter().take(NP + others.len()).sum();
+    let scale = total_chips / (total_prizes + bounty_pool);
+    let start_eq = malmuth_harville_groups(&root, &groups, &payouts).0;
+
+    let exact_values = |live: u8, exact_put: [f64; NP], strength: [i32; NP]| -> [f64; NP] {
+        let mut rem = exact_put;
+        let mut fin: [f64; NP] = std::array::from_fn(|i| root[i] - exact_put[i]);
+        let mut last_winners = [0u32; NP];
+        while rem.iter().any(|&x| x > 1e-9) {
+            let lv = rem
+                .iter()
+                .copied()
+                .filter(|&x| x > 1e-9)
+                .fold(f64::MAX, f64::min);
+            let payers: Vec<usize> = (0..NP).filter(|&i| rem[i] > 1e-9).collect();
+            let contenders: Vec<usize> = payers
+                .iter()
+                .copied()
+                .filter(|&i| live & (1 << i) != 0)
+                .collect();
+            let layer = lv * payers.len() as f64;
+            for &i in &payers {
+                rem[i] -= lv;
+            }
+            if contenders.is_empty() {
+                for &i in &payers {
+                    fin[i] += layer / payers.len() as f64;
+                }
+                continue;
+            }
+            let best = contenders.iter().map(|&i| strength[i]).max().unwrap();
+            let winners: Vec<usize> = contenders
+                .iter()
+                .copied()
+                .filter(|&i| strength[i] == best)
+                .collect();
+            let mask: u32 = winners.iter().fold(0, |m, &w| m | (1 << w));
+            for &i in &winners {
+                fin[i] += layer / winners.len() as f64;
+            }
+            for &i in &contenders {
+                last_winners[i] = mask;
+            }
+        }
+        let fin = fin.map(|x| if x < 1e-9 { 0.0 } else { x });
+        let mut cash = [0.0f64; NP];
+        let mut unpaid = bounty_pool;
+        for q in 0..NP {
+            if fin[q] == 0.0 && last_winners[q] != 0 {
+                let award = paid * heads[q];
+                unpaid -= award;
+                let n = last_winners[q].count_ones() as f64;
+                for (w, c) in cash.iter_mut().enumerate() {
+                    if last_winners[q] & (1 << w) != 0 {
+                        *c += award / n;
+                    }
+                }
+            }
+        }
+        let eq = icm_after_hand(&root, &fin, &groups, &payouts).0;
+        std::array::from_fn(|p| {
+            let after = eq[p] + cash[p] + unpaid * fin[p] / total_chips;
+            let before = start_eq[p] + bounty_pool * root[p] / total_chips;
+            (after - before) * scale
+        })
+    };
+
+    let exact_table_and_order =
+        |live: u8, exact_put: [f64; NP], p: usize| -> ([[f64; 3]; 3], [f64; 4]) {
+            let (q, r) = super::tree::others(p);
+            let is_live = |i: usize| live & (1 << i) != 0;
+            let both = is_live(q) && is_live(r);
+            let val = |sq: i32, sr: i32| {
+                let mut s = [0i32; NP];
+                s[p] = 10;
+                s[q] = sq;
+                s[r] = sr;
+                exact_values(live, exact_put, s)[p]
+            };
+            let mut pay = [[0.0f64; 3]; 3];
+            let mut ord = [0.0f64; 4];
+            if both && !is_live(p) {
+                let base = val(1, 2);
+                pay = [[base; 3]; 3];
+                ord[0] = val(2, 1) - base;
+                ord[1] = val(1, 1) - base;
+                return (pay, ord);
+            }
+            let at = |c: usize| 5 * (c as i32 + 1);
+            for (cq, prow) in pay.iter_mut().enumerate() {
+                for (cr, entry) in prow.iter_mut().enumerate() {
+                    let (x, y) = (at(cq), at(cr));
+                    if both && cq == cr && cq != 1 {
+                        let base = val(x, x + 1);
+                        *entry = base;
+                        let slot = if cq == 2 { 0 } else { 2 };
+                        ord[slot] = val(x + 1, x) - base;
+                        ord[slot + 1] = val(x, x) - base;
+                    } else {
+                        *entry = val(x, y);
+                    }
+                }
+            }
+            (pay, ord)
+        };
+
+    let empty = StreetSizing {
+        bet: vec![],
+        raise: vec![],
+        donk: vec![],
+    };
+    let s_300 = StreetSizing {
+        bet: vec![B::PotPct(300.0)], // 18_000_000 -> total put 20_000_000 (1 chip left for P1)
+        raise: vec![],
+        donk: vec![],
+    };
+    let s_allin = StreetSizing {
+        bet: vec![B::AllIn], // 18_000_001 -> total put 20_000_001 (0 chips left for P1)
+        raise: vec![],
+        donk: vec![],
+    };
+    let s_both = StreetSizing {
+        bet: vec![B::PotPct(300.0), B::AllIn],
+        raise: vec![],
+        donk: vec![],
+    };
+
+    // Order 1: alive terminal (1 chip left) appears BEFORE bust terminal (0 chips left).
+    // Order 2: bust terminal (0 chips left) appears BEFORE alive terminal (1 chip left).
+    let cases = [
+        (
+            "alive_before_bust",
+            [empty.clone(), s_both.clone(), empty.clone()],
+            true,
+        ),
+        (
+            "bust_before_alive",
+            [s_300.clone(), s_allin.clone(), empty.clone()],
+            false,
+        ),
+    ];
+
+    for (label, river_sizing, expect_alive_first) in cases {
+        let mut tcfg = MwTreeConfig::uniform(pot, stacks[0], &[], &[]);
+        tcfg.stacks = stacks;
+        tcfg.allin_threshold = 1.0;
+        tcfg.max_raises = 1;
+        tcfg.icm = Some(icm.clone());
+        tcfg.sizing =
+            std::array::from_fn(|p| [empty.clone(), empty.clone(), river_sizing[p].clone()]);
+
+        let base_tree = MwTreeBuilder::build(&tcfg, bmask, 2, [1, 1, 1], None).unwrap();
+
+        // Build two legacy variants of the same tree (actions_start == 0 on all
+        // terminals, empty terminal_puts, exact f64 contributions only in exact_puts):
+        // (1) in-memory legacy tree passed directly to MwIcm::build, and
+        // (2) legacy JSON deserialized through serde_json::from_str::<MwTree>.
+        let make_in_memory_legacy = || -> MwTree {
+            let mut legacy = base_tree.clone();
+            legacy.exact_puts.clear();
+            for (ni, nd) in legacy.nodes.iter_mut().enumerate() {
+                if nd.kind == KIND_TERM_FOLD || nd.kind == KIND_TERM_SHOWDOWN {
+                    let ep = base_tree.exact_put(ni as u32);
+                    nd.actions_start = 0;
+                    legacy.exact_puts.insert(ni as u32, ep);
+                }
+            }
+            legacy.terminal_puts.clear();
+            legacy
+        };
+        let legacy_in_memory = make_in_memory_legacy();
+        let legacy_json = serde_json::to_string(&legacy_in_memory).unwrap();
+        let legacy_deserialized: MwTree = serde_json::from_str(&legacy_json).unwrap();
+
+        for (mode, tree, expect_fallback) in [
+            ("fresh", &base_tree, false),
+            ("legacy_deserialized", &legacy_deserialized, false),
+            ("legacy_in_memory", &legacy_in_memory, true),
+        ] {
+            let mw_icm = MwIcm::build(tree, &icm);
+            assert_eq!(
+                mw_icm.has_fallback(),
+                expect_fallback,
+                "{label}/{mode}: unexpected fallback state"
+            );
+
+            let find_term = |target_put: f64| -> usize {
+                tree.nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(ni, nd)| {
+                        if nd.kind != KIND_TERM_SHOWDOWN || nd.live != 0b111 {
+                            return false;
+                        }
+                        let ep = tree.exact_put(*ni as u32);
+                        ep.iter().all(|&x| (x - target_put).abs() < 1e-9)
+                    })
+                    .map(|(ni, _)| ni)
+                    .unwrap_or_else(|| {
+                        panic!("{label}/{mode}: missing terminal with put {target_put}")
+                    })
+            };
+
+            let idx_alive = find_term(20_000_000.0);
+            let idx_bust = find_term(20_000_001.0);
+            if expect_alive_first {
+                assert!(
+                    idx_alive < idx_bust,
+                    "{label}/{mode}: expected idx_alive ({idx_alive}) < idx_bust ({idx_bust})"
+                );
+            } else {
+                assert!(
+                    idx_bust < idx_alive,
+                    "{label}/{mode}: expected idx_bust ({idx_bust}) < idx_alive ({idx_alive})"
+                );
+            }
+
+            let node_alive = &tree.nodes[idx_alive];
+            let node_bust = &tree.nodes[idx_bust];
+            let ep_alive = tree.exact_put(idx_alive as u32);
+            let ep_bust = tree.exact_put(idx_bust as u32);
+
+            // Both terminals have identical live masks and identical f32 put bits,
+            // while differing by exactly 1 chip in exact f64 contributions.
+            assert_eq!(node_alive.live, 0b111);
+            assert_eq!(node_bust.live, 0b111);
+            assert_eq!(
+                node_alive.put.map(f32::to_bits),
+                node_bust.put.map(f32::to_bits),
+                "{label}/{mode}: f32 put bits must collide above 2^24"
+            );
+            for p in 0..NP {
+                assert!(
+                    (ep_bust[p] - ep_alive[p] - 1.0).abs() < 1e-12,
+                    "{label}/{mode} p{p}: expected 1-chip exact difference, got {} vs {}",
+                    ep_bust[p],
+                    ep_alive[p]
+                );
+            }
+
+            // Compare values (all 27 strength orderings), table (3x3), and order (4)
+            // against the independent exact reference for both terminals.
+            let mut priced = Priced::new();
+            for (tag, node, ep) in [
+                ("alive_1chip", node_alive, ep_alive),
+                ("bust_0chip", node_bust, ep_bust),
+            ] {
+                for code in 0..27 {
+                    let strength = [code % 3, (code / 3) % 3, code / 9];
+                    let got = mw_icm.values(node, strength, &mut priced);
+                    let want = exact_values(node.live, ep, strength);
+                    for p in 0..NP {
+                        assert!(
+                            (got[p] - want[p]).abs() < 1e-5,
+                            "{label}/{mode}/{tag} values {strength:?} p{p}: got {} want {}",
+                            got[p],
+                            want[p]
+                        );
+                    }
+                }
+                for p in 0..NP {
+                    let got_tab = mw_icm.table(node, p);
+                    let got_ord = mw_icm.order(node, p);
+                    let (want_tab, want_ord) = exact_table_and_order(node.live, ep, p);
+                    for cq in 0..3 {
+                        for cr in 0..3 {
+                            assert!(
+                                (got_tab[cq][cr] - want_tab[cq][cr]).abs() < 1e-5,
+                                "{label}/{mode}/{tag} table p{p}[{cq}][{cr}]: got {} want {}",
+                                got_tab[cq][cr],
+                                want_tab[cq][cr]
+                            );
+                        }
+                    }
+                    for k in 0..4 {
+                        assert!(
+                            (got_ord[k] - want_ord[k]).abs() < 1e-5,
+                            "{label}/{mode}/{tag} order p{p}[{k}]: got {} want {}",
+                            got_ord[k],
+                            want_ord[k]
+                        );
+                    }
+                }
+            }
+
+            // Explicit bounty-survival vs bounty-award checks:
+            // P0 > P2 > P1: at bust_0chip P0 wins P1's bounty; at alive_1chip P1 keeps it alive.
+            let v_alive_p0 = mw_icm.values(node_alive, [3, 1, 2], &mut priced);
+            let v_bust_p0 = mw_icm.values(node_bust, [3, 1, 2], &mut priced);
+            assert!(
+                v_bust_p0[0] - v_alive_p0[0] > 1_000_000.0,
+                "{label}/{mode}: P0 must win P1's bounty only at 0 chips left ({} vs {})",
+                v_bust_p0[0],
+                v_alive_p0[0]
+            );
+            assert!(
+                v_bust_p0[2] < v_alive_p0[2],
+                "{label}/{mode}: P2 must not receive P1's bounty when P0 wins ({} vs {})",
+                v_bust_p0[2],
+                v_alive_p0[2]
+            );
+            assert!(
+                v_alive_p0[1] > v_bust_p0[1] + 0.5,
+                "{label}/{mode}: 1 remaining chip must keep P1 alive above busting ({} vs {})",
+                v_alive_p0[1],
+                v_bust_p0[1]
+            );
+            // For P2 (q=P0, r=P1) when both opponents beat P2, order[0] moves the win from P1 to P0,
+            // which busts P1 only at bust_0chip and changes P2's order correction substantially.
+            assert!(
+                (mw_icm.order(node_bust, 2)[0] - mw_icm.order(node_alive, 2)[0]).abs() > 100_000.0,
+                "{label}/{mode}: order[0] for P2 must reflect P1 busting only at 0 chips left ({} vs {})",
+                mw_icm.order(node_bust, 2)[0],
+                mw_icm.order(node_alive, 2)[0]
+            );
+
+            // P2 > P0 > P1: at bust_0chip P2 wins P1's bounty, not P0.
+            let v_alive_p2 = mw_icm.values(node_alive, [2, 1, 3], &mut priced);
+            let v_bust_p2 = mw_icm.values(node_bust, [2, 1, 3], &mut priced);
+            assert!(
+                v_bust_p2[2] - v_alive_p2[2] > 1_000_000.0,
+                "{label}/{mode}: P2 must win P1's bounty only at 0 chips left ({} vs {})",
+                v_bust_p2[2],
+                v_alive_p2[2]
+            );
+            assert!(
+                v_bust_p2[0] < v_alive_p2[0],
+                "{label}/{mode}: P0 must not receive P1's bounty when P2 wins ({} vs {})",
+                v_bust_p2[0],
+                v_alive_p2[0]
+            );
+
+            // P0 = P2 > P1: at bust_0chip P0 and P2 split P1's bounty equally.
+            let v_alive_split = mw_icm.values(node_alive, [2, 1, 2], &mut priced);
+            let v_bust_split = mw_icm.values(node_bust, [2, 1, 2], &mut priced);
+            assert!(
+                v_bust_split[0] - v_alive_split[0] > 500_000.0
+                    && v_bust_split[2] - v_alive_split[2] > 500_000.0,
+                "{label}/{mode}: P0 and P2 must split P1's bounty at 0 chips left ({v_bust_split:?} vs {v_alive_split:?})"
+            );
+        }
+    }
+}
+
+fn hashmap_heap_bytes<K, V>(cap: usize) -> usize {
+    if cap == 0 {
+        return 0;
+    }
+    let buckets = if cap < 4 {
+        4
+    } else if cap < 8 {
+        8
+    } else {
+        (cap * 8 / 7).next_power_of_two()
+    };
+    buckets * (std::mem::size_of::<(K, V)>() + 1) + 16
+}
+
+/// Focused check: typical-stack trees preserve exact ICM table sharing across
+/// thousands of terminals without increasing `MwNode` size (40 bytes) or cache
+/// heap memory.
+#[test]
+fn icm_table_sharing_and_node_size() {
+    use super::icm::{MwIcm, Priced};
+    use std::collections::{HashMap, HashSet};
+
+    assert_eq!(std::mem::size_of::<MwNode>(), 40);
+
+    let mut c = cfg(
+        "Ks9d4c7h",
+        [R0, R1, R2],
+        30.0,
+        [20.0, 120.0, 60.0],
+        "50 a",
+        "a",
+    );
+    c.tree.icm = Some(icm_cfg(&[40.0, 25.0, 15.0, 10.0, 10.0], &[40.0, 75.0]));
+    let spot = MwSpot::new(c).unwrap();
+    let mw = spot.icm.as_ref().unwrap();
+
+    let mut total_terms = 0usize;
+    let mut exact_keys: HashSet<(u8, [u64; NP])> = HashSet::new();
+    let mut f32_keys: HashSet<(u8, [u32; NP])> = HashSet::new();
+    let mut by_exact: HashMap<(u8, [u64; NP]), Vec<usize>> = HashMap::new();
+
+    for (ni, node) in spot.tree.nodes.iter().enumerate() {
+        if node.kind != KIND_TERM_FOLD && node.kind != KIND_TERM_SHOWDOWN {
+            continue;
+        }
+        total_terms += 1;
+        assert!(spot.tree.node_actions(node).is_empty());
+        assert!(node.terminal_state_id().is_some());
+        let ep = spot.tree.exact_put(ni as u32);
+        let ek = (
+            node.live,
+            ep.map(|x| if x == 0.0 { 0 } else { x.to_bits() }),
+        );
+        exact_keys.insert(ek);
+        f32_keys.insert((node.live, node.put.map(f32::to_bits)));
+        by_exact.entry(ek).or_default().push(ni);
+    }
+
+    assert!(
+        total_terms > 10_000,
+        "expected many terminals, got {total_terms}"
+    );
+    assert_eq!(mw.table_count(), exact_keys.len());
+    assert_eq!(mw.table_count(), f32_keys.len());
+    assert!(
+        mw.table_count() * 100 < total_terms,
+        "expected strong table sharing: {} tables for {} terminals",
+        mw.table_count(),
+        total_terms
+    );
+    assert!(!mw.has_fallback());
+
+    // Deterministic memory non-regression against original HashMap<(u8, [u32; NP]), ...>.
+    type TableEntry = [([[f64; 3]; 3], [f64; 4]); NP];
+    let mut orig_exact_puts: HashMap<(u8, [u32; NP]), [f64; NP]> = HashMap::new();
+    let mut orig_tables: HashMap<(u8, [u32; NP]), TableEntry> = HashMap::new();
+    let mut orig_tree_exact: HashMap<u32, [f64; NP]> = HashMap::new();
+    for (ni, node) in spot.tree.nodes.iter().enumerate() {
+        if node.kind != KIND_TERM_FOLD && node.kind != KIND_TERM_SHOWDOWN {
+            continue;
+        }
+        let ep = spot.tree.exact_put(ni as u32);
+        orig_tree_exact.insert(ni as u32, ep);
+        let key = (node.live, node.put.map(f32::to_bits));
+        orig_exact_puts.entry(key).or_insert(ep);
+        orig_tables
+            .entry(key)
+            .or_insert_with(|| std::array::from_fn(|p| (mw.table(node, p), mw.order(node, p))));
+    }
+    let orig_icm_heap =
+        hashmap_heap_bytes::<(u8, [u32; NP]), [f64; NP]>(orig_exact_puts.capacity())
+            + hashmap_heap_bytes::<(u8, [u32; NP]), TableEntry>(orig_tables.capacity());
+    let orig_tree_heap = hashmap_heap_bytes::<u32, [f64; NP]>(orig_tree_exact.capacity());
+    assert_eq!(
+        MwIcm::icm_table_size_bytes(),
+        std::mem::size_of::<TableEntry>()
+    );
+    assert!(
+        mw.cache_heap_bytes() < orig_icm_heap,
+        "expected MwIcm cache heap ({}) < original HashMap heap ({orig_icm_heap})",
+        mw.cache_heap_bytes()
+    );
+    assert!(
+        spot.tree.exact_put_heap_bytes() < orig_tree_heap,
+        "expected MwTree exact-put heap ({}) < original HashMap heap ({orig_tree_heap})",
+        spot.tree.exact_put_heap_bytes()
+    );
+
+    // Distinct terminals with identical exact states share one state id and
+    // return bit-identical tables, order corrections, and values.
+    let shared_group = by_exact
+        .values()
+        .find(|idxs| idxs.len() >= 2)
+        .expect("expected shared terminal state across river runouts");
+    let a = &spot.tree.nodes[shared_group[0]];
+    let b = &spot.tree.nodes[shared_group[1]];
+    assert_eq!(a.terminal_state_id(), b.terminal_state_id());
+    let mut priced = Priced::new();
+    assert_eq!(
+        mw.values(a, [3, 2, 1], &mut priced),
+        mw.values(b, [3, 2, 1], &mut priced)
+    );
+    for p in 0..NP {
+        assert_eq!(mw.table(a, p), mw.table(b, p));
+        assert_eq!(mw.order(a, p), mw.order(b, p));
+    }
+}
+
+/// Reproducible release benchmark comparing cache heap memory and repeated
+/// lookup time between the original `HashMap<(u8, [u32; NP]), ...>` cache
+/// and the compact terminal-state-id `MwIcm` on identical typical turn spots.
+/// Run with:
+/// `cargo test --release -p solver --lib multiway::tests::icm_cache_memory_and_lookup_bench -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn icm_cache_memory_and_lookup_bench() {
+    use super::icm::{MwIcm, Priced};
+    use crate::icm::bounty::Bounties;
+    use std::collections::HashMap;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    type TableEntry = [([[f64; 3]; 3], [f64; 4]); NP];
+
+    struct OrigF32Cache {
+        exact_puts: HashMap<(u8, [u32; NP]), [f64; NP]>,
+        tables: HashMap<(u8, [u32; NP]), TableEntry>,
+    }
+
+    impl OrigF32Cache {
+        fn build(tree: &MwTree, mw: &MwIcm) -> (Self, usize) {
+            let mut exact_puts = HashMap::new();
+            let mut tables = HashMap::new();
+            let mut tree_exact: HashMap<u32, [f64; NP]> = HashMap::new();
+            for (ni, node) in tree.nodes.iter().enumerate() {
+                if node.kind != KIND_TERM_FOLD && node.kind != KIND_TERM_SHOWDOWN {
+                    continue;
+                }
+                let ep = tree.exact_put(ni as u32);
+                tree_exact.insert(ni as u32, ep);
+                let key = (node.live, node.put.map(f32::to_bits));
+                if tables.contains_key(&key) {
+                    continue;
+                }
+                exact_puts.insert(key, ep);
+                tables.insert(
+                    key,
+                    std::array::from_fn(|p| (mw.table(node, p), mw.order(node, p))),
+                );
+            }
+            let tree_exact_heap = hashmap_heap_bytes::<u32, [f64; NP]>(tree_exact.capacity());
+            (Self { exact_puts, tables }, tree_exact_heap)
+        }
+
+        #[inline]
+        fn table(&self, node: &MwNode, p: usize) -> [[f64; 3]; 3] {
+            self.tables[&(node.live, node.put.map(f32::to_bits))][p].0
+        }
+
+        #[inline]
+        fn order(&self, node: &MwNode, p: usize) -> [f64; 4] {
+            self.tables[&(node.live, node.put.map(f32::to_bits))][p].1
+        }
+
+        #[inline]
+        fn exact_put(&self, node: &MwNode) -> [f64; NP] {
+            self.exact_puts
+                .get(&(node.live, node.put.map(f32::to_bits)))
+                .copied()
+                .unwrap_or_else(|| node.put.map(f64::from))
+        }
+
+        fn cache_heap_bytes(&self) -> usize {
+            hashmap_heap_bytes::<(u8, [u32; NP]), [f64; NP]>(self.exact_puts.capacity())
+                + hashmap_heap_bytes::<(u8, [u32; NP]), TableEntry>(self.tables.capacity())
+        }
+    }
+
+    let spots: [(&str, MwSpotConfig); 2] = [
+        ("turn_sidepot", {
+            let mut c = cfg(
+                "Ks9d4c7h",
+                [R0, R1, R2],
+                30.0,
+                [20.0, 120.0, 60.0],
+                "50 a",
+                "a",
+            );
+            c.tree.icm = Some(icm_cfg(&[40.0, 25.0, 15.0, 10.0, 10.0], &[40.0, 75.0]));
+            c
+        }),
+        ("turn_2sizes_bounty", {
+            let mut c = cfg(
+                "Ks9d4c7h",
+                [R0, R1, R2],
+                30.0,
+                [30.0, 80.0, 60.0],
+                "50 100",
+                "a",
+            );
+            c.tree.add_allin = true;
+            let mut icm = icm_cfg(&[40.0, 25.0, 15.0, 10.0, 10.0], &[40.0, 75.0]);
+            icm.bounties = Some(Bounties {
+                start: 0.0,
+                seats: vec![9.0, 3.0, 6.0],
+                elsewhere: 10.0,
+                paid: 0.5,
+            });
+            c.tree.icm = Some(icm);
+            c
+        }),
+    ];
+
+    println!(
+        "size_of::<MwNode>() = {}B, size_of::<MwIcm>() = {}B",
+        std::mem::size_of::<MwNode>(),
+        std::mem::size_of::<MwIcm>()
+    );
+    println!(
+        "| spot | nodes | terms | tables (orig/new) | icm_heap (orig/new) | tree_exact_heap (orig/new) | table+order ns/op (orig/new) | exact_put ns/op (orig/new) | values ns/op (new) |"
+    );
+    println!("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+
+    for (name, c) in spots {
+        let spot = MwSpot::new(c).unwrap();
+        let mw = spot.icm.as_ref().unwrap();
+        let (orig, orig_tree_heap) = OrigF32Cache::build(&spot.tree, mw);
+        let terms: Vec<&MwNode> = spot
+            .tree
+            .nodes
+            .iter()
+            .filter(|n| n.kind == KIND_TERM_FOLD || n.kind == KIND_TERM_SHOWDOWN)
+            .collect();
+
+        // Confirm identical lookup outputs across every terminal.
+        for &node in &terms {
+            for p in 0..NP {
+                assert_eq!(mw.table(node, p), orig.table(node, p));
+                assert_eq!(mw.order(node, p), orig.order(node, p));
+            }
+        }
+
+        let sweeps: usize = (200_000 / terms.len().max(1)).max(5);
+        let total_to_ops = (sweeps * terms.len() * NP * 2) as f64;
+        let total_ep_ops = (sweeps * terms.len()) as f64;
+
+        fn bench_median(mut f: impl FnMut() -> f64) -> (f64, f64, f64) {
+            black_box(f()); // warm-up
+            let mut samples = Vec::with_capacity(7);
+            for _ in 0..7 {
+                let t0 = Instant::now();
+                black_box(f());
+                samples.push(t0.elapsed().as_nanos() as f64);
+            }
+            samples.sort_by(f64::total_cmp);
+            (samples[3], samples[0], samples[6])
+        }
+
+        let (orig_to_med, orig_to_min, orig_to_max) = bench_median(|| {
+            let mut acc = 0.0f64;
+            for _ in 0..sweeps {
+                for &node in &terms {
+                    for p in 0..NP {
+                        acc += black_box(orig.table(black_box(node), p))[2][2];
+                        acc += black_box(orig.order(black_box(node), p))[0];
+                    }
+                }
+            }
+            acc
+        });
+        let (new_to_med, new_to_min, new_to_max) = bench_median(|| {
+            let mut acc = 0.0f64;
+            for _ in 0..sweeps {
+                for &node in &terms {
+                    for p in 0..NP {
+                        acc += black_box(mw.table(black_box(node), p))[2][2];
+                        acc += black_box(mw.order(black_box(node), p))[0];
+                    }
+                }
+            }
+            acc
+        });
+
+        let (orig_ep_med, orig_ep_min, orig_ep_max) = bench_median(|| {
+            let mut acc = 0.0f64;
+            for _ in 0..sweeps {
+                for &node in &terms {
+                    acc += black_box(orig.exact_put(black_box(node)))[0];
+                }
+            }
+            acc
+        });
+        let (new_ep_med, new_ep_min, new_ep_max) = bench_median(|| {
+            let mut acc = 0.0f64;
+            for _ in 0..sweeps {
+                for &node in &terms {
+                    acc += black_box(mw.exact_put_for(black_box(node)))[0];
+                }
+            }
+            acc
+        });
+
+        let mut priced = Priced::new();
+        for &node in &terms {
+            black_box(mw.values(node, [3, 2, 1], &mut priced));
+        }
+        let val_sweeps: usize = (100_000 / terms.len().max(1)).max(3);
+        let total_val_ops = (val_sweeps * terms.len()) as f64;
+        let (new_val_med, new_val_min, new_val_max) = bench_median(|| {
+            let mut acc = 0.0f64;
+            for _ in 0..val_sweeps {
+                for &node in &terms {
+                    acc += black_box(mw.values(black_box(node), [3, 2, 1], &mut priced))[0];
+                }
+            }
+            acc
+        });
+
+        assert_eq!(mw.table_count(), orig.tables.len());
+        assert!(mw.cache_heap_bytes() < orig.cache_heap_bytes());
+        assert!(spot.tree.exact_put_heap_bytes() < orig_tree_heap);
+
+        println!(
+            "| {name} | {} | {} | {}/{} | {}B / {}B | {}B / {}B | {:.2} [{:.2}..{:.2}] / {:.2} [{:.2}..{:.2}] | {:.2} [{:.2}..{:.2}] / {:.2} [{:.2}..{:.2}] | {:.2} [{:.2}..{:.2}] |",
+            spot.tree.nodes.len(),
+            terms.len(),
+            orig.tables.len(),
+            mw.table_count(),
+            orig.cache_heap_bytes(),
+            mw.cache_heap_bytes(),
+            orig_tree_heap,
+            spot.tree.exact_put_heap_bytes(),
+            orig_to_med / total_to_ops,
+            orig_to_min / total_to_ops,
+            orig_to_max / total_to_ops,
+            new_to_med / total_to_ops,
+            new_to_min / total_to_ops,
+            new_to_max / total_to_ops,
+            orig_ep_med / total_ep_ops,
+            orig_ep_min / total_ep_ops,
+            orig_ep_max / total_ep_ops,
+            new_ep_med / total_ep_ops,
+            new_ep_min / total_ep_ops,
+            new_ep_max / total_ep_ops,
+            new_val_med / total_val_ops,
+            new_val_min / total_val_ops,
+            new_val_max / total_val_ops,
+        );
+    }
+}

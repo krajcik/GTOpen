@@ -86,13 +86,42 @@ pub struct MwNode {
     /// Bitmask of players who have not folded.
     pub live: u8,
     pub children_start: u32,
+    /// Action node: start index in `MwTree::actions`.
+    /// Terminal node: 1-based compact state id for `(live, exact f64 put)`
+    /// (`0` if unassigned, e.g. manually constructed or legacy nodes).
     pub actions_start: u32,
     pub data_offset: u64,
     /// Each player's total contribution (root share included).
     pub put: [f32; NP],
 }
 
+impl MwNode {
+    /// 0-based compact terminal state identifier derived from `live` and the
+    /// exact `f64` contribution bits (stored 1-based in `actions_start` on
+    /// terminal nodes; `None` on non-terminals or unassigned nodes).
+    #[inline]
+    pub(crate) fn terminal_state_id(&self) -> Option<u32> {
+        if (self.kind == KIND_TERM_FOLD || self.kind == KIND_TERM_SHOWDOWN)
+            && self.actions_start != 0
+        {
+            Some(self.actions_start - 1)
+        } else {
+            None
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn canonical_f64_bits(x: f64) -> u64 {
+    if x == 0.0 {
+        0.0f64.to_bits()
+    } else {
+        x.to_bits()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "MwTreeWire")]
 pub struct MwTree {
     pub config: MwTreeConfig,
     pub root_street: u8,
@@ -102,13 +131,95 @@ pub struct MwTree {
     pub actions: Vec<Action>,
     /// Arena elements per player (sum of actions x hands over its nodes).
     pub data_size: [u64; NP],
-    /// Exact `f64` terminal contributions keyed by node index so ICM/bounty
-    /// coverage checks never suffer `f32` truncation from `MwNode::put`.
+    /// Legacy per-node exact `f64` terminal contributions (kept for serde
+    /// compatibility with older serialized `MwTree`s; migrated into
+    /// `terminal_puts` on deserialization and empty on newly built trees).
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub(crate) exact_puts: std::collections::HashMap<u32, [f64; NP]>,
+    /// Deduplicated exact `f64` terminal contributions indexed by
+    /// `MwNode::terminal_state_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) terminal_puts: Vec<[f64; NP]>,
+}
+
+#[derive(Deserialize)]
+struct MwTreeWire {
+    config: MwTreeConfig,
+    root_street: u8,
+    nodes: Vec<MwNode>,
+    children: Vec<u32>,
+    actions: Vec<Action>,
+    data_size: [u64; NP],
+    #[serde(default)]
+    exact_puts: std::collections::HashMap<u32, [f64; NP]>,
+    #[serde(default)]
+    terminal_puts: Vec<[f64; NP]>,
+}
+
+impl From<MwTreeWire> for MwTree {
+    fn from(w: MwTreeWire) -> Self {
+        let mut tree = MwTree {
+            config: w.config,
+            root_street: w.root_street,
+            nodes: w.nodes,
+            children: w.children,
+            actions: w.actions,
+            data_size: w.data_size,
+            exact_puts: w.exact_puts,
+            terminal_puts: w.terminal_puts,
+        };
+        tree.normalize_legacy_terminals();
+        tree
+    }
 }
 
 impl MwTree {
+    /// Migrates legacy deserialized trees (where terminals carry `actions_start == 0`
+    /// and exact `f64` contributions live in `exact_puts`) to compact 1-based
+    /// terminal state ids in `terminal_puts`.
+    fn normalize_legacy_terminals(&mut self) {
+        let n_puts = self.terminal_puts.len();
+        let needs_migration = !self.exact_puts.is_empty()
+            || self.nodes.iter().any(|n| {
+                (n.kind == KIND_TERM_FOLD || n.kind == KIND_TERM_SHOWDOWN)
+                    && n.terminal_state_id()
+                        .is_none_or(|sid| sid as usize >= n_puts)
+            });
+        if !needs_migration {
+            return;
+        }
+        let mut state_ids: std::collections::HashMap<(u8, [u64; NP]), u32> =
+            std::collections::HashMap::new();
+        let mut new_puts: Vec<[f64; NP]> = Vec::new();
+        for (ni, node) in self.nodes.iter_mut().enumerate() {
+            if node.kind != KIND_TERM_FOLD && node.kind != KIND_TERM_SHOWDOWN {
+                continue;
+            }
+            let put = self
+                .exact_puts
+                .get(&(ni as u32))
+                .copied()
+                .or_else(|| {
+                    node.terminal_state_id()
+                        .and_then(|sid| self.terminal_puts.get(sid as usize).copied())
+                })
+                .unwrap_or_else(|| node.put.map(f64::from));
+            let key = (node.live, put.map(canonical_f64_bits));
+            let state_id = *state_ids.entry(key).or_insert_with(|| {
+                let id = u32::try_from(new_puts.len())
+                    .ok()
+                    .and_then(|n| n.checked_add(1))
+                    .expect("terminal state id overflow");
+                new_puts.push(put);
+                id
+            });
+            node.actions_start = state_id;
+        }
+        new_puts.shrink_to_fit();
+        self.terminal_puts = new_puts;
+        self.exact_puts.clear();
+    }
+
     pub fn bytes(&self) -> u64 {
         (self.nodes.len() * std::mem::size_of::<MwNode>()
             + self.children.len() * 4
@@ -116,10 +227,36 @@ impl MwTree {
     }
 
     pub(crate) fn exact_put(&self, node_idx: u32) -> [f64; NP] {
-        self.exact_puts
-            .get(&node_idx)
-            .copied()
-            .unwrap_or_else(|| self.nodes[node_idx as usize].put.map(f64::from))
+        let node = &self.nodes[node_idx as usize];
+        if let Some(&put) = self.exact_puts.get(&node_idx) {
+            return put;
+        }
+        if let Some(sid) = node.terminal_state_id() {
+            if let Some(&put) = self.terminal_puts.get(sid as usize) {
+                return put;
+            }
+        }
+        node.put.map(f64::from)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exact_put_heap_bytes(&self) -> usize {
+        let legacy = {
+            let cap = self.exact_puts.capacity();
+            if cap == 0 {
+                0
+            } else {
+                let buckets = if cap < 4 {
+                    4
+                } else if cap < 8 {
+                    8
+                } else {
+                    (cap * 8 / 7).next_power_of_two()
+                };
+                buckets * (std::mem::size_of::<(u32, [f64; NP])>() + 1) + 16
+            }
+        };
+        legacy + self.terminal_puts.capacity() * std::mem::size_of::<[f64; NP]>()
     }
 
     pub fn child(&self, node: &MwNode, i: usize) -> u32 {
@@ -127,6 +264,9 @@ impl MwTree {
     }
 
     pub fn node_actions(&self, node: &MwNode) -> &[Action] {
+        if node.kind != KIND_ACTION || node.num_children == 0 {
+            return &[];
+        }
         let s = node.actions_start as usize;
         &self.actions[s..s + node.num_children as usize]
     }
@@ -161,7 +301,8 @@ pub struct MwTreeBuilder<'a> {
     actions: Vec<Action>,
     num_hands: [u64; NP],
     data_size: [u64; NP],
-    exact_puts: std::collections::HashMap<u32, [f64; NP]>,
+    terminal_state_ids: std::collections::HashMap<(u8, [u64; NP]), u32>,
+    terminal_puts: Vec<[f64; NP]>,
 }
 
 const EPS: f64 = 1e-9;
@@ -219,7 +360,8 @@ impl<'a> MwTreeBuilder<'a> {
             actions: Vec::new(),
             num_hands: num_hands.map(|n| n as u64),
             data_size: [0; NP],
-            exact_puts: std::collections::HashMap::new(),
+            terminal_state_ids: std::collections::HashMap::new(),
+            terminal_puts: Vec::new(),
         };
         let share = cfg.starting_pot / NP as f64;
         let st = St {
@@ -235,6 +377,7 @@ impl<'a> MwTreeBuilder<'a> {
             dealt: 0,
         };
         b.action_node(st)?;
+        b.terminal_puts.shrink_to_fit();
         Ok(MwTree {
             config: cfg.clone(),
             root_street,
@@ -242,7 +385,8 @@ impl<'a> MwTreeBuilder<'a> {
             children: b.children,
             actions: b.actions,
             data_size: b.data_size,
-            exact_puts: b.exact_puts,
+            exact_puts: std::collections::HashMap::new(),
+            terminal_puts: b.terminal_puts,
         })
     }
 
@@ -505,19 +649,26 @@ impl<'a> MwTreeBuilder<'a> {
     }
 
     fn terminal(&mut self, kind: u8, st: &St) -> u32 {
-        let idx = self.push(MwNode {
+        let key = (st.live, st.put.map(canonical_f64_bits));
+        let state_id = *self.terminal_state_ids.entry(key).or_insert_with(|| {
+            let id = u32::try_from(self.terminal_puts.len())
+                .ok()
+                .and_then(|n| n.checked_add(1))
+                .expect("terminal state id overflow");
+            self.terminal_puts.push(st.put);
+            id
+        });
+        self.push(MwNode {
             kind,
             player: 0,
             street: st.street,
             num_children: 0,
             live: st.live,
             children_start: 0,
-            actions_start: 0,
+            actions_start: state_id,
             data_offset: 0,
             put: st.put.map(|x| x as f32),
-        });
-        self.exact_puts.insert(idx, st.put);
-        idx
+        })
     }
 }
 
