@@ -2895,6 +2895,15 @@ fn rnr_icm_bounty_side_pot_metal_vs_cpu_f64_control() {
     };
 
     let setup_rnr_solver = || -> (PreflopSolver, Vec<usize>) {
+        assert!(
+            rayon::current_thread_index().is_some(),
+            "setup_rnr_solver must run inside the dedicated Rayon pool"
+        );
+        assert_eq!(
+            rayon::current_num_threads(),
+            2,
+            "setup_rnr_solver must be bounded to 2 Rayon threads"
+        );
         let mut s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
         s.prune = false;
         assert_eq!(s.multiway_equity_model(), super::super::multiway::MODEL);
@@ -2992,8 +3001,20 @@ fn rnr_icm_bounty_side_pot_metal_vs_cpu_f64_control() {
                 metal::reset_run_done_hits();
             }
         });
-        let (mut s, closing_path) = setup_rnr_solver();
         let snap = pool.install(|| {
+            #[cfg(target_os = "macos")]
+            if force_cpu {
+                assert!(
+                    !metal::is_available(),
+                    "{label}: Metal disable flag must be active during setup"
+                );
+            }
+            let (mut s, closing_path) = setup_rnr_solver();
+            assert_eq!(
+                rayon::current_num_threads(),
+                2,
+                "{label}: RNR solve must stay in the 2-thread Rayon pool"
+            );
             for _ in 0..40 {
                 assert!(s.try_iterate(), "{label}: try_iterate failed");
             }
