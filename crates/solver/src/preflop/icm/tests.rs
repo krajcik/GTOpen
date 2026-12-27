@@ -1951,26 +1951,103 @@ fn pko_8max_facing_3bet_cfg(stacks_chips: [u64; 8]) -> PreflopConfig {
 const PKO_BENCH_PHASE_ENV: &str = "GTOPEN_PKO_BENCH_PHASE";
 const PKO_BENCH_PREFIX: &str = "PKO_BENCH_RESULT|";
 
-fn spawn_pko_bench_phase(test_path: &str, phase: &str) -> Vec<String> {
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", test_path, "--ignored", "--nocapture"])
-        .env(PKO_BENCH_PHASE_ENV, phase)
-        .output()
-        .unwrap();
+fn emit_pko_bench_result(payload: &str) {
+    // Prefix with a newline so single-threaded libtest (`RUST_TEST_THREADS=1`
+    // or a 1-CPU host), which prints `test <name> ... ` without a trailing
+    // newline before executing the test body, puts the marker on its own line.
+    println!("\n{PKO_BENCH_PREFIX}{payload}");
+}
+
+fn parse_pko_bench_result(stdout: &str, phase: &str) -> Result<Vec<String>, String> {
+    let payload = stdout
+        .lines()
+        .find_map(|line| {
+            line.find(PKO_BENCH_PREFIX)
+                .map(|idx| &line[idx + PKO_BENCH_PREFIX.len()..])
+        })
+        .ok_or_else(|| format!("missing {PKO_BENCH_PREFIX} line for phase {phase}:\n{stdout}"))?;
+    Ok(payload.split('|').map(str::to_string).collect())
+}
+
+fn spawn_pko_bench_phase_with(
+    test_path: &str,
+    phase: &str,
+    extra_args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Vec<String> {
+    let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+    cmd.args(["--exact", test_path, "--nocapture"])
+        .args(extra_args)
+        .env(PKO_BENCH_PHASE_ENV, phase);
+    for &(k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         out.status.success(),
         "benchmark phase {phase} failed for {test_path}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
-    let line = stdout
-        .lines()
-        .find(|l| l.starts_with(PKO_BENCH_PREFIX))
-        .unwrap_or_else(|| panic!("missing {PKO_BENCH_PREFIX} line for phase {phase}:\n{stdout}"));
-    line[PKO_BENCH_PREFIX.len()..]
-        .split('|')
-        .map(str::to_string)
-        .collect()
+    parse_pko_bench_result(&stdout, phase).unwrap_or_else(|err| panic!("{err}"))
+}
+
+fn spawn_pko_bench_phase(test_path: &str, phase: &str) -> Vec<String> {
+    spawn_pko_bench_phase_with(test_path, phase, &["--ignored"], &[])
+}
+
+#[test]
+fn pko_bench_result_parses_with_single_threaded_libtest_output() {
+    if let Ok(phase) = std::env::var(PKO_BENCH_PHASE_ENV) {
+        match phase.as_str() {
+            "inline_marker" => {
+                // Deliberately omit leading newline to exercise inline parsing
+                // when single-threaded libtest writes `test <name> ... ` first.
+                println!("{PKO_BENCH_PREFIX}inline_marker|123|4.56");
+            }
+            "emitted_marker" => {
+                emit_pko_bench_result("emitted_marker|789|0.12");
+            }
+            other => panic!("unexpected {PKO_BENCH_PHASE_ENV} value in helper test: {other}"),
+        }
+        return;
+    }
+
+    let single_thread_stdout = "\nrunning 1 test\ntest preflop::icm::tests::bench_8max_pko_facing_3bet_setup ... PKO_BENCH_RESULT|full_cold|8796|345\nok\n";
+    assert_eq!(
+        parse_pko_bench_result(single_thread_stdout, "full_cold").unwrap(),
+        vec!["full_cold", "8796", "345"]
+    );
+    let standalone_stdout = "\nrunning 1 test\nPKO_BENCH_RESULT|stages|1.0|2.0\ntest x ... ok\n";
+    assert_eq!(
+        parse_pko_bench_result(standalone_stdout, "stages").unwrap(),
+        vec!["stages", "1.0", "2.0"]
+    );
+    let missing = parse_pko_bench_result("running 1 test\ntest x ... ok\n", "full_cold");
+    assert!(
+        missing
+            .as_ref()
+            .is_err_and(|e| e.contains("missing PKO_BENCH_RESULT|")),
+        "expected missing marker error, got {missing:?}"
+    );
+
+    let test_path =
+        "preflop::icm::tests::pko_bench_result_parses_with_single_threaded_libtest_output";
+    let inline = spawn_pko_bench_phase_with(
+        test_path,
+        "inline_marker",
+        &[],
+        &[("RUST_TEST_THREADS", "1")],
+    );
+    assert_eq!(inline, vec!["inline_marker", "123", "4.56"]);
+
+    let emitted = spawn_pko_bench_phase_with(
+        test_path,
+        "emitted_marker",
+        &[],
+        &[("RUST_TEST_THREADS", "1")],
+    );
+    assert_eq!(emitted, vec!["emitted_marker", "789", "0.12"]);
 }
 
 fn run_pko_8max_benchmark(test_path: &str, label: &str, c: PreflopConfig) {
@@ -1996,9 +2073,9 @@ fn run_pko_8max_benchmark(test_path: &str, label: &str, c: PreflopConfig) {
                     .unwrap_or(0);
                 let outcomes = s_cold.icm.as_ref().map(|t| t.outcomes()).unwrap_or(0);
                 drop(s_cold);
-                println!(
-                    "{PKO_BENCH_PREFIX}full_cold|{nodes}|{leaves}|{outcomes}|{t_full_cold:.6}|{rss_pre}|{rss_post}|{hwm_cold}"
-                );
+                emit_pko_bench_result(&format!(
+                    "full_cold|{nodes}|{leaves}|{outcomes}|{t_full_cold:.6}|{rss_pre}|{rss_post}|{hwm_cold}"
+                ));
             }
             "full_warm" => {
                 // Fresh process: warm all static caches with one build, drop it,
@@ -2015,9 +2092,9 @@ fn run_pko_8max_benchmark(test_path: &str, label: &str, c: PreflopConfig) {
                 let hwm_warm = read_vm_hwm_kb();
                 let rss_post = read_vm_rss_kb();
                 drop(s_warm);
-                println!(
-                    "{PKO_BENCH_PREFIX}full_warm|{t_full_warm:.6}|{rss_pre}|{rss_post}|{hwm_warm}"
-                );
+                emit_pko_bench_result(&format!(
+                    "full_warm|{t_full_warm:.6}|{rss_pre}|{rss_post}|{hwm_warm}"
+                ));
             }
             "stages" => {
                 // Isolated process for stage-by-stage timing (never holding two
@@ -2060,9 +2137,9 @@ fn run_pko_8max_benchmark(test_path: &str, label: &str, c: PreflopConfig) {
                 let t_pnet_warm = t0.elapsed().as_secs_f64();
                 drop(s_stage);
 
-                println!(
-                    "{PKO_BENCH_PREFIX}stages|{t_tree_only:.6}|{t_icm_cold:.6}|{t_icm_warm:.6}|{t_pnet_cold:.6}|{t_pnet_warm:.6}"
-                );
+                emit_pko_bench_result(&format!(
+                    "stages|{t_tree_only:.6}|{t_icm_cold:.6}|{t_icm_warm:.6}|{t_pnet_cold:.6}|{t_pnet_warm:.6}"
+                ));
             }
             other => panic!("unknown {PKO_BENCH_PHASE_ENV} value: {other}"),
         }
