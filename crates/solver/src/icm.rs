@@ -968,6 +968,120 @@ pub fn icm_after_hand_ordered(
     (out, field)
 }
 
+/// Unaccelerated Malmuth–Harville DP matching the original `fc474f496`
+/// algorithm (no stack merging, no vectorization, no cache), for test
+/// reference verification.
+#[cfg(test)]
+pub(crate) fn reference_mh_groups(
+    stacks: &[f64],
+    groups: &[Group],
+    payouts: &[f64],
+) -> (Vec<f64>, Vec<f64>) {
+    let n = stacks.len();
+    let groups: Vec<Group> = groups.iter().copied().filter(|g| g.count > 0).collect();
+    let mut table = vec![0.0; n];
+    let mut field = vec![0.0; groups.len()];
+    let players = n + groups.iter().map(|g| g.count).sum::<usize>();
+    let places = payouts.len().min(players);
+    let total: f64 =
+        stacks.iter().sum::<f64>() + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
+    if places == 0 || total <= 0.0 {
+        return (table, field);
+    }
+    let states = state_count(n, &groups, payouts.len()).expect("ICM state space too large");
+    let radix: Vec<usize> = groups.iter().map(|g| g.count.min(places - 1) + 1).collect();
+    let mut mult = vec![1usize << n; groups.len()];
+    for g in 1..groups.len() {
+        mult[g] = mult[g - 1] * radix[g - 1];
+    }
+    let full = 1usize << n;
+    let mut sum = vec![0.0f64; full];
+    for mask in 1..full {
+        let low = mask.trailing_zeros() as usize;
+        sum[mask] = sum[mask & (mask - 1)] + stacks[low];
+    }
+    let mut f = vec![0.0f64; states];
+    f[0] = 1.0;
+    let mut placed_of = vec![0usize; groups.len()];
+    for idx in 0..states {
+        let pm = f[idx];
+        if pm == 0.0 {
+            continue;
+        }
+        let mask = idx & (full - 1);
+        let mut placed = mask.count_ones() as usize;
+        let mut rest = total - sum[mask];
+        for g in 0..groups.len() {
+            placed_of[g] = (idx / mult[g]) % radix[g];
+            placed += placed_of[g];
+            rest -= placed_of[g] as f64 * groups[g].stack;
+        }
+        if placed >= places || rest <= 0.0 {
+            continue;
+        }
+        let pay = payouts[placed];
+        let more = placed + 1 < places;
+        for i in 0..n {
+            if mask & (1 << i) != 0 {
+                continue;
+            }
+            let p = pm * stacks[i] / rest;
+            table[i] += p * pay;
+            if more {
+                f[idx | (1 << i)] += p;
+            }
+        }
+        for g in 0..groups.len() {
+            let left = groups[g].count - placed_of[g];
+            if left == 0 {
+                continue;
+            }
+            let p = pm * left as f64 * groups[g].stack / rest;
+            field[g] += p * pay;
+            if more {
+                f[idx + mult[g]] += p;
+            }
+        }
+    }
+    for (e, g) in field.iter_mut().zip(&groups) {
+        *e /= g.count as f64;
+    }
+    (table, field)
+}
+
+/// Unaccelerated `icm_after_hand_ordered` matching `fc474f496`, calling
+/// [`reference_mh_groups`] directly without grouped DP or caching.
+#[cfg(test)]
+pub(crate) fn reference_icm_after_hand_ordered(
+    before: &[f64],
+    after: &[f64],
+    groups: &[Group],
+    payouts: &[f64],
+    clockwise_bust_order: bool,
+) -> (Vec<f64>, Vec<f64>) {
+    let n = before.len();
+    assert_eq!(after.len(), n);
+    let scale = before.iter().copied().fold(1.0f64, f64::max);
+    let bust_eps = 1e-12 * scale;
+    let alive: Vec<usize> = (0..n).filter(|&i| after[i] > bust_eps).collect();
+    let mut out = vec![0.0; n];
+    let alive_stacks: Vec<f64> = alive.iter().map(|&i| after[i]).collect();
+    let (table, field) = reference_mh_groups(&alive_stacks, groups, payouts);
+    for (k, v) in table.into_iter().enumerate() {
+        out[alive[k]] = v;
+    }
+    let field_count = groups.iter().map(|g| g.count).sum::<usize>();
+    fill_busted_payouts(
+        before,
+        after,
+        field_count,
+        payouts,
+        clockwise_bust_order,
+        &mut out,
+    );
+    (out, field)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,85 +1240,6 @@ mod tests {
             ),
             None
         );
-    }
-
-    /// Reference ungrouped Malmuth–Harville DP matching the original algorithm,
-    /// used to verify the grouped/vectorized fast paths and cache.
-    fn reference_mh_groups(
-        stacks: &[f64],
-        groups: &[Group],
-        payouts: &[f64],
-    ) -> (Vec<f64>, Vec<f64>) {
-        let n = stacks.len();
-        let groups: Vec<Group> = groups.iter().copied().filter(|g| g.count > 0).collect();
-        let mut table = vec![0.0; n];
-        let mut field = vec![0.0; groups.len()];
-        let players = n + groups.iter().map(|g| g.count).sum::<usize>();
-        let places = payouts.len().min(players);
-        let total: f64 = stacks.iter().sum::<f64>()
-            + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
-        if places == 0 || total <= 0.0 {
-            return (table, field);
-        }
-        let states = state_count(n, &groups, payouts.len()).expect("ICM state space too large");
-        let radix: Vec<usize> = groups.iter().map(|g| g.count.min(places - 1) + 1).collect();
-        let mut mult = vec![1usize << n; groups.len()];
-        for g in 1..groups.len() {
-            mult[g] = mult[g - 1] * radix[g - 1];
-        }
-        let full = 1usize << n;
-        let mut sum = vec![0.0f64; full];
-        for mask in 1..full {
-            let low = mask.trailing_zeros() as usize;
-            sum[mask] = sum[mask & (mask - 1)] + stacks[low];
-        }
-        let mut f = vec![0.0f64; states];
-        f[0] = 1.0;
-        let mut placed_of = vec![0usize; groups.len()];
-        for idx in 0..states {
-            let pm = f[idx];
-            if pm == 0.0 {
-                continue;
-            }
-            let mask = idx & (full - 1);
-            let mut placed = mask.count_ones() as usize;
-            let mut rest = total - sum[mask];
-            for g in 0..groups.len() {
-                placed_of[g] = (idx / mult[g]) % radix[g];
-                placed += placed_of[g];
-                rest -= placed_of[g] as f64 * groups[g].stack;
-            }
-            if placed >= places || rest <= 0.0 {
-                continue;
-            }
-            let pay = payouts[placed];
-            let more = placed + 1 < places;
-            for i in 0..n {
-                if mask & (1 << i) != 0 {
-                    continue;
-                }
-                let p = pm * stacks[i] / rest;
-                table[i] += p * pay;
-                if more {
-                    f[idx | (1 << i)] += p;
-                }
-            }
-            for g in 0..groups.len() {
-                let left = groups[g].count - placed_of[g];
-                if left == 0 {
-                    continue;
-                }
-                let p = pm * left as f64 * groups[g].stack / rest;
-                field[g] += p * pay;
-                if more {
-                    f[idx + mult[g]] += p;
-                }
-            }
-        }
-        for (e, g) in field.iter_mut().zip(&groups) {
-            *e /= g.count as f64;
-        }
-        (table, field)
     }
 
     #[test]

@@ -3086,6 +3086,22 @@ fn rnr_icm_bounty_side_pot_metal_vs_cpu_f64_control() {
                     "{label}: class {h} non-finite EVs fold={f} call={c}"
                 );
             }
+            let pf = snap.closing_strat[snap.fi * NUM_CLASSES + h];
+            let pc = snap.closing_strat[snap.ci * NUM_CLASSES + h];
+            assert!(
+                pf.is_finite()
+                    && pc.is_finite()
+                    && (-1e-6..=1.0 + 1e-6).contains(&pf)
+                    && (-1e-6..=1.0 + 1e-6).contains(&pc)
+                    && (pf + pc) <= 1.0 + 1e-4,
+                "{label}: class {h} invalid closing_strat fold={pf} call={pc}"
+            );
+            if let Some(ci) = snap.diff_ci95[h] {
+                assert!(
+                    ci.is_finite() && ci >= 0.0,
+                    "{label}: class {h} invalid diff_ci95={ci}"
+                );
+            }
         }
     };
 

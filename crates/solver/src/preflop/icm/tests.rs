@@ -833,11 +833,501 @@ fn bounty_settings_are_checked_and_saved() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// Unaccelerated `PostflopIcm::flop_prices` matching `fc474f496`, pricing every
+/// outcome directly through `reference_mh_groups` / `reference_icm_after_hand_ordered`
+/// without grouped DP or caching.
+fn unaccelerated_flop_prices(
+    icm: &crate::icm::postflop::PostflopIcm,
+    pot: f64,
+    stack: f64,
+) -> [[f64; 5]; 2] {
+    use crate::icm::{reference_icm_after_hand_ordered, reference_mh_groups};
+
+    let half = pot / 2.0;
+    let reference: Vec<f64> = icm.behind_for(2, stack).iter().map(|b| b + half).collect();
+    let groups = icm.groups();
+    let players = reference.len() + groups.iter().map(|g| g.count).sum::<usize>();
+    let prizes: f64 = icm.payouts.iter().take(players).sum();
+    let chips = reference.iter().sum::<f64>()
+        + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
+    let (mut start_equity, _) = reference_mh_groups(&reference, &groups, &icm.payouts);
+    let pool = icm.bounties.as_ref().map_or(0.0, Bounties::pool);
+    for (e, stack) in start_equity.iter_mut().zip(&reference) {
+        *e += pool * stack / chips;
+    }
+    let scale = chips / (prizes + pool);
+    let gone = 1e-12 * reference.iter().copied().fold(1.0f64, f64::max);
+
+    let after = |winner: usize, stake: f64| -> [f64; 2] {
+        let mut s = [0, 1].map(|p| reference[p] - half - stake);
+        s[winner] += pot + 2.0 * stake;
+        let fin: Vec<f64> = s.iter().map(|&x| if x < gone { 0.0 } else { x }).collect();
+        let (mut eq, _) =
+            reference_icm_after_hand_ordered(&reference, &fin, &groups, &icm.payouts, false);
+        if let Some(b) = &icm.bounties {
+            for (e, money) in eq
+                .iter_mut()
+                .zip(b.after_hand(&fin, chips, |q| 1u32 << (1 - q)))
+            {
+                *e += money;
+            }
+        }
+        [
+            (eq[0] - start_equity[0]) * scale,
+            (eq[1] - start_equity[1]) * scale,
+        ]
+    };
+    let win0 = after(0, 0.0);
+    let win1 = after(1, 0.0);
+    let all0 = after(0, stack);
+    let all1 = after(1, stack);
+    let bef0 = after(0, stack * 0.999);
+    let bef1 = after(1, stack * 0.999);
+    [
+        [win0[0], win1[0], all0[0], all1[0], bef0[0]],
+        [win1[1], win0[1], all1[1], all0[1], bef1[1]],
+    ]
+}
+
+/// Unaccelerated `IcmTables::build` matching `fc474f496` line-for-line:
+/// prices every distinct `fin` stack vector independently with
+/// `reference_icm_after_hand_ordered` and `Bounties::after_hand`, with no
+/// alive-stack multiset deduplication, no `MhCache`, and no grouped MH DP.
+fn build_unaccelerated_icm_tables(s: &PreflopSolver, icm: &IcmConfig) -> super::IcmTables {
+    use std::collections::HashMap;
+
+    use rayon::prelude::*;
+
+    use crate::icm::{reference_icm_after_hand_ordered, reference_mh_groups};
+
+    struct RefEnding {
+        stacks: usize,
+        bounty: Vec<f64>,
+    }
+    struct RefEndings<'a> {
+        start: &'a [f64],
+        chips: f64,
+        bounties: Option<&'a Bounties>,
+        keys: HashMap<Vec<u64>, usize>,
+        stacks: Vec<Vec<f64>>,
+    }
+    impl RefEndings<'_> {
+        fn end(&mut self, pots: &[(f64, u32)], paid: &[f64], won: &[u32]) -> RefEnding {
+            let mut fin: Vec<f64> = self.start.iter().zip(paid).map(|(a, b)| a - b).collect();
+            for (&(amount, _), &who) in pots.iter().zip(won) {
+                for (q, x) in fin.iter_mut().enumerate() {
+                    if who & (1 << q) != 0 {
+                        *x += amount / who.count_ones() as f64;
+                    }
+                }
+            }
+            for x in fin.iter_mut() {
+                if *x < 1e-9 {
+                    *x = 0.0;
+                }
+            }
+            let bounty = self.bounties.map_or_else(Vec::new, |b| {
+                b.after_hand(&fin, self.chips, |q| {
+                    let last = pots.iter().rposition(|(_, mask)| mask & (1 << q) != 0);
+                    last.map_or(0, |k| won[k])
+                })
+            });
+            let key: Vec<u64> = fin.iter().map(|x| x.to_bits()).collect();
+            let stacks = *self.keys.entry(key).or_insert_with(|| {
+                self.stacks.push(fin);
+                self.stacks.len() - 1
+            });
+            RefEnding { stacks, bounty }
+        }
+
+        fn outcomes(
+            &mut self,
+            pots: &[(f64, u32)],
+            paid: &[f64],
+        ) -> (Vec<Vec<u8>>, Vec<RefEnding>) {
+            let mut winners = Vec::new();
+            super::enumerate(pots, 0, &mut Vec::new(), &mut winners);
+            let ends = winners
+                .iter()
+                .map(|w| {
+                    let won: Vec<u32> = w.iter().map(|&q| 1 << q).collect();
+                    self.end(pots, paid, &won)
+                })
+                .collect();
+            (winners, ends)
+        }
+    }
+
+    let n = s.n;
+    let start: Vec<f64> = (0..n)
+        .map(|i| s.cfg.stack_of(i) + s.cfg.ante_of(i))
+        .collect();
+    let groups = icm.groups();
+    let players = icm.players(n);
+    let prizes: f64 = icm.payouts.iter().take(players).sum();
+    let chips =
+        start.iter().sum::<f64>() + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
+    let pool = icm.bounties.as_ref().map_or(0.0, Bounties::pool);
+    let scale = chips / (prizes + pool);
+    let (mut start_equity, mut group_equity) = reference_mh_groups(&start, &groups, &icm.payouts);
+    if pool > 0.0 {
+        for (e, stack) in start_equity.iter_mut().zip(&start) {
+            *e += pool * stack / chips;
+        }
+        for (e, g) in group_equity.iter_mut().zip(&groups) {
+            *e += pool * g.stack / chips;
+        }
+    }
+
+    let mut index = vec![u32::MAX; s.nodes.len()];
+    let mut terms = Vec::new();
+    let mut endings = RefEndings {
+        start: &start,
+        chips,
+        bounties: icm.bounties.as_ref(),
+        keys: HashMap::new(),
+        stacks: Vec::new(),
+    };
+    let mut refs: Vec<Vec<RefEnding>> = Vec::new();
+    let mut stack_off_refs: Vec<Option<Vec<RefEnding>>> = Vec::new();
+    let mut split_refs: Vec<Option<RefEnding>> = Vec::new();
+    for (node, nd) in s.nodes.iter().enumerate() {
+        if nd.kind != KIND_FOLD_WIN && nd.kind != KIND_POT_SHARE {
+            continue;
+        }
+        let pots = super::pots_of(nd);
+        let (winners, term_refs) = endings.outcomes(&pots, &nd.invested);
+        let mut stack_off = None;
+        let mut off_refs = None;
+        let mut behind: Vec<f64> = (0..n)
+            .filter(|&q| nd.live & (1 << q) != 0)
+            .map(|q| s.cfg.left(q, nd.invested[q]).max(0.0))
+            .collect();
+        behind.sort_by(|a, b| b.partial_cmp(a).unwrap());
+        let cover = behind.get(1).copied().unwrap_or(0.0);
+        let all_in = nd.kind == KIND_POT_SHARE && behind.len() == 2 && cover <= 1e-9;
+        let split = (icm.bounties.is_some() && all_in).then(|| {
+            let shared: Vec<u32> = pots.iter().map(|&(_, mask)| mask).collect();
+            endings.end(&pots, &nd.invested, &shared)
+        });
+        if nd.kind == KIND_POT_SHARE
+            && nd.side_pots.is_empty()
+            && icm.stack_off > 0.0
+            && cover > 1e-9
+            && nd.pot > 0.0
+        {
+            let commit: Vec<f64> = (0..n)
+                .map(|q| {
+                    if nd.live & (1 << q) != 0 {
+                        s.cfg.left(q, nd.invested[q]).max(0.0).min(cover)
+                    } else {
+                        0.0
+                    }
+                })
+                .collect();
+            let paid: Vec<f64> = (0..n).map(|q| nd.invested[q] + commit[q]).collect();
+            let a_pots = super::super::settle_pots(&s.cfg, &paid, nd.live)
+                .map(|(_, p)| p)
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| vec![(paid.iter().sum(), nd.live)]);
+            let wins = (0..n)
+                .map(|q| {
+                    a_pots
+                        .iter()
+                        .filter(|(_, m)| m & (1 << q) != 0)
+                        .map(|(a, _)| a)
+                        .sum()
+                })
+                .collect();
+            let (a_winners, a_ids) = endings.outcomes(&a_pots, &paid);
+            stack_off = Some(super::StackOff {
+                weight: icm.stack_off / (icm.stack_off + cover / nd.pot),
+                pot: nd.pot,
+                pots: a_pots,
+                outcomes: a_winners.into_iter().map(|w| (w, Vec::new())).collect(),
+                commit,
+                wins,
+            });
+            off_refs = Some(a_ids);
+        }
+        index[node] = terms.len() as u32;
+        terms.push(super::Term {
+            pots,
+            outcomes: winners.into_iter().map(|w| (w, Vec::new())).collect(),
+            stack_off,
+            split: None,
+        });
+        refs.push(term_refs);
+        stack_off_refs.push(off_refs);
+        split_refs.push(split);
+    }
+
+    let equities: Vec<Vec<f64>> = endings
+        .stacks
+        .par_iter()
+        .map(|fin| {
+            reference_icm_after_hand_ordered(
+                &start,
+                fin,
+                &groups,
+                &icm.payouts,
+                icm.clockwise_bust_order,
+            )
+            .0
+        })
+        .collect();
+    let change = |end: &RefEnding, i: usize| -> f64 {
+        let bounty = end.bounty.get(i).copied().unwrap_or(0.0);
+        (equities[end.stacks][i] + bounty - start_equity[i]) * scale
+    };
+    let price = |end: &RefEnding| -> Vec<f32> { (0..n).map(|i| change(end, i) as f32).collect() };
+    for (t, term) in terms.iter_mut().enumerate() {
+        for (outcome, end) in term.outcomes.iter_mut().zip(&refs[t]) {
+            outcome.1 = price(end);
+        }
+        if let (Some(a), Some(ends)) = (term.stack_off.as_mut(), &stack_off_refs[t]) {
+            for (outcome, end) in a.outcomes.iter_mut().zip(ends) {
+                outcome.1 = price(end);
+            }
+        }
+        if let (Some(split), [a, b]) = (&split_refs[t], &refs[t][..]) {
+            let extra = |i| change(split, i) - 0.5 * (change(a, i) + change(b, i));
+            term.split = Some((0..n).map(|i| extra(i) as f32).collect());
+        }
+    }
+    let mut bal = vec![0f32; NUM_CLASSES * NUM_CLASSES];
+    for j in 0..NUM_CLASSES {
+        for h in 0..NUM_CLASSES {
+            bal[j * NUM_CLASSES + h] = s.balanced_raw_equity(h, j);
+        }
+    }
+    super::IcmTables {
+        index,
+        terms,
+        scale,
+        start_equity,
+        groups,
+        group_equity,
+        bal,
+    }
+}
+
+/// Unaccelerated `install_payout_net` matching `fc474f496`: computes every
+/// learned HU leaf's `PayoutFlop` directly via `export_icm` and
+/// `unaccelerated_flop_prices` with no flop deduplication or MH cache.
+fn install_unaccelerated_payout_net(
+    s: &mut PreflopSolver,
+    net: Arc<crate::preflop::leaf_icm::PayoutNet>,
+) {
+    use rayon::prelude::*;
+
+    use crate::preflop::leaf_model::LeafPayouts;
+    use crate::preflop::leafnet::pot_type_for_raises;
+
+    let Some(st) = s.leaf.as_ref() else {
+        return;
+    };
+    let stack_off = match &s.cfg.icm {
+        Some(icm) if icm.stack_off == super::default_stack_off() => icm.stack_off,
+        _ => return,
+    };
+    let flops = st
+        .nodes
+        .par_iter()
+        .zip(&st.seats)
+        .map(|(&node, seats)| {
+            let nd = &s.nodes[node as usize];
+            let seats = seats.map(usize::from);
+            let post_icm = s.export_icm(nd, &seats, true).expect("a tournament game");
+            let stack = seats
+                .iter()
+                .map(|&q| s.cfg.left(q, nd.invested[q]))
+                .fold(f64::MAX, f64::min);
+            let prices = unaccelerated_flop_prices(&post_icm, nd.pot, stack);
+            net.flop_from_prices(
+                prices,
+                nd.pot,
+                stack,
+                pot_type_for_raises(nd.raises),
+                stack_off,
+            )
+        })
+        .collect();
+    if let Some(st) = s.leaf.as_mut() {
+        st.payout = Some(LeafPayouts { net, flops });
+    }
+}
+
+/// Build a `PreflopSolver` with the exact same tree, equity table, and leaf
+/// nets as `PreflopSolver::new`, but with both `IcmTables` and `LeafPayouts`
+/// replaced by the unaccelerated `fc474f496` payout calculations.
+fn build_unaccelerated_solver(
+    c: PreflopConfig,
+    eq: Arc<EquityTable>,
+    custom_pnet: Option<Arc<crate::preflop::leaf_icm::PayoutNet>>,
+) -> PreflopSolver {
+    let icm = c.icm.clone().expect("ICM config");
+    let shipped_pnet_name = c.leaf_net_icm.clone();
+    let mut c_no_icm = c.clone();
+    c_no_icm.icm = None;
+    c_no_icm.leaf_net_icm = None;
+    let mut s = PreflopSolver::new(c_no_icm, eq).unwrap();
+    s.cfg.icm = Some(icm.clone());
+    s.cfg.leaf_net_icm = shipped_pnet_name.clone();
+    let ref_icm = build_unaccelerated_icm_tables(&s, &icm);
+    s.icm = Some(Arc::new(ref_icm));
+    let pnet = custom_pnet.or_else(|| {
+        shipped_pnet_name
+            .as_deref()
+            .map(|name| crate::preflop::leaf_icm::PayoutNet::load_shipped(name).unwrap())
+    });
+    if let Some(net) = pnet {
+        install_unaccelerated_payout_net(&mut s, net);
+    }
+    s
+}
+
+/// Walk a sequence of action kinds (e.g. `["raise", "fold", ...]`) from the
+/// root and return the action-index path.
+fn path_by_kinds(s: &PreflopSolver, kinds: &[&str]) -> Vec<usize> {
+    let mut node = 0usize;
+    let mut path = Vec::with_capacity(kinds.len());
+    for &want in kinds {
+        let nd = &s.nodes[node];
+        assert_eq!(
+            nd.kind, KIND_ACTION,
+            "expected action node at path {path:?}"
+        );
+        let idx = nd
+            .actions
+            .iter()
+            .position(|a| a.kind == want)
+            .unwrap_or_else(|| {
+                panic!(
+                    "action kind {want:?} not found at node {node} (pos {}): {:?}",
+                    s.cfg.positions[nd.actor as usize],
+                    nd.actions.iter().map(|a| &a.kind).collect::<Vec<_>>()
+                )
+            });
+        path.push(idx);
+        node = s.child(node, idx);
+    }
+    path
+}
+
+/// Tolerance for comparing CFR action frequencies (and EVs in bb) against the
+/// unaccelerated `fc474f496` reference run.
+///
+/// Justification: the grouped/vectorized Malmuth–Harville DP matches the
+/// ungrouped `fc474f496` DP within `<= 1e-11 * scale` in `f64` (summation-order
+/// rounding only), which quantizes to identical `f32` terminal payoffs in
+/// `IcmTables` and `PayoutFlop` (observed diff `0.0` on x86_64) or at most
+/// 1 ULP (`~1.2e-7` relative) if a value straddles an `f32` midpoint under
+/// different CPU/FMA flags. Over 4–8 DCFR iterations, a 1-ULP payoff
+/// perturbation stays well within `1e-5`, whereas any algorithmic or cache-key
+/// defect shifts frequencies by `>= 1e-3`.
+const REFERENCE_CFR_FREQ_TOL: f64 = 1e-5;
+
+/// Compare action frequencies between an accelerated solver and an
+/// unaccelerated reference solver after identical CFR iterations across both
+/// named positions (aggregate + per-class) and every action node in the tree.
+fn assert_strategies_match_reference(
+    accel: &PreflopSolver,
+    reference: &PreflopSolver,
+    named_paths: &[(&str, Vec<usize>)],
+    freq_tol: f64,
+    label: &str,
+) {
+    assert_eq!(
+        accel.nodes.len(),
+        reference.nodes.len(),
+        "{label}: node count mismatch"
+    );
+    let mut max_tree_class_diff = 0.0f64;
+    let mut worst_tree_loc = String::new();
+    let mut checked_action_nodes = 0usize;
+    for (node, nd) in accel.nodes.iter().enumerate() {
+        if nd.kind != KIND_ACTION {
+            continue;
+        }
+        checked_action_nodes += 1;
+        let sa = accel.average_strategy(node);
+        let sr = reference.average_strategy(node);
+        assert_eq!(sa.len(), sr.len(), "{label}: node {node} strategy len");
+        for (idx, (&a, &b)) in sa.iter().zip(&sr).enumerate() {
+            let d = (a as f64 - b as f64).abs();
+            if d > max_tree_class_diff {
+                max_tree_class_diff = d;
+                let act = &nd.actions[idx / NUM_CLASSES].label;
+                let cls = idx % NUM_CLASSES;
+                worst_tree_loc = format!(
+                    "node={node} pos={} action={act} class={cls} ({a:.7} vs {b:.7})",
+                    accel.cfg.positions[nd.actor as usize]
+                );
+            }
+        }
+    }
+    assert!(checked_action_nodes > 0, "{label}: no action nodes checked");
+    assert!(
+        max_tree_class_diff <= freq_tol,
+        "{label}: max full-tree per-class freq diff {max_tree_class_diff:.3e} > {freq_tol:.3e} at {worst_tree_loc}"
+    );
+
+    for (pos_label, path) in named_paths {
+        let va = accel.node_view(path).unwrap();
+        let vr = reference.node_view(path).unwrap();
+        assert_eq!(va.actor_pos, vr.actor_pos, "{label}/{pos_label}: actor_pos");
+        assert_eq!(
+            va.actions.len(),
+            vr.actions.len(),
+            "{label}/{pos_label}: action count"
+        );
+        let mut max_agg_diff = 0.0f64;
+        for (a, b) in va.actions.iter().zip(&vr.actions) {
+            assert_eq!(a.label, b.label, "{label}/{pos_label}: action label");
+            let d = (a.freq as f64 - b.freq as f64).abs();
+            if d > max_agg_diff {
+                max_agg_diff = d;
+            }
+        }
+        let sa = va.strategy.as_ref().expect("action node strategy");
+        let sr = vr.strategy.as_ref().expect("action node strategy");
+        let max_pos_class_diff = sa
+            .iter()
+            .zip(sr)
+            .map(|(&a, &b)| (a as f64 - b as f64).abs())
+            .fold(0.0f64, f64::max);
+        let summary: Vec<String> = va
+            .actions
+            .iter()
+            .zip(&vr.actions)
+            .map(|(a, b)| format!("{}={:.6}/{:.6}", a.label, a.freq, b.freq))
+            .collect();
+        eprintln!(
+            "[{label} | {pos_label} ({})] actions=[{}] max_agg_diff={max_agg_diff:.3e} max_pos_class_diff={max_pos_class_diff:.3e}",
+            va.actor_pos.as_deref().unwrap_or("?"),
+            summary.join(", ")
+        );
+        assert!(
+            max_agg_diff <= freq_tol,
+            "{label}/{pos_label}: max aggregate freq diff {max_agg_diff:.3e} > {freq_tol:.3e}"
+        );
+        assert!(
+            max_pos_class_diff <= freq_tol,
+            "{label}/{pos_label}: max per-class freq diff {max_pos_class_diff:.3e} > {freq_tol:.3e}"
+        );
+    }
+    eprintln!(
+        "[{label}] full_tree action_nodes={checked_action_nodes} max_tree_class_diff={max_tree_class_diff:.3e} ({worst_tree_loc})"
+    );
+}
+
 /// Independent unaccelerated reference for `IcmTables` and `LeafPayouts`,
-/// computing every terminal's payoffs via `icm_after_hand_ordered` and every
-/// learned HU leaf's `PayoutFlop` via `PayoutNet::flop(&export_icm(...))`.
+/// computing every terminal's payoffs via `reference_icm_after_hand_ordered`
+/// (exact `fc474f496` Malmuth–Harville DP) and every learned HU leaf's
+/// `PayoutFlop` via `unaccelerated_flop_prices`.
 fn assert_matches_unaccelerated_reference(s: &PreflopSolver, label: &str) {
-    use crate::icm::icm_after_hand_ordered;
+    use crate::icm::{reference_icm_after_hand_ordered, reference_mh_groups};
     use crate::preflop::leafnet::pot_type_for_raises;
 
     let icm = s.cfg.icm.as_ref().expect("ICM config");
@@ -853,7 +1343,7 @@ fn assert_matches_unaccelerated_reference(s: &PreflopSolver, label: &str) {
         start.iter().sum::<f64>() + groups.iter().map(|g| g.stack * g.count as f64).sum::<f64>();
     let pool = icm.bounties.as_ref().map_or(0.0, Bounties::pool);
     let scale = chips / (prizes + pool);
-    let (mut start_eq, _) = malmuth_harville_groups(&start, &groups, &icm.payouts);
+    let (mut start_eq, _) = reference_mh_groups(&start, &groups, &icm.payouts);
     if pool > 0.0 {
         for (e, stack) in start_eq.iter_mut().zip(&start) {
             *e += pool * stack / chips;
@@ -873,7 +1363,7 @@ fn assert_matches_unaccelerated_reference(s: &PreflopSolver, label: &str) {
                 *x = 0.0;
             }
         }
-        let eq = icm_after_hand_ordered(
+        let eq = reference_icm_after_hand_ordered(
             &start,
             &fin,
             &groups,
@@ -977,8 +1467,8 @@ fn assert_matches_unaccelerated_reference(s: &PreflopSolver, label: &str) {
                     .iter()
                     .map(|&q| s.cfg.left(q, nd.invested[q]))
                     .fold(f64::MAX, f64::min);
-                let want = payout.net.flop(
-                    &post_icm,
+                let want = payout.net.flop_from_prices(
+                    unaccelerated_flop_prices(&post_icm, nd.pot, stack),
                     nd.pot,
                     stack,
                     pot_type_for_raises(nd.raises),
@@ -1075,17 +1565,42 @@ fn accelerated_preflop_icm_and_payout_net_match_reference_and_isolate_all_keys()
     s_eq.install_payout_net(Arc::clone(&pnet_a)).unwrap();
     assert_matches_unaccelerated_reference(&s_eq, "equal_cw_false");
 
-    // Repeated run must match cold run identically after CFR iterations.
-    let mut s_cw_repeat = PreflopSolver::new(c_cw, exact_table()).unwrap();
+    // Repeated run must match cold run identically after CFR iterations, AND
+    // both must match an independent unaccelerated reference CFR run (fc474f496
+    // payout calculation: ungrouped MH DP, no alive-multiset/flop dedup, no MhCache).
+    let mut s_cw_repeat = PreflopSolver::new(c_cw.clone(), exact_table()).unwrap();
     s_cw_repeat.install_payout_net(Arc::clone(&pnet_a)).unwrap();
+    let mut s_cw_ref = build_unaccelerated_solver(c_cw, exact_table(), Some(Arc::clone(&pnet_a)));
     for _ in 0..8 {
         s_cw.iterate();
         s_cw_repeat.iterate();
+        s_cw_ref.iterate();
     }
     assert_eq!(s_cw.arena_snapshot(), s_cw_repeat.arena_snapshot());
     let (_, evs1) = s_cw.gaps_and_evs();
     let (_, evs2) = s_cw_repeat.gaps_and_evs();
     assert_eq!(evs1, evs2);
+    let (_, evs_ref) = s_cw_ref.gaps_and_evs();
+    let max_ev_diff = evs1
+        .iter()
+        .zip(&evs_ref)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    eprintln!(
+        "[4max_cw_8iter] evs_accel={evs1:.6?} evs_ref={evs_ref:.6?} max_ev_diff={max_ev_diff:.3e}"
+    );
+    assert!(
+        max_ev_diff <= REFERENCE_CFR_FREQ_TOL,
+        "4max_cw_8iter: max EV diff {max_ev_diff:.3e} > {REFERENCE_CFR_FREQ_TOL:.3e} ({evs1:?} vs {evs_ref:?})"
+    );
+    let facing_3bet_4max = path_by_kinds(&s_cw, &["raise", "raise", "fold", "fold"]);
+    assert_strategies_match_reference(
+        &s_cw,
+        &s_cw_ref,
+        &[("first_in", vec![]), ("facing_3bet", facing_3bet_4max)],
+        REFERENCE_CFR_FREQ_TOL,
+        "4max_cw_8iter",
+    );
 
     // 2. One-chip variation (10000 vs 9999 chips at BB=100 => 99.85 vs 99.84 bb)
     let c_chip0 = base_equal(
@@ -1230,12 +1745,48 @@ fn eight_max_pko_facing_3bet_control_matches_reference() {
     }));
     let mut s1 = PreflopSolver::new(c.clone(), exact_table()).unwrap();
     assert_matches_unaccelerated_reference(&s1, "8max_facing_3bet_cold");
-    let mut s2 = PreflopSolver::new(c, exact_table()).unwrap();
+    let mut s2 = PreflopSolver::new(c.clone(), exact_table()).unwrap();
+    let mut s_ref = build_unaccelerated_solver(c, exact_table(), None);
     for _ in 0..4 {
         s1.iterate();
         s2.iterate();
+        s_ref.iterate();
     }
     assert_eq!(s1.arena_snapshot(), s2.arena_snapshot());
+    let facing_3bet_8max = path_by_kinds(
+        &s1,
+        &[
+            "raise", "fold", "fold", "fold", "fold", "raise", "fold", "fold",
+        ],
+    );
+    assert_strategies_match_reference(
+        &s1,
+        &s_ref,
+        &[
+            ("UTG_open", vec![]),
+            ("UTG_facing_BTN_3bet", facing_3bet_8max.clone()),
+        ],
+        REFERENCE_CFR_FREQ_TOL,
+        "8max_facing_3bet_4iter",
+    );
+    // Continue the same 8-max PKO tree to 8 iterations to also verify UTG
+    // frequencies against the unaccelerated fc474f496 reference after 8 iters.
+    for _ in 0..4 {
+        s1.iterate();
+        s2.iterate();
+        s_ref.iterate();
+    }
+    assert_eq!(s1.arena_snapshot(), s2.arena_snapshot());
+    assert_strategies_match_reference(
+        &s1,
+        &s_ref,
+        &[
+            ("UTG_open", vec![]),
+            ("UTG_facing_BTN_3bet", facing_3bet_8max),
+        ],
+        REFERENCE_CFR_FREQ_TOL,
+        "8max_utg_8iter",
+    );
 }
 
 fn read_proc_status_kb(field: &str) -> u64 {
