@@ -1043,6 +1043,11 @@ pub(crate) struct HeroBackup {
     pub(crate) sums: Vec<f32>,
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static MULTIWAY_SHARES_RNR_BOUNTY_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub struct PreflopSolver {
     pub cfg: PreflopConfig,
     pub eq: Arc<EquityTable>,
@@ -1428,10 +1433,24 @@ impl PreflopSolver {
         model: &multiway::CoupledDeck,
         opponents: &[Vec<f32>],
     ) -> [f64; NUM_CLASSES] {
+        #[cfg(test)]
+        if self.rnr_active().is_some() && self.cfg.has_bounties() {
+            MULTIWAY_SHARES_RNR_BOUNTY_HITS.with(|c| c.set(c.get() + 1));
+        }
         match (&self.three_way, opponents) {
             (Some(table), [a, b]) => table.shares(a, b),
             _ => model.equities(opponents),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_multiway_rnr_bounty_hits() {
+        MULTIWAY_SHARES_RNR_BOUNTY_HITS.with(|c| c.set(0));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn take_multiway_rnr_bounty_hits() -> u64 {
+        MULTIWAY_SHARES_RNR_BOUNTY_HITS.with(|c| c.replace(0))
     }
 
     /// Postflop acting order: seats with posts first (SB before BB by post

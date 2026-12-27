@@ -2846,3 +2846,375 @@ fn closing_focus_pruning_bit_exact_and_free_ancestor_safety() {
     assert_eq!(s_chk.action_values(&[]).unwrap(), av_root_foc);
     assert_eq!(s_chk.action_values(&[j0]).unwrap(), av_sb_foc);
 }
+
+/// Regression for RNR + ICM + non-zero PKO bounties + unequal stacks (side pots)
+/// on CoupledDeck (`multiway_shares`) with confirmed Metal vs CPU `f64` control
+/// in a 2-thread Rayon pool. Keeps the existing `bounties: None` test in
+/// `tests/preflop_rnr.rs` untouched.
+#[test]
+fn rnr_icm_bounty_side_pot_metal_vs_cpu_f64_control() {
+    use super::super::{archetypes, rnr::PfTrustReadout};
+
+    let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+        "positions": ["UTG", "BTN", "SB", "BB"],
+        "stack": 20.0,
+        "stacks": [20.0, 6.0, 14.0, 18.0],
+        "posts": [0.0, 0.0, 0.5, 1.0],
+        "ante": 0.0,
+        "limp": false,
+        "open_raises": [],
+        "raise_mults": [],
+        "max_raises": 1,
+        "add_allin": true,
+        "allin_threshold": 0.85,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "no_flop_no_drop": true,
+        "realization": "raw",
+        "icm": {
+            "payouts": [50.0, 30.0, 20.0],
+            "stack_off": 1.0,
+            "clockwise_bust_order": true,
+            "bounties": {
+                "start": 0.0,
+                "seats": [100.0, 200.0, 150.0, 300.0],
+                "elsewhere": 0.0,
+                "paid": 0.5
+            }
+        }
+    }))
+    .unwrap();
+    let eq = exact_eq();
+    let find_action = |s: &PreflopSolver, path: &[usize], kind: &str| -> usize {
+        s.node_view(path)
+            .unwrap()
+            .actions
+            .iter()
+            .position(|a| a.kind == kind)
+            .unwrap_or_else(|| panic!("missing action {kind} at {path:?}"))
+    };
+
+    let setup_rnr_solver = || -> (PreflopSolver, Vec<usize>) {
+        let mut s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+        s.prune = false;
+        assert_eq!(s.multiway_equity_model(), super::super::multiway::MODEL);
+        assert!(s.cfg.has_bounties());
+        assert!(
+            s.nodes.iter().any(|n| n.kind == KIND_POT_SHARE
+                && !n.side_pots.is_empty()
+                && n.live.count_ones() >= 3),
+            "tree must contain 3+ way side-pot showdown terminals"
+        );
+        let j0 = find_action(&s, &[], "jam");
+        let c1 = find_action(&s, &[j0], "call");
+        let c2 = find_action(&s, &[j0, c1], "call");
+        let closing_path = vec![j0, c1, c2];
+        assert!(s.is_closing_allin(&closing_path).unwrap());
+        let (target_node, _) = s.walk(&closing_path).unwrap();
+        let info = inspect_closing_allin(&s, target_node).unwrap();
+        assert_eq!(info.live_call, 4);
+        assert!(
+            !s.nodes[info.call_node].side_pots.is_empty(),
+            "closing 4-way call must produce side pots"
+        );
+        for _ in 0..40 {
+            assert!(s.try_iterate());
+        }
+        let mut profiles = vec![None; 4];
+        for (seat, name) in [(1usize, "Maniac"), (2usize, "Calling station")] {
+            let stats = archetypes()
+                .into_iter()
+                .find(|(n, _)| *n == name)
+                .unwrap()
+                .1;
+            profiles[seat] = Some(s.generate_profile(seat, &stats, name).unwrap().0);
+        }
+        s.set_table(vec![false; 4], profiles).unwrap();
+        for _ in 0..40 {
+            assert!(s.try_iterate());
+        }
+        s.set_hero(Some(3)).unwrap();
+        s.set_trust(Some(0.5)).unwrap();
+        s.set_closing_focus(Some((&closing_path, None))).unwrap();
+        (s, closing_path)
+    };
+
+    struct RunSnapshot {
+        closing_strat: Vec<f32>,
+        fi: usize,
+        ci: usize,
+        av_fold: Vec<Option<f32>>,
+        av_call: Vec<Option<f32>>,
+        diff_ci95: Vec<Option<f32>>,
+        gaps: Vec<f64>,
+        evs: Vec<f64>,
+        readout: PfTrustReadout,
+        mw_hits: u64,
+        metal_hits: u64,
+    }
+
+    let check_strategy_norm = |s: &PreflopSolver, label: &str| {
+        for (idx, nd) in s.nodes.iter().enumerate() {
+            if nd.kind != KIND_ACTION {
+                continue;
+            }
+            let na = nd.actions.len();
+            let strat = s.average_strategy(idx);
+            assert_eq!(strat.len(), na * NUM_CLASSES);
+            for h in 0..NUM_CLASSES {
+                let mut sum = 0.0f64;
+                for a in 0..na {
+                    let p = strat[a * NUM_CLASSES + h];
+                    assert!(
+                        p.is_finite() && (-1e-6..=1.0 + 1e-6).contains(&p),
+                        "{label}: node {idx} class {h} action {a} invalid prob {p}"
+                    );
+                    sum += p as f64;
+                }
+                assert!(
+                    (sum - 1.0).abs() < 1e-4,
+                    "{label}: node {idx} class {h} probs sum to {sum}"
+                );
+            }
+        }
+    };
+
+    let run_on_pool = |force_cpu: bool, label: &str| -> RunSnapshot {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap();
+        pool.broadcast(|_| {
+            PreflopSolver::reset_multiway_rnr_bounty_hits();
+            #[cfg(target_os = "macos")]
+            {
+                metal::set_force_unavailable(force_cpu);
+                metal::reset_run_done_hits();
+            }
+        });
+        let (mut s, closing_path) = setup_rnr_solver();
+        let snap = pool.install(|| {
+            for _ in 0..40 {
+                assert!(s.try_iterate(), "{label}: try_iterate failed");
+            }
+            let (gaps, evs) = s.gaps_and_evs();
+            let readout = s.trust_readout().unwrap();
+            let av = s.action_values(&closing_path).unwrap();
+            let v = s.node_view(&closing_path).unwrap();
+            let fi = v.actions.iter().position(|a| a.kind == "fold").unwrap();
+            let ci = v.actions.iter().position(|a| a.kind == "call").unwrap();
+            let (target_node, _) = s.walk(&closing_path).unwrap();
+            let diff_ci95 = s.closing_cache.lock().unwrap()[&target_node]
+                .diff_ci95
+                .to_vec();
+            check_strategy_norm(&s, label);
+            RunSnapshot {
+                closing_strat: v.strategy.unwrap(),
+                fi,
+                ci,
+                av_fold: (0..NUM_CLASSES).map(|h| av[fi * NUM_CLASSES + h]).collect(),
+                av_call: (0..NUM_CLASSES).map(|h| av[ci * NUM_CLASSES + h]).collect(),
+                diff_ci95,
+                gaps,
+                evs,
+                readout,
+                mw_hits: 0,
+                metal_hits: 0,
+            }
+        });
+        let mw_hits: u64 = pool
+            .broadcast(|_| PreflopSolver::take_multiway_rnr_bounty_hits())
+            .into_iter()
+            .sum();
+        #[cfg(target_os = "macos")]
+        let metal_hits: u64 = pool
+            .broadcast(|_| {
+                let h = metal::take_run_done_hits();
+                metal::set_force_unavailable(false);
+                h
+            })
+            .into_iter()
+            .sum();
+        #[cfg(not(target_os = "macos"))]
+        let metal_hits: u64 = {
+            let _ = force_cpu;
+            0
+        };
+        RunSnapshot {
+            mw_hits,
+            metal_hits,
+            ..snap
+        }
+    };
+
+    let check_snapshot_health = |snap: &RunSnapshot, label: &str| {
+        assert!(
+            snap.mw_hits > 0,
+            "{label}: multiway_shares was never called with active RNR and bounties"
+        );
+        assert!(
+            snap.gaps.iter().all(|g| g.is_finite()) && snap.evs.iter().all(|e| e.is_finite()),
+            "{label}: non-finite gaps/evs: {:?} {:?}",
+            snap.gaps,
+            snap.evs
+        );
+        assert!(
+            snap.readout.hero_ev_vs_read.is_finite()
+                && snap.readout.hero_ev_vs_mixture.is_finite()
+                && snap.readout.hero_ev_vs_adapting.is_finite(),
+            "{label}: non-finite readout: {:?}",
+            snap.readout
+        );
+        let lo = snap
+            .readout
+            .hero_ev_vs_read
+            .min(snap.readout.hero_ev_vs_adapting);
+        let hi = snap
+            .readout
+            .hero_ev_vs_read
+            .max(snap.readout.hero_ev_vs_adapting);
+        assert!(
+            snap.readout.hero_ev_vs_mixture > lo - 1e-3
+                && snap.readout.hero_ev_vs_mixture < hi + 1e-3,
+            "{label}: mixture outside [read, adapting]: {:?}",
+            snap.readout
+        );
+        for h in 0..NUM_CLASSES {
+            if let (Some(f), Some(c)) = (snap.av_fold[h], snap.av_call[h]) {
+                assert!(
+                    f.is_finite() && c.is_finite(),
+                    "{label}: class {h} non-finite EVs fold={f} call={c}"
+                );
+            }
+        }
+    };
+
+    // Always run the CPU f64 control path on a 2-thread Rayon pool.
+    let cpu = run_on_pool(true, "CPU_f64_control");
+    check_snapshot_health(&cpu, "CPU_f64_control");
+    assert_eq!(
+        cpu.metal_hits, 0,
+        "CPU f64 control must not invoke Metal kernels"
+    );
+    let cls_aa = class_index(12, 12, false);
+    let cls_72o = class_index(5, 0, false);
+    let aa_cpu_diff = cpu.av_call[cls_aa].unwrap() - cpu.av_fold[cls_aa].unwrap();
+    let o72_cpu_diff = cpu.av_call[cls_72o].unwrap() - cpu.av_fold[cls_72o].unwrap();
+    eprintln!(
+        "RNR_PKO CPU_f64: mw_hits={} metal_hits={} gaps={:?} evs={:?} readout={:?} AA_diff={aa_cpu_diff:+.4} 72o_diff={o72_cpu_diff:+.4}",
+        cpu.mw_hits, cpu.metal_hits, cpu.gaps, cpu.evs, cpu.readout
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(rc) = metal::init_error_code() {
+            assert_eq!(
+                rc, 2,
+                "Metal init failed with error code {rc} (expected 2 = no Metal device)"
+            );
+            eprintln!(
+                "RNR_PKO METAL_UNAVAILABLE (rc={rc}): only CPU fallback verified; GPU NOT tested"
+            );
+            return;
+        }
+        let gpu = run_on_pool(false, "Metal_GPU");
+        check_snapshot_health(&gpu, "Metal_GPU");
+        assert!(
+            gpu.metal_hits > 0,
+            "Metal GPU path was available but never executed during RNR PKO solve (mw_hits={})",
+            gpu.mw_hits
+        );
+        let aa_gpu_diff = gpu.av_call[cls_aa].unwrap() - gpu.av_fold[cls_aa].unwrap();
+        let o72_gpu_diff = gpu.av_call[cls_72o].unwrap() - gpu.av_fold[cls_72o].unwrap();
+        eprintln!(
+            "RNR_PKO METAL: mw_hits={} metal_hits={} gaps={:?} evs={:?} readout={:?} AA_diff={aa_gpu_diff:+.4} 72o_diff={o72_gpu_diff:+.4}",
+            gpu.mw_hits, gpu.metal_hits, gpu.gaps, gpu.evs, gpu.readout
+        );
+
+        // Compare per-class closing EVs, refined CI95, and leader action on every
+        // non-tie class (where CPU difference exceeds combined MC noise and margin > 0.05).
+        let (scale, _) =
+            icm_scale_and_start_equity(&[20.0, 6.0, 14.0, 18.0], cfg.icm.as_ref().unwrap());
+        let mut non_tie_checked = 0usize;
+        let mut max_ev_diff_bb = 0.0f64;
+        let mut max_z = 0.0f64;
+        for h in 0..NUM_CLASSES {
+            let (Some(cf), Some(cc), Some(gf), Some(gc)) = (
+                cpu.av_fold[h],
+                cpu.av_call[h],
+                gpu.av_fold[h],
+                gpu.av_call[h],
+            ) else {
+                continue;
+            };
+            let cpu_diff_bb = (cc - cf) as f64;
+            let gpu_diff_bb = (gc - gf) as f64;
+            let d_bb = (gpu_diff_bb - cpu_diff_bb).abs();
+            max_ev_diff_bb = max_ev_diff_bb.max(d_bb);
+            let cpu_ci_bb = cpu.diff_ci95[h].unwrap_or(0.0) as f64 * scale;
+            let gpu_ci_bb = gpu.diff_ci95[h].unwrap_or(0.0) as f64 * scale;
+            let comb_se_bb = ((cpu_ci_bb / 1.96).powi(2) + (gpu_ci_bb / 1.96).powi(2)).sqrt();
+            if comb_se_bb > 0.0 {
+                let z = d_bb / comb_se_bb;
+                max_z = max_z.max(z);
+                assert!(
+                    d_bb <= 4.5 * comb_se_bb + 1e-4,
+                    "class {h}: Metal vs CPU diff_ev {gpu_diff_bb:+.5} vs {cpu_diff_bb:+.5} bb (comb_se={comb_se_bb:.5}, z={z:.2})"
+                );
+            } else {
+                assert!(
+                    d_bb <= 1e-4,
+                    "class {h}: exact-batch Metal vs CPU diff_ev mismatch {gpu_diff_bb:+.6} vs {cpu_diff_bb:+.6} bb"
+                );
+            }
+            let p_cpu_call = cpu.closing_strat[cpu.ci * NUM_CLASSES + h];
+            let p_cpu_fold = cpu.closing_strat[cpu.fi * NUM_CLASSES + h];
+            let p_gpu_call = gpu.closing_strat[gpu.ci * NUM_CLASSES + h];
+            let p_gpu_fold = gpu.closing_strat[gpu.fi * NUM_CLASSES + h];
+            let cpu_margin = (p_cpu_call - p_cpu_fold).abs();
+            if cpu_margin > 0.05 && cpu_diff_bb.abs() > 4.5 * comb_se_bb + 1e-3 {
+                assert_eq!(
+                    p_cpu_call > p_cpu_fold,
+                    p_gpu_call > p_gpu_fold,
+                    "class {h}: leader action flipped (CPU call={p_cpu_call:.4} fold={p_cpu_fold:.4} diff={cpu_diff_bb:+.4}, Metal call={p_gpu_call:.4} fold={p_gpu_fold:.4} diff={gpu_diff_bb:+.4})"
+                );
+                non_tie_checked += 1;
+            }
+        }
+        assert!(
+            non_tie_checked > 0,
+            "must check at least one non-tie class leader at closing node"
+        );
+        // Justify global EV/readout tolerance (0.005 bb): only boundary classes on the
+        // focused 4-way closing node use different refinement budgets (64M Metal vs 1.28M CPU),
+        // and the closing branch has small root reach probability. Observed diffs:
+        // gaps ~1e-7 bb, evs ~6e-6 bb, readout ~2.3e-5 bb; 0.005 bb catches real drift
+        // without flapping on MC tail draws.
+        for seat in 0..4 {
+            assert!(
+                (gpu.gaps[seat] - cpu.gaps[seat]).abs() < 0.005,
+                "seat {seat} gap mismatch: metal={} cpu={}",
+                gpu.gaps[seat],
+                cpu.gaps[seat]
+            );
+            assert!(
+                (gpu.evs[seat] - cpu.evs[seat]).abs() < 0.005,
+                "seat {seat} ev mismatch: metal={} cpu={}",
+                gpu.evs[seat],
+                cpu.evs[seat]
+            );
+        }
+        assert!(
+            (gpu.readout.hero_ev_vs_read - cpu.readout.hero_ev_vs_read).abs() < 0.005
+                && (gpu.readout.hero_ev_vs_mixture - cpu.readout.hero_ev_vs_mixture).abs() < 0.005
+                && (gpu.readout.hero_ev_vs_adapting - cpu.readout.hero_ev_vs_adapting).abs()
+                    < 0.005,
+            "readout mismatch: metal={:?} cpu={:?}",
+            gpu.readout,
+            cpu.readout
+        );
+        eprintln!(
+            "RNR_PKO PARITY: non_tie_checked={non_tie_checked} max_ev_diff_bb={max_ev_diff_bb:.5} max_z={max_z:.2}"
+        );
+    }
+}

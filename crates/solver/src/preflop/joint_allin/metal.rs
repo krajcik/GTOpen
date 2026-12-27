@@ -57,8 +57,33 @@ fn engine() -> Option<&'static Mutex<()>> {
     engine_result().as_ref().ok()
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FORCE_UNAVAILABLE_ON_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static METAL_RUN_DONE_HITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn is_available() -> bool {
+    #[cfg(test)]
+    if FORCE_UNAVAILABLE_ON_THREAD.with(|f| f.get()) {
+        return false;
+    }
     engine().is_some()
+}
+
+#[cfg(test)]
+pub(super) fn set_force_unavailable(force: bool) {
+    FORCE_UNAVAILABLE_ON_THREAD.with(|f| f.set(force));
+}
+
+#[cfg(test)]
+pub(super) fn reset_run_done_hits() {
+    METAL_RUN_DONE_HITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn take_run_done_hits() -> u64 {
+    METAL_RUN_DONE_HITS.with(|c| c.replace(0))
 }
 
 #[cfg(test)]
@@ -474,6 +499,9 @@ impl PreparedMetalSpot {
         let nf = samples as f64;
         let sample_var = (tot_m2 / (nf - 1.0)).max(0.0);
         let diff_ci95 = 1.96 * (sample_var / nf).sqrt();
+
+        #[cfg(test)]
+        METAL_RUN_DONE_HITS.with(|c| c.set(c.get() + 1));
 
         MetalRunOutcome::Done(MetalBatchStats {
             samples,
