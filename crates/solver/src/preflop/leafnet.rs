@@ -256,22 +256,13 @@ impl LeafNet {
         Self::from_bytes(&bytes).map_err(|e| format!("{}: {e}", p.display()))
     }
 
-    /// A shipped net's file under cache/ (the server runs from the repo
-    /// root, tests from crates/solver).
-    fn shipped_path(file: &str) -> Option<std::path::PathBuf> {
-        let p1 = std::path::PathBuf::from(format!("cache/{file}"));
-        if p1.is_file() {
-            return Some(p1);
-        }
-        let p2 = std::path::PathBuf::from(format!("../../cache/{file}"));
-        if p2.is_file() {
-            return Some(p2);
-        }
-        None
-    }
-
     fn load_shipped(file: &str) -> Result<Self, String> {
         Self::load(format!("cache/{file}")).or_else(|_| Self::load(format!("../../cache/{file}")))
+    }
+
+    fn load_shipped_shared(file: &str) -> Result<std::sync::Arc<Self>, String> {
+        Self::load_path_shared(Path::new(&format!("cache/{file}")))
+            .or_else(|_| Self::load_path_shared(Path::new(&format!("../../cache/{file}"))))
     }
 
     /// `LEAF_NET`, else the first shipped net (v1) under cache/: the net of
@@ -339,24 +330,19 @@ impl LeafNet {
     /// full-file content digest `(len, sha256)`.
     pub(crate) fn load_named_shared(name: Option<&str>) -> Result<std::sync::Arc<Self>, String> {
         use super::leafnet_catalog::{research_net_path, shipped, SHIPPED};
-        use std::path::PathBuf;
 
-        let path = match name {
+        match name {
             None | Some("") | Some(SHIPPED) => {
                 if let Ok(p) = std::env::var("LEAF_NET") {
-                    PathBuf::from(p)
-                } else {
-                    Self::shipped_path("leaf_net_v1.bin")
-                        .unwrap_or_else(|| PathBuf::from("cache/leaf_net_v1.bin"))
+                    return Self::load_path_shared(Path::new(&p));
                 }
+                Self::load_shipped_shared("leaf_net_v1.bin")
             }
             Some(n) => match shipped(n) {
-                Some(net) => Self::shipped_path(net.file)
-                    .unwrap_or_else(|| PathBuf::from(format!("cache/{}", net.file))),
-                None => research_net_path(n)?,
+                Some(net) => Self::load_shipped_shared(net.file),
+                None => Self::load_path_shared(&research_net_path(n)?),
             },
-        };
-        Self::load_path_shared(&path)
+        }
     }
 
     /// The file bytes (tests). The header is written as it was read, so this is for nets that
@@ -1096,6 +1082,64 @@ mod tests {
         assert_eq!(
             net_b.residual(&xs[0]),
             LeafNet::from_bytes(&bytes_b).unwrap().residual(&xs[0])
+        );
+    }
+
+    #[test]
+    fn load_named_shared_falls_back_when_local_cache_is_corrupted() {
+        use std::sync::Arc;
+
+        const CHILD_ENV: &str = "GTOPEN_TEST_LEAFNET_FALLBACK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let xs = test_inputs(1);
+            let want_v1 = LeafNet::from_bytes(&tiny_net(31)).unwrap().residual(&xs[0]);
+            let want_v4 = LeafNet::from_bytes(&tiny_net(41)).unwrap().residual(&xs[0]);
+
+            let v1_a = LeafNet::load_named_shared(None).unwrap();
+            let v1_b = LeafNet::load_named_shared(Some("v1")).unwrap();
+            assert!(Arc::ptr_eq(&v1_a, &v1_b));
+            assert_eq!(v1_a.residual(&xs[0]), want_v1);
+
+            let v4_a = LeafNet::load_named_shared(Some("v4")).unwrap();
+            let v4_b = LeafNet::load_named_shared(Some("v4")).unwrap();
+            assert!(Arc::ptr_eq(&v4_a, &v4_b));
+            assert_eq!(v4_a.residual(&xs[0]), want_v4);
+
+            // When both local and fallback copies are corrupted, loading fails.
+            std::fs::write("../../cache/leaf_net_v4.bin", b"also broken").unwrap();
+            assert!(LeafNet::load_named_shared(Some("v4")).is_err());
+            return;
+        }
+
+        let root = std::env::temp_dir().join(format!(
+            "gtopen-leafnet-fallback-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("a").join("b");
+        std::fs::create_dir_all(work.join("cache")).unwrap();
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+
+        std::fs::write(work.join("cache/leaf_net_v1.bin"), b"corrupt local v1").unwrap();
+        std::fs::write(root.join("cache/leaf_net_v1.bin"), tiny_net(31)).unwrap();
+        std::fs::write(work.join("cache/leaf_net_v4.bin"), b"corrupt local v4").unwrap();
+        std::fs::write(root.join("cache/leaf_net_v4.bin"), tiny_net(41)).unwrap();
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("preflop::leafnet::tests::load_named_shared_falls_back_when_local_cache_is_corrupted")
+            .arg("--nocapture")
+            .current_dir(&work)
+            .env(CHILD_ENV, "1")
+            .env_remove("LEAF_NET")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            status.status.success(),
+            "child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
         );
     }
 }

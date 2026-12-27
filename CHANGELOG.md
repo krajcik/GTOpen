@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.7 - 2026-12-26
+
+- Preflop Lab: if a local copy of a leaf net or realization fit file in `cache/` is damaged or unreadable, loading now falls back to the fallback `cache/` copy instead of failing early.
+
 ## 1.71.6 - 2026-12-26
 
 - Preflop Lab: building large tournament and progressive knockout games (such as 8-max with a field and bounties) is much faster before the first iteration, with the same ICM payouts, frequencies and one-chip precision.

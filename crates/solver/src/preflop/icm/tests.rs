@@ -1238,16 +1238,96 @@ fn eight_max_pko_facing_3bet_control_matches_reference() {
     assert_eq!(s1.arena_snapshot(), s2.arena_snapshot());
 }
 
-fn read_vm_hwm_kb() -> u64 {
+fn read_proc_status_kb(field: &str) -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|s| {
             s.lines()
-                .find(|l| l.starts_with("VmHWM:"))
+                .find(|l| l.starts_with(field))
                 .and_then(|l| l.split_whitespace().nth(1))
                 .and_then(|v| v.parse().ok())
         })
         .unwrap_or(0)
+}
+
+fn read_vm_hwm_kb() -> u64 {
+    read_proc_status_kb("VmHWM:")
+}
+
+fn read_vm_rss_kb() -> u64 {
+    read_proc_status_kb("VmRSS:")
+}
+
+/// Force mimalloc to return freed pages across the main thread and rayon
+/// worker threads back to the OS before resetting `VmHWM`, without altering
+/// allocator settings during the timed builds themselves.
+fn purge_allocator() {
+    extern "C" {
+        fn mi_collect(force: bool);
+    }
+    rayon::broadcast(|_| unsafe { mi_collect(true) });
+    unsafe { mi_collect(true) };
+}
+
+/// Reset Linux per-process peak RSS (`VmHWM`) to the current `VmRSS` so a
+/// subsequent build reports its own peak instead of an earlier stage's peak.
+fn reset_vm_hwm() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::write("/proc/self/clear_refs", b"5\n")
+            .map_err(|e| format!("failed to reset VmHWM via /proc/self/clear_refs: {e}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn vm_hwm_reset_isolates_subsequent_peak_memory() {
+    const CHILD_ENV: &str = "GTOPEN_TEST_VM_HWM_RESET_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        purge_allocator();
+        reset_vm_hwm().unwrap();
+        let rss_base = read_vm_rss_kb();
+        let big = vec![1u8; 40 * 1024 * 1024];
+        std::hint::black_box(&big);
+        let hwm_big = read_vm_hwm_kb();
+        assert!(
+            hwm_big >= rss_base + 30 * 1024,
+            "expected VmHWM to reflect 40 MiB allocation: base={rss_base}KB hwm_big={hwm_big}KB"
+        );
+        drop(big);
+
+        purge_allocator();
+        reset_vm_hwm().unwrap();
+        let small = vec![2u8; 4 * 1024 * 1024];
+        std::hint::black_box(&small);
+        let hwm_small = read_vm_hwm_kb();
+        drop(small);
+        assert!(
+            hwm_small + 16 * 1024 < hwm_big,
+            "expected reset VmHWM for 4 MiB allocation ({hwm_small}KB) to stay well below prior 40 MiB peak ({hwm_big}KB)"
+        );
+        return;
+    }
+
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "preflop::icm::tests::vm_hwm_reset_isolates_subsequent_peak_memory",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "child VmHWM test failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 fn pko_8max_utg_cfg(stacks_chips: [u64; 8]) -> PreflopConfig {
@@ -1317,65 +1397,161 @@ fn pko_8max_facing_3bet_cfg(stacks_chips: [u64; 8]) -> PreflopConfig {
     c
 }
 
-fn run_pko_8max_benchmark(label: &str, c: PreflopConfig) {
+const PKO_BENCH_PHASE_ENV: &str = "GTOPEN_PKO_BENCH_PHASE";
+const PKO_BENCH_PREFIX: &str = "PKO_BENCH_RESULT|";
+
+fn spawn_pko_bench_phase(test_path: &str, phase: &str) -> Vec<String> {
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test_path, "--ignored", "--nocapture"])
+        .env(PKO_BENCH_PHASE_ENV, phase)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "benchmark phase {phase} failed for {test_path}:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let line = stdout
+        .lines()
+        .find(|l| l.starts_with(PKO_BENCH_PREFIX))
+        .unwrap_or_else(|| panic!("missing {PKO_BENCH_PREFIX} line for phase {phase}:\n{stdout}"));
+    line[PKO_BENCH_PREFIX.len()..]
+        .split('|')
+        .map(str::to_string)
+        .collect()
+}
+
+fn run_pko_8max_benchmark(test_path: &str, label: &str, c: PreflopConfig) {
     use std::time::Instant;
-    let eq = exact_table();
-    let icm = c.icm.clone().unwrap();
 
-    // 1. Direct cold/warm stage measurements on a tree built without ICM/payout net.
-    let mut c_tree = c.clone();
-    c_tree.icm = None;
-    c_tree.leaf_net_icm = None;
-    let t0 = Instant::now();
-    let mut s_stage = PreflopSolver::new(c_tree, Arc::clone(&eq)).unwrap();
-    let t_tree_only = t0.elapsed().as_secs_f64();
-    s_stage.cfg.icm = Some(icm.clone());
+    if let Ok(phase) = std::env::var(PKO_BENCH_PHASE_ENV) {
+        let eq = exact_table();
+        match phase.as_str() {
+            "full_cold" => {
+                // Fresh process: RealizationFit, LeafNet, PayoutNet, CoupledDeck,
+                // TieTable and MH caches are all cold, and no prior stages ran.
+                reset_vm_hwm().unwrap();
+                let rss_pre = read_vm_rss_kb();
+                let t0 = Instant::now();
+                let s_cold = PreflopSolver::new(c, Arc::clone(&eq)).unwrap();
+                let t_full_cold = t0.elapsed().as_secs_f64();
+                let hwm_cold = read_vm_hwm_kb();
+                let rss_post = read_vm_rss_kb();
+                let nodes = s_cold.nodes.len();
+                let leaves = s_cold
+                    .leaf_terminals()
+                    .map(|(n, _, _)| n.len())
+                    .unwrap_or(0);
+                let outcomes = s_cold.icm.as_ref().map(|t| t.outcomes()).unwrap_or(0);
+                drop(s_cold);
+                println!(
+                    "{PKO_BENCH_PREFIX}full_cold|{nodes}|{leaves}|{outcomes}|{t_full_cold:.6}|{rss_pre}|{rss_post}|{hwm_cold}"
+                );
+            }
+            "full_warm" => {
+                // Fresh process: warm all static caches with one build, drop it,
+                // purge deferred allocator pages and reset VmHWM to post-drop
+                // VmRSS, then measure the repeated build.
+                let s_warmup = PreflopSolver::new(c.clone(), Arc::clone(&eq)).unwrap();
+                drop(s_warmup);
+                purge_allocator();
+                reset_vm_hwm().unwrap();
+                let rss_pre = read_vm_rss_kb();
+                let t0 = Instant::now();
+                let s_warm = PreflopSolver::new(c, Arc::clone(&eq)).unwrap();
+                let t_full_warm = t0.elapsed().as_secs_f64();
+                let hwm_warm = read_vm_hwm_kb();
+                let rss_post = read_vm_rss_kb();
+                drop(s_warm);
+                println!(
+                    "{PKO_BENCH_PREFIX}full_warm|{t_full_warm:.6}|{rss_pre}|{rss_post}|{hwm_warm}"
+                );
+            }
+            "stages" => {
+                // Isolated process for stage-by-stage timing (never holding two
+                // IcmTables simultaneously, and timing PayoutNet::load_shipped
+                // together with install_payout_net).
+                let icm = c.icm.clone().unwrap();
+                let mut c_tree = c.clone();
+                c_tree.icm = None;
+                c_tree.leaf_net_icm = None;
+                let t0 = Instant::now();
+                let mut s_stage = PreflopSolver::new(c_tree, Arc::clone(&eq)).unwrap();
+                let t_tree_only = t0.elapsed().as_secs_f64();
+                s_stage.cfg.icm = Some(icm.clone());
 
-    crate::icm::clear_mh_cache();
-    let t0 = Instant::now();
-    let icm_cold_tbl = super::IcmTables::build(&s_stage, &icm);
-    let t_icm_cold = t0.elapsed().as_secs_f64();
-    let outcomes = icm_cold_tbl.outcomes();
-    s_stage.icm = Some(Arc::new(icm_cold_tbl));
+                let t0 = Instant::now();
+                let icm_cold_tbl = super::IcmTables::build(&s_stage, &icm);
+                let t_icm_cold = t0.elapsed().as_secs_f64();
+                s_stage.icm = Some(Arc::new(icm_cold_tbl));
 
-    let pnet = crate::preflop::leaf_icm::PayoutNet::load_shipped("v1").unwrap();
-    let t0 = Instant::now();
-    s_stage.install_payout_net(Arc::clone(&pnet)).unwrap();
-    let t_pnet_cold = t0.elapsed().as_secs_f64();
+                let t0 = Instant::now();
+                let pnet_cold = crate::preflop::leaf_icm::PayoutNet::load_shipped("v1").unwrap();
+                s_stage.install_payout_net(pnet_cold).unwrap();
+                let t_pnet_cold = t0.elapsed().as_secs_f64();
 
-    let t0 = Instant::now();
-    let icm_warm_tbl = super::IcmTables::build(&s_stage, &icm);
-    let t_icm_warm = t0.elapsed().as_secs_f64();
-    drop(icm_warm_tbl);
+                // Drop cold ICM and payout tables before measuring warm stages so
+                // duplicate tables never coexist in memory.
+                s_stage.icm = None;
+                if let Some(leaf) = s_stage.leaf.as_mut() {
+                    leaf.payout = None;
+                }
 
-    let t0 = Instant::now();
-    s_stage.install_payout_net(Arc::clone(&pnet)).unwrap();
-    let t_pnet_warm = t0.elapsed().as_secs_f64();
-    let nodes = s_stage.nodes.len();
-    let leaves = s_stage
-        .leaf_terminals()
-        .map(|(n, _, _)| n.len())
-        .unwrap_or(0);
-    drop(s_stage);
+                let t0 = Instant::now();
+                let icm_warm_tbl = super::IcmTables::build(&s_stage, &icm);
+                let t_icm_warm = t0.elapsed().as_secs_f64();
+                s_stage.icm = Some(Arc::new(icm_warm_tbl));
 
-    // 2. Full PreflopSolver::new cold (MH cache cleared) vs repeated (warm).
-    crate::icm::clear_mh_cache();
-    let t0 = Instant::now();
-    let s_cold = PreflopSolver::new(c.clone(), Arc::clone(&eq)).unwrap();
-    let t_full_cold = t0.elapsed().as_secs_f64();
-    let hwm_cold_kb = read_vm_hwm_kb();
-    drop(s_cold);
+                let t0 = Instant::now();
+                let pnet_warm = crate::preflop::leaf_icm::PayoutNet::load_shipped("v1").unwrap();
+                s_stage.install_payout_net(pnet_warm).unwrap();
+                let t_pnet_warm = t0.elapsed().as_secs_f64();
+                drop(s_stage);
 
-    let t0 = Instant::now();
-    let s_warm = PreflopSolver::new(c, Arc::clone(&eq)).unwrap();
-    let t_full_warm = t0.elapsed().as_secs_f64();
-    let hwm_warm_kb = read_vm_hwm_kb();
-    drop(s_warm);
+                println!(
+                    "{PKO_BENCH_PREFIX}stages|{t_tree_only:.6}|{t_icm_cold:.6}|{t_icm_warm:.6}|{t_pnet_cold:.6}|{t_pnet_warm:.6}"
+                );
+            }
+            other => panic!("unknown {PKO_BENCH_PHASE_ENV} value: {other}"),
+        }
+        return;
+    }
 
+    let cold = spawn_pko_bench_phase(test_path, "full_cold");
+    assert_eq!(cold[0], "full_cold");
+    let nodes: usize = cold[1].parse().unwrap();
+    let leaves: usize = cold[2].parse().unwrap();
+    let outcomes: usize = cold[3].parse().unwrap();
+    let t_full_cold: f64 = cold[4].parse().unwrap();
+    let rss_pre_cold_kb: u64 = cold[5].parse().unwrap();
+    let rss_post_cold_kb: u64 = cold[6].parse().unwrap();
+    let hwm_cold_kb: u64 = cold[7].parse().unwrap();
+
+    let warm = spawn_pko_bench_phase(test_path, "full_warm");
+    assert_eq!(warm[0], "full_warm");
+    let t_full_warm: f64 = warm[1].parse().unwrap();
+    let rss_pre_warm_kb: u64 = warm[2].parse().unwrap();
+    let rss_post_warm_kb: u64 = warm[3].parse().unwrap();
+    let hwm_warm_kb: u64 = warm[4].parse().unwrap();
+
+    let stages = spawn_pko_bench_phase(test_path, "stages");
+    assert_eq!(stages[0], "stages");
+    let t_tree_only: f64 = stages[1].parse().unwrap();
+    let t_icm_cold: f64 = stages[2].parse().unwrap();
+    let t_icm_warm: f64 = stages[3].parse().unwrap();
+    let t_pnet_cold: f64 = stages[4].parse().unwrap();
+    let t_pnet_warm: f64 = stages[5].parse().unwrap();
+
+    let to_mb = |kb: u64| kb as f64 / 1024.0;
     println!(
-        "[{label}] nodes={nodes} leaves={leaves} outcomes={outcomes} | tree_only={t_tree_only:.3}s | icm_cold={t_icm_cold:.3}s icm_warm={t_icm_warm:.3}s | payout_net_cold={t_pnet_cold:.3}s payout_net_warm={t_pnet_warm:.3}s | full_cold={t_full_cold:.3}s full_warm={t_full_warm:.3}s | VmHWM_cold={:.1}MB VmHWM_warm={:.1}MB",
-        hwm_cold_kb as f64 / 1024.0,
-        hwm_warm_kb as f64 / 1024.0
+        "[{label}] nodes={nodes} leaves={leaves} outcomes={outcomes} | tree_only={t_tree_only:.3}s | icm_cold={t_icm_cold:.3}s icm_warm={t_icm_warm:.3}s | payout_net_cold={t_pnet_cold:.3}s payout_net_warm={t_pnet_warm:.3}s | full_cold={t_full_cold:.3}s full_warm={t_full_warm:.3}s | VmHWM_cold={:.1}MB (rss {:.1}->{:.1}MB) VmHWM_warm={:.1}MB (rss {:.1}->{:.1}MB)",
+        to_mb(hwm_cold_kb),
+        to_mb(rss_pre_cold_kb),
+        to_mb(rss_post_cold_kb),
+        to_mb(hwm_warm_kb),
+        to_mb(rss_pre_warm_kb),
+        to_mb(rss_post_warm_kb),
     );
 }
 
@@ -1383,6 +1559,7 @@ fn run_pko_8max_benchmark(label: &str, c: PreflopConfig) {
 #[ignore = "explicit release benchmark for 8-max PKO UTG setup"]
 fn bench_8max_pko_utg_setup() {
     run_pko_8max_benchmark(
+        "preflop::icm::tests::bench_8max_pko_utg_setup",
         "UTG 8-max 50/100 ante 15 stack 10000",
         pko_8max_utg_cfg([10000; 8]),
     );
@@ -1392,6 +1569,7 @@ fn bench_8max_pko_utg_setup() {
 #[ignore = "explicit release benchmark for 8-max PKO facing-3bet setup"]
 fn bench_8max_pko_facing_3bet_setup() {
     run_pko_8max_benchmark(
+        "preflop::icm::tests::bench_8max_pko_facing_3bet_setup",
         "Facing-3bet 8-max 50/100 ante 15 stack 10000",
         pko_8max_facing_3bet_cfg([10000; 8]),
     );

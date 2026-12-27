@@ -853,28 +853,14 @@ impl RealizationFit {
             .or_else(|_| Self::load("../../cache/realization_fit.json"))
     }
 
-    /// Like [`Self::load_default`], cached by exact full-file content digest
-    /// `(len, sha256)` so repeated solver builds skip reparsing JSON while
-    /// same-size same-mtime replacements never serve stale weights.
-    pub(crate) fn load_default_shared() -> Result<Arc<RealizationFit>, String> {
-        use std::path::PathBuf;
+    pub(crate) fn load_path_shared(path: &std::path::Path) -> Result<Arc<RealizationFit>, String> {
         use std::sync::{Mutex, OnceLock};
 
         type CacheEntry = ((u64, [u8; 32]), Arc<RealizationFit>);
         static CACHE: OnceLock<Mutex<Vec<CacheEntry>>> = OnceLock::new();
 
-        let path = if let Ok(p) = std::env::var("REALIZATION_FIT") {
-            PathBuf::from(p)
-        } else {
-            let p1 = PathBuf::from("cache/realization_fit.json");
-            if p1.is_file() {
-                p1
-            } else {
-                PathBuf::from("../../cache/realization_fit.json")
-            }
-        };
         let label = path.to_string_lossy();
-        let bytes = std::fs::read(&path).map_err(|e| format!("{label}: {e}"))?;
+        let bytes = std::fs::read(path).map_err(|e| format!("{label}: {e}"))?;
         let key = crate::datagen_mix::content_digest(&bytes);
         {
             let cache = CACHE.get_or_init(|| Mutex::new(Vec::new()));
@@ -897,6 +883,19 @@ impl RealizationFit {
             guard.push((key, Arc::clone(&loaded)));
         }
         Ok(loaded)
+    }
+
+    /// Like [`Self::load_default`], cached by exact full-file content digest
+    /// `(len, sha256)` so repeated solver builds skip reparsing JSON while
+    /// same-size same-mtime replacements never serve stale weights.
+    pub(crate) fn load_default_shared() -> Result<Arc<RealizationFit>, String> {
+        use std::path::Path;
+
+        if let Ok(p) = std::env::var("REALIZATION_FIT") {
+            return Self::load_path_shared(Path::new(&p));
+        }
+        Self::load_path_shared(Path::new("cache/realization_fit.json"))
+            .or_else(|_| Self::load_path_shared(Path::new("../../cache/realization_fit.json")))
     }
 
     fn spr_bucket(&self, spr: f64) -> usize {
@@ -5965,3 +5964,75 @@ mod removal_tests;
 mod splash_tests;
 #[cfg(test)]
 mod stacks_tests;
+
+#[cfg(test)]
+mod realization_fit_cache_tests {
+    use super::*;
+
+    fn sample_fit_json(c0: f64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "version": 5,
+            "spr_edges": [2.5, 5.0],
+            "class_base": vec![0.5; NUM_CLASSES],
+            "ctx": {
+                "c0": c0,
+                "pos": 0.1,
+                "spr0": -0.1,
+                "spr1": 0.0,
+                "spr2": 0.1,
+                "range_eq": 1.0,
+                "initiative": 0.2
+            },
+            "mult_clip": [0.8, 1.25],
+            "clip": [0.2, 2.5]
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn load_default_shared_falls_back_when_local_cache_is_corrupted() {
+        const CHILD_ENV: &str = "GTOPEN_TEST_FIT_FALLBACK_CHILD";
+        if std::env::var_os(CHILD_ENV).is_some() {
+            let fit_a = RealizationFit::load_default_shared().unwrap();
+            let fit_b = RealizationFit::load_default_shared().unwrap();
+            assert!(Arc::ptr_eq(&fit_a, &fit_b));
+            assert!((fit_a.c0 - 0.77).abs() < 1e-6);
+
+            // When both local and fallback copies are corrupted, loading fails.
+            std::fs::write("../../cache/realization_fit.json", b"{broken fallback").unwrap();
+            assert!(RealizationFit::load_default_shared().is_err());
+            return;
+        }
+
+        let root =
+            std::env::temp_dir().join(format!("gtopen-fit-fallback-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let work = root.join("a").join("b");
+        std::fs::create_dir_all(work.join("cache")).unwrap();
+        std::fs::create_dir_all(root.join("cache")).unwrap();
+
+        std::fs::write(work.join("cache/realization_fit.json"), b"{corrupt local").unwrap();
+        std::fs::write(
+            root.join("cache/realization_fit.json"),
+            sample_fit_json(0.77),
+        )
+        .unwrap();
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("preflop::realization_fit_cache_tests::load_default_shared_falls_back_when_local_cache_is_corrupted")
+            .arg("--nocapture")
+            .current_dir(&work)
+            .env(CHILD_ENV, "1")
+            .env_remove("REALIZATION_FIT")
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(
+            status.status.success(),
+            "child test failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&status.stdout),
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+}

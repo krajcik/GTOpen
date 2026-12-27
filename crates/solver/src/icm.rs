@@ -787,13 +787,6 @@ fn mh_cache() -> &'static Mutex<MhCache> {
     CACHE.get_or_init(|| Mutex::new(MhCache::new()))
 }
 
-#[cfg(test)]
-pub(crate) fn clear_mh_cache() {
-    let mut cache = mh_cache().lock().unwrap_or_else(|e| e.into_inner());
-    cache.buckets.clear();
-    cache.total_entries = 0;
-}
-
 /// Evaluate a batch of sorted alive-stack slices against `(groups, payouts)`,
 /// reusing exact cached results from earlier calls on the same tournament
 /// field/payouts without holding the cache lock during parallel DP work.
