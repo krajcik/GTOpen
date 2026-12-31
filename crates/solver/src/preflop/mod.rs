@@ -3225,6 +3225,8 @@ impl PreflopSolver {
                     vals.push(vec![0f32; NUM_CLASSES]);
                     continue;
                 }
+                keys.norm_key[scaled] = saved_nk;
+                keys.depth[scaled] = saved_depth;
                 keys.set_child(scaled, child, next_depth, uniform_pos && any_pos);
                 match self.traverse_inner(
                     child,
@@ -6150,6 +6152,8 @@ impl PreflopSolver {
                     reaches[actor][h] = v;
                     any_pos |= v > 0.0;
                 }
+                keys.norm_key[actor] = saved_nk;
+                keys.depth[actor] = saved_depth;
                 keys.set_child(actor, child, next_depth, uniform_pos && any_pos);
                 match self.traverse_checkpoint_inner(
                     child,
@@ -6399,5 +6403,384 @@ mod realization_fit_cache_tests {
             String::from_utf8_lossy(&status.stdout),
             String::from_utf8_lossy(&status.stderr)
         );
+    }
+}
+
+#[cfg(test)]
+mod sequential_norm_key_tests {
+    use super::*;
+
+    fn f32_bits(slice: &[f32]) -> Vec<u32> {
+        slice.iter().map(|x| x.to_bits()).collect()
+    }
+
+    fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn sequential_traversals_isolate_sibling_norm_keys_for_uniform_action() {
+        let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+            "positions": ["BTN", "SB", "BB"],
+            "posts": [0.0, 0.5, 1.0],
+            "stack": 6.0,
+            "limp": true,
+            "open_raises": [2.0],
+            "raise_mults": [],
+            "max_raises": 1,
+            "add_allin": true,
+            "allin_threshold": 0.85,
+            "rake_pct": 5.0,
+            "rake_cap": 1.0,
+            "card_removal": true,
+            "realization": "raw"
+        }))
+        .unwrap();
+        let mut s = PreflopSolver::new(cfg, Arc::new(EquityTable::build(256))).unwrap();
+
+        // BTN limps (1), SB limps (1) -> BB faces 3 actions: Check, Raise 2, All-in 6.
+        let (node, _) = s.walk(&[1, 1]).unwrap();
+        let (actor, na, child_start) = {
+            let nd = &s.nodes[node];
+            (nd.actor as usize, nd.actions.len(), nd.child_start as usize)
+        };
+        assert_eq!(actor, 2);
+        assert_eq!(na, 3);
+        let c_check = s.children[child_start];
+        let c_raise = s.children[child_start + 1];
+        let c_jam = s.children[child_start + 2];
+        assert_eq!(s.nodes[c_check as usize].kind, KIND_POT_SHARE);
+        assert_eq!(s.nodes[c_check as usize].live.count_ones(), 3);
+
+        // Evaluate from BTN's perspective so BB's reach distribution drives showdown equity
+        // and card removal at every 3-way terminal.
+        let p = 0usize;
+        let mut base_reaches = s.root_reaches();
+        for (h, weight) in base_reaches[actor].iter_mut().enumerate() {
+            *weight *= 0.5 + 0.125 * (h % 5) as f32;
+        }
+        let parent_sum: f32 = base_reaches[actor].iter().sum();
+        let expected_parent_norm: [f32; NUM_CLASSES] =
+            std::array::from_fn(|h| base_reaches[actor][h] / parent_sum);
+
+        // One action has constant frequency 0.5 across all classes; the other two split
+        // the remaining 0.5 differently by hand class.
+        let sig_uniform = [0.5f32; NUM_CLASSES];
+        let mut sig_non_unif_a = [0.0f32; NUM_CLASSES];
+        let mut sig_non_unif_b = [0.0f32; NUM_CLASSES];
+        for h in 0..NUM_CLASSES {
+            if h < 84 {
+                sig_non_unif_a[h] = 0.4375;
+                sig_non_unif_b[h] = 0.0625;
+            } else {
+                sig_non_unif_a[h] = 0.0625;
+                sig_non_unif_b[h] = 0.4375;
+            }
+            assert_eq!(sig_uniform[h] + sig_non_unif_a[h] + sig_non_unif_b[h], 1.0);
+        }
+        assert!(is_uniform_pow2_positive(&sig_uniform));
+        assert!(!is_uniform_pow2_positive(&sig_non_unif_a));
+        assert!(!is_uniform_pow2_positive(&sig_non_unif_b));
+
+        let build_sigma = |sigs: &[&[f32; NUM_CLASSES]; 3]| -> Vec<f32> {
+            let mut out = Vec::with_capacity(3 * NUM_CLASSES);
+            for sig in sigs {
+                out.extend_from_slice(*sig);
+            }
+            out
+        };
+
+        // Uncached reference for the uniform action and for the full 3-action node.
+        let mut ref_uniform = vec![0.0f32; NUM_CLASSES];
+        {
+            let mut r = base_reaches.clone();
+            for weight in &mut r[actor] {
+                *weight *= 0.5;
+            }
+            s.terminal_value(c_check as usize, p, &r, &mut ref_uniform);
+        }
+        s.children[child_start..child_start + 3].copy_from_slice(&[c_check, c_raise, c_jam]);
+        s.point_locks.insert(
+            node as u32,
+            build_sigma(&[&sig_uniform, &sig_non_unif_a, &sig_non_unif_b]),
+        );
+        let ref_node = {
+            let mut r = base_reaches.clone();
+            s.traverse_uncached_ref(node, p, &mut r)
+        };
+
+        struct SiblingOrder<'a> {
+            label: &'static str,
+            children: [u32; 3],
+            sigs: [&'a [f32; NUM_CLASSES]; 3],
+            uniform_idx: usize,
+        }
+
+        // Sibling orders: uniform first, uniform after one non-uniform sibling,
+        // and uniform last after both non-uniform siblings.
+        let orders = [
+            SiblingOrder {
+                label: "uniform_first",
+                children: [c_check, c_raise, c_jam],
+                sigs: [&sig_uniform, &sig_non_unif_a, &sig_non_unif_b],
+                uniform_idx: 0,
+            },
+            SiblingOrder {
+                label: "non_uniform_before_uniform_middle",
+                children: [c_raise, c_check, c_jam],
+                sigs: [&sig_non_unif_a, &sig_uniform, &sig_non_unif_b],
+                uniform_idx: 1,
+            },
+            SiblingOrder {
+                label: "non_uniform_before_uniform_last",
+                children: [c_raise, c_jam, c_check],
+                sigs: [&sig_non_unif_a, &sig_non_unif_b, &sig_uniform],
+                uniform_idx: 2,
+            },
+        ];
+
+        let skipped = [false; 3];
+        let child_needs = [CheckpointNeeds {
+            br: true,
+            avg: true,
+        }; 3];
+
+        // Parallel baseline (depth = 0 < PAR_DEPTH) on non-uniform-first order.
+        s.children[child_start..child_start + 3].copy_from_slice(&orders[2].children);
+        let sigma_last = build_sigma(&orders[2].sigs);
+        s.point_locks.insert(node as u32, sigma_last.clone());
+
+        let par_seq_uniform = {
+            let mut r = base_reaches.clone();
+            let mut keys = multiway::ReachKeys::new_pass(s.n);
+            keys.depth[actor] = 2;
+            let vals = s
+                .traverse_children(
+                    child_start,
+                    na,
+                    actor,
+                    p,
+                    &mut r,
+                    &mut keys,
+                    &sigma_last,
+                    &skipped,
+                    1,
+                    0,
+                    false,
+                    false,
+                )
+                .unwrap();
+            vals[2].clone()
+        };
+        let par_ckpt_uniform = {
+            let mut r = base_reaches.clone();
+            let mut keys = multiway::ReachKeys::new_pass(s.n);
+            keys.depth[actor] = 2;
+            let vals = s
+                .traverse_checkpoint_children(
+                    child_start,
+                    na,
+                    actor,
+                    p,
+                    &mut r,
+                    &mut keys,
+                    &sigma_last,
+                    &child_needs,
+                    2,
+                    0,
+                    false,
+                )
+                .unwrap();
+            (vals[2].br.clone().unwrap(), vals[2].avg.clone().unwrap())
+        };
+
+        let mut baseline_seq_uniform: Option<Vec<f32>> = None;
+        let mut baseline_ckpt_uniform: Option<(Vec<f32>, Vec<f32>)> = None;
+
+        for order in orders {
+            let SiblingOrder {
+                label,
+                children: children_order,
+                sigs: sig_order,
+                uniform_idx,
+            } = order;
+            s.children[child_start..child_start + 3].copy_from_slice(&children_order);
+            let sigma = build_sigma(&sig_order);
+            s.point_locks.insert(node as u32, sigma.clone());
+
+            // 1) Sequential traversal (depth = PAR_DEPTH)
+            let mut r = base_reaches.clone();
+            let mut keys = multiway::ReachKeys::new_pass(s.n);
+            keys.depth[actor] = 2;
+            let parent_rk = keys.reach_key[actor];
+            let parent_nk = keys.norm_key[actor];
+            let parent_depth = keys.depth[actor];
+
+            let seq_vals = s
+                .traverse_children(
+                    child_start,
+                    na,
+                    actor,
+                    p,
+                    &mut r,
+                    &mut keys,
+                    &sigma,
+                    &skipped,
+                    1,
+                    PAR_DEPTH,
+                    false,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(keys.reach_key[actor], parent_rk);
+            assert_eq!(keys.norm_key[actor], parent_nk);
+            assert_eq!(keys.depth[actor], parent_depth);
+            if uniform_idx == 2 {
+                let cached_norm = multiway::with_traverse_scratch(|sc| *sc.norm_dist(actor));
+                assert_eq!(
+                    f32_bits(&cached_norm),
+                    f32_bits(&expected_parent_norm),
+                    "sequential traverse_children ({label}) must cache parent norm for uniform action"
+                );
+            }
+            let seq_u = &seq_vals[uniform_idx];
+            assert_eq!(
+                f32_bits(seq_u),
+                f32_bits(&par_seq_uniform),
+                "sequential traverse_children ({label}) must match parallel branch"
+            );
+            if let Some(base) = &baseline_seq_uniform {
+                assert_eq!(
+                    f32_bits(seq_u),
+                    f32_bits(base),
+                    "sequential traverse_children ({label}) must be sibling-order independent"
+                );
+            } else {
+                baseline_seq_uniform = Some(seq_u.clone());
+            }
+            let diff_seq_u = max_abs_diff(seq_u, &ref_uniform);
+            assert!(
+                diff_seq_u <= 1e-4,
+                "sequential traverse_children ({label}) uniform action diff {diff_seq_u:.3e} vs uncached ref"
+            );
+
+            let seq_node = {
+                let mut r_node = base_reaches.clone();
+                let mut k_node = multiway::ReachKeys::new_pass(s.n);
+                k_node.depth[actor] = 2;
+                s.traverse_inner(
+                    node,
+                    p,
+                    &mut r_node,
+                    &mut k_node,
+                    1,
+                    PAR_DEPTH,
+                    false,
+                    false,
+                )
+                .unwrap()
+            };
+            let diff_seq_node = max_abs_diff(&seq_node, &ref_node);
+            assert!(
+                diff_seq_node <= 1e-4,
+                "sequential traverse_inner ({label}) node diff {diff_seq_node:.3e} vs uncached ref"
+            );
+
+            // 2) Sequential checkpoint traversal (depth = PAR_DEPTH)
+            let mut r_ck = base_reaches.clone();
+            let mut k_ck = multiway::ReachKeys::new_pass(s.n);
+            k_ck.depth[actor] = 2;
+            let parent_rk_ck = k_ck.reach_key[actor];
+            let parent_nk_ck = k_ck.norm_key[actor];
+            let parent_depth_ck = k_ck.depth[actor];
+
+            let ckpt_vals = s
+                .traverse_checkpoint_children(
+                    child_start,
+                    na,
+                    actor,
+                    p,
+                    &mut r_ck,
+                    &mut k_ck,
+                    &sigma,
+                    &child_needs,
+                    2,
+                    PAR_DEPTH,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(k_ck.reach_key[actor], parent_rk_ck);
+            assert_eq!(k_ck.norm_key[actor], parent_nk_ck);
+            assert_eq!(k_ck.depth[actor], parent_depth_ck);
+            if uniform_idx == 2 {
+                let cached_norm = multiway::with_traverse_scratch(|sc| *sc.norm_dist(actor));
+                assert_eq!(
+                    f32_bits(&cached_norm),
+                    f32_bits(&expected_parent_norm),
+                    "sequential traverse_checkpoint_children ({label}) must cache parent norm for uniform action"
+                );
+            }
+            let ckpt_u_br = ckpt_vals[uniform_idx].br.as_ref().unwrap();
+            let ckpt_u_avg = ckpt_vals[uniform_idx].avg.as_ref().unwrap();
+            assert_eq!(
+                f32_bits(ckpt_u_br),
+                f32_bits(&par_ckpt_uniform.0),
+                "sequential checkpoint BR ({label}) must match parallel branch"
+            );
+            assert_eq!(
+                f32_bits(ckpt_u_avg),
+                f32_bits(&par_ckpt_uniform.1),
+                "sequential checkpoint AVG ({label}) must match parallel branch"
+            );
+            if let Some((base_br, base_avg)) = &baseline_ckpt_uniform {
+                assert_eq!(
+                    f32_bits(ckpt_u_br),
+                    f32_bits(base_br),
+                    "sequential checkpoint BR ({label}) must be sibling-order independent"
+                );
+                assert_eq!(
+                    f32_bits(ckpt_u_avg),
+                    f32_bits(base_avg),
+                    "sequential checkpoint AVG ({label}) must be sibling-order independent"
+                );
+            } else {
+                baseline_ckpt_uniform = Some((ckpt_u_br.clone(), ckpt_u_avg.clone()));
+            }
+            let diff_ckpt_br = max_abs_diff(ckpt_u_br, &ref_uniform);
+            let diff_ckpt_avg = max_abs_diff(ckpt_u_avg, &ref_uniform);
+            assert!(
+                diff_ckpt_br <= 1e-4 && diff_ckpt_avg <= 1e-4,
+                "sequential checkpoint ({label}) uniform action diff br={diff_ckpt_br:.3e} avg={diff_ckpt_avg:.3e} vs uncached ref"
+            );
+
+            let ckpt_node = {
+                let mut r_node = base_reaches.clone();
+                let mut k_node = multiway::ReachKeys::new_pass(s.n);
+                k_node.depth[actor] = 2;
+                s.traverse_checkpoint_inner(
+                    node,
+                    p,
+                    &mut r_node,
+                    &mut k_node,
+                    2,
+                    CheckpointNeeds {
+                        br: true,
+                        avg: true,
+                    },
+                    PAR_DEPTH,
+                    false,
+                )
+                .unwrap()
+            };
+            let diff_ckpt_node = max_abs_diff(ckpt_node.avg.as_ref().unwrap(), &ref_node);
+            assert!(
+                diff_ckpt_node <= 1e-4,
+                "sequential traverse_checkpoint_inner ({label}) node AVG diff {diff_ckpt_node:.3e} vs uncached ref"
+            );
+        }
     }
 }
