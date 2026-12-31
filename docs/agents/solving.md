@@ -86,6 +86,75 @@ every warm start does, with an empty average and the clock at `WARM_CLOCK`.
   `tests/first_pass.rs` (card), those in `clusters.rs`; manual bench
   `tests/first_pass_bench.rs`.
 
+### Three-player menu and FirstPass benchmark (`Ks9d4c`, `Td9d6h`)
+
+Status: **blocked — no CUDA GPU on `dev-vm` (`cm-server`)**. The 8-run CUDA
+recalculation has not been executed and is not complete. Do not substitute CPU
+or Metal measurements for CUDA.
+
+Reproduction command (run on one free CUDA card, separate from fast checks):
+
+```bash
+FP_BENCH=mw FP_BOARDS3=Ks9d4c,Td9d6h FP_POT3=9:97 FP_MENUS3=lean3-v1,lean3-v1+p0f75 FP_PLANS=0,100:16:16 FP_TARGET=0.3 \
+  cargo test --release --features gpu --locked -p solver --test first_pass_bench -- --ignored --nocapture
+```
+
+Non-CUDA check of menu composition and result filtering (runs without a card):
+
+```bash
+cargo test --release --locked -p solver --test first_pass_bench comparison_eligibility
+```
+
+- **Revision:** branch `cm/gpucost-01` based on `e5097cff1` (record the exact
+  checked-out commit when the CUDA run executes).
+- **Card:** unavailable on `dev-vm` (`cm-server`: no `nvidia-smi`, no
+  `/dev/nvidia*`, no PCI GPU device).
+- **Parameters:** ranges `R0`–`R2` from `crates/solver/tests/first_pass_bench.rs`;
+  pot `9 BB`, stacks `97 BB`, rake `5%` capped at `3 BB`, `allin_threshold = 0.85`,
+  `add_allin = false`, `max_raises = 1`; flops `Ks9d4c` and `Td9d6h`; menus
+  `lean3-v1` (production `datagen3::menu_tree3`, unchanged) and `lean3-v1+p0f75`
+  (adds `75%` pot opening next to `33%` only for player 0 on the flop; all other
+  players, streets and tree settings unchanged); starts `today` (cold exact
+  traversal from scratch) and `100:16:16:20` (`MwFirstPass 100:16:16` with
+  `WARM_CLOCK = 20`, followed by exact traversal; standard CPU regret transfer
+  via `hand_over` is allowed). Measured after warm-up to `exploit_pct_pot <= 0.3`
+  on the real tree via `CheckPlan::postflop` (`MAX_ROUNDS = 3000`), including
+  GPU setup, first pass, regret transfer, iterations and checks. Runs with CPU
+  traversal, Metal or non-CUDA execution, missing GPU confirmation, unexecuted
+  requested FirstPass, or `exploit_pct_pot > 0.3` at `MAX_ROUNDS` are excluded.
+
+| Board | Menu | Start | Time (s) | Rounds | `exploit_pct_pot` | Executor / exclusion reason |
+| --- | --- | --- | ---: | ---: | ---: | --- |
+| `Ks9d4c` | `lean3-v1` | `today` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+| `Ks9d4c` | `lean3-v1` | `100:16:16:20` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+| `Ks9d4c` | `lean3-v1+p0f75` | `today` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+| `Ks9d4c` | `lean3-v1+p0f75` | `100:16:16:20` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+| `Td9d6h` | `lean3-v1` | `today` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+| `Td9d6h` | `lean3-v1` | `100:16:16:20` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+| `Td9d6h` | `lean3-v1+p0f75` | `today` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+| `Td9d6h` | `lean3-v1+p0f75` | `100:16:16:20` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+
+Pairwise time comparisons (second factor held fixed; no conclusions are drawn
+from incomplete pairs):
+
+- **Menu effect (`lean3-v1` vs `lean3-v1+p0f75`, fixed board and start):**
+  - `Ks9d4c`, `today`: incomplete (0/2 valid CUDA runs) — no conclusion.
+  - `Ks9d4c`, `100:16:16:20`: incomplete (0/2 valid CUDA runs) — no conclusion.
+  - `Td9d6h`, `today`: incomplete (0/2 valid CUDA runs) — no conclusion.
+  - `Td9d6h`, `100:16:16:20`: incomplete (0/2 valid CUDA runs) — no conclusion.
+- **FirstPass effect (`today` vs `100:16:16:20`, fixed board and menu):**
+  - `Ks9d4c`, `lean3-v1`: incomplete (0/2 valid CUDA runs) — no conclusion.
+  - `Ks9d4c`, `lean3-v1+p0f75`: incomplete (0/2 valid CUDA runs) — no conclusion.
+  - `Td9d6h`, `lean3-v1`: incomplete (0/2 valid CUDA runs) — no conclusion.
+  - `Td9d6h`, `lean3-v1+p0f75`: incomplete (0/2 valid CUDA runs) — no conclusion.
+
+Interpretation boundaries:
+- Reaching the same `exploit_pct_pot <= 0.3` on `lean3-v1` and `lean3-v1+p0f75`
+  does not imply equal strategies or EVs: they are different game trees.
+- Wall-clock time in `first_pass_bench` covers the postflop GPU solve path
+  (setup, optional FirstPass, regret transfer, exact rounds and `CheckPlan`
+  checks) and does not equal end-to-end `decide()` time.
+
 ## When a solve checks its accuracy
 
 When a solve checks its accuracy (`crates/solver/src/check_plan.rs`): a check
