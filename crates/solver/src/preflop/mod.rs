@@ -985,6 +985,22 @@ fn cold_vs_3bet_policy(vs_raise: &BucketPolicy, vs_3bet: &BucketPolicy) -> Bucke
     out
 }
 
+pub(crate) fn compute_subtree_actors(nodes: &[PNode], children: &[u32]) -> Vec<u32> {
+    let mut mask = vec![0u32; nodes.len()];
+    for u in (0..nodes.len()).rev() {
+        let nd = &nodes[u];
+        if nd.kind == KIND_ACTION {
+            let mut m = 1u32 << (nd.actor as u32);
+            let cs = nd.child_start as usize;
+            for a in 0..nd.actions.len() {
+                m |= mask[children[cs + a] as usize];
+            }
+            mask[u] = m;
+        }
+    }
+    mask
+}
+
 fn bucket_of(st: &BuildState) -> u8 {
     match (st.raises, st.limpers, st.callers) {
         (0, 0, _) => BUCKET_UNOPENED,
@@ -1024,6 +1040,16 @@ impl Arena {
 /// Fan subtrees across threads down to this depth; below it recursion is
 /// sequential (tasks get too small to be worth scheduling).
 const PAR_DEPTH: u32 = 7;
+
+/// True when every class takes the exact same positive power-of-two weight
+/// (`1.0`, `0.5`, `0.25`, ...): multiplying by a power of two shifts only the
+/// exponent bits, so the normalized distribution `r / sum(r)` is bit-identical
+/// to the parent's.
+#[inline]
+pub(super) fn is_uniform_pow2_positive(slice: &[f32]) -> bool {
+    let c0 = slice[0];
+    c0 >= 1e-20 && (c0.to_bits() & 0x007f_ffff) == 0 && slice.iter().all(|&x| x == c0)
+}
 /// Regret-based pruning (Brown & Sandholm lineage): zero-mass actions'
 /// subtrees are skipped. The traverser's own dead actions still get a full
 /// refresh pass every PRUNE_REFRESH iterations so they can revive (DCFR's
@@ -1124,6 +1150,8 @@ pub struct PreflopSolver {
     /// Strict ancestor `(node_idx, taken_action_idx)` chain from root `0` to
     /// `closing_focus.0`; used for off-path pruning ONLY when all strict ancestors are fixed.
     pub(crate) closing_focus_path: Vec<(usize, usize)>,
+    /// Bitmask of seats owning at least one `KIND_ACTION` node in each node's subtree.
+    pub(crate) subtree_actors: Vec<u32>,
 }
 
 /// The balanced model's pairwise shares for every class pair: the
@@ -1350,11 +1378,13 @@ impl PreflopSolver {
             closing_cache: Default::default(),
             closing_focus: None,
             closing_focus_path: Vec::new(),
+            subtree_actors: Vec::new(),
         };
         let init = root_state(&s.cfg, n);
         // limits sampled once — reading /proc/meminfo per action node costs
         // seconds on large builds
         s.build(init, lim_n, lim_mb)?;
+        s.subtree_actors = compute_subtree_actors(&s.nodes, &s.children);
         if let Some(icm) = s.cfg.icm.clone() {
             s.icm = Some(Arc::new(icm::IcmTables::build(&s, &icm)));
         }
@@ -1441,6 +1471,22 @@ impl PreflopSolver {
             (Some(table), [a, b]) => table.shares(a, b),
             _ => model.equities(opponents),
         }
+    }
+
+    /// Cached multiway showdown shares used inside tree traversals.
+    pub(super) fn multiway_shares_cached(
+        &self,
+        scratch: &mut multiway::TraverseScratch,
+        opp_seats: &[usize],
+        reaches: &[Vec<f32>],
+        keys: &multiway::ReachKeys,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(test)]
+        if self.rnr_active().is_some() && self.cfg.has_bounties() {
+            MULTIWAY_SHARES_RNR_BOUNTY_HITS.with(|c| c.set(c.get() + 1));
+        }
+        let packed = multiway::PackedDeck::shared();
+        scratch.multiway_equities(&packed, opp_seats, reaches, keys)
     }
 
     #[cfg(test)]
@@ -2608,6 +2654,98 @@ impl PreflopSolver {
         self.plain_terminal_value(node, p, reaches, out);
     }
 
+    pub(super) fn chip_terminal_value_with_prob(
+        &self,
+        node: usize,
+        p: usize,
+        reaches: &[Vec<f32>],
+        plain: f64,
+        prob: &[f64; NUM_CLASSES],
+        out: &mut [f32],
+    ) {
+        if self.cfg.card_removal {
+            self.removal_terminal_value_with_prob(node, p, reaches, plain, prob, out);
+            return;
+        }
+        self.plain_terminal_value(node, p, reaches, out);
+    }
+
+    /// Cached terminal evaluation used during `traverse_inner`.
+    pub(super) fn terminal_value_cached(
+        &self,
+        node: usize,
+        p: usize,
+        reaches: &[Vec<f32>],
+        keys: &multiway::ReachKeys,
+        out: &mut [f32],
+    ) {
+        #[cfg(test)]
+        checkpoint_tests::observe_terminal();
+        multiway::with_traverse_scratch(|scratch| {
+            let mut prob = [1f64; NUM_CLASSES];
+            let plain = if self.cfg.card_removal {
+                scratch.reach_chances(p, reaches, keys, &mut prob)
+            } else {
+                let mut plain = 1f64;
+                for (q, reach) in reaches.iter().enumerate() {
+                    if q != p {
+                        plain *= scratch.reach_sum(q, reach, keys.reach_key[q]);
+                    }
+                }
+                prob.fill(plain);
+                plain
+            };
+            if plain.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
+                out.iter_mut().for_each(|v| *v = 0.0);
+                return;
+            }
+            if let Some(tables) = &self.icm {
+                self.icm_terminal_value_cached(
+                    tables, node, p, reaches, keys, plain, &prob, scratch, out,
+                );
+                return;
+            }
+            let nd = &self.nodes[node];
+            if nd.kind == KIND_POT_SHARE
+                && (nd.live & (1 << p)) != 0
+                && nd.live.count_ones() >= 3
+                && nd.side_pots.is_empty()
+                && self.multiway.is_some()
+                && self.three_way.is_none()
+            {
+                let mut opp = [0usize; 8];
+                let mut m = 0usize;
+                for (q, reach) in reaches.iter().enumerate() {
+                    if q != p && (nd.live & (1 << q)) != 0 {
+                        let (s, _) = scratch.ensure_norm(q, reach, keys);
+                        if s > 0.0 {
+                            opp[m] = q;
+                            m += 1;
+                        }
+                    }
+                }
+                let equities = self.multiway_shares_cached(scratch, &opp[..m], reaches, keys);
+                let pot_eff = nd.pot - self.rake_of(nd.pot);
+                let corr = self.leaf3_correction(node, p);
+                let inv_p = nd.invested[p];
+                if self.cfg.card_removal {
+                    for h in 0..NUM_CLASSES {
+                        let learned = corr.map_or(0.0, |c| nd.pot * c[h] as f64);
+                        let pv = (plain * (pot_eff * equities[h] + learned - inv_p)) as f32;
+                        out[h] = (pv as f64 / plain * prob[h]) as f32;
+                    }
+                } else {
+                    for h in 0..NUM_CLASSES {
+                        let learned = corr.map_or(0.0, |c| nd.pot * c[h] as f64);
+                        out[h] = (plain * (pot_eff * equities[h] + learned - inv_p)) as f32;
+                    }
+                }
+                return;
+            }
+            self.chip_terminal_value_with_prob(node, p, reaches, plain, &prob, out);
+        });
+    }
+
     /// The independent-class terminal value (no card removal).
     fn plain_terminal_value(&self, node: usize, p: usize, reaches: &[Vec<f32>], out: &mut [f32]) {
         let nd = &self.nodes[node];
@@ -2828,7 +2966,8 @@ impl PreflopSolver {
         mode: u8,
         depth: u32,
     ) -> Vec<f32> {
-        self.traverse_inner(node, p, reaches, mode, depth, true, false)
+        let mut keys = multiway::ReachKeys::new_pass(self.n);
+        self.traverse_inner(node, p, reaches, &mut keys, mode, depth, true, false)
             .unwrap_or_else(|| vec![0f32; NUM_CLASSES])
     }
 
@@ -2838,6 +2977,7 @@ impl PreflopSolver {
         node: usize,
         p: usize,
         reaches: &mut [Vec<f32>],
+        keys: &mut multiway::ReachKeys,
         mode: u8,
         depth: u32,
         ancestors_fixed: bool,
@@ -2846,7 +2986,7 @@ impl PreflopSolver {
         let kind = self.nodes[node].kind;
         if kind != KIND_ACTION {
             let mut out = vec![0f32; NUM_CLASSES];
-            self.terminal_value(node, p, reaches, &mut out);
+            self.terminal_value_cached(node, p, reaches, keys, &mut out);
             return Some(out);
         }
         // Stop check at the fan-out depths only (an atomic load per task,
@@ -2932,6 +3072,7 @@ impl PreflopSolver {
                     scaled,
                     p,
                     reaches,
+                    keys,
                     &sigma,
                     &skipped,
                     mode,
@@ -2947,6 +3088,7 @@ impl PreflopSolver {
                 scaled,
                 p,
                 reaches,
+                keys,
                 &sigma,
                 &skipped,
                 mode,
@@ -3014,6 +3156,7 @@ impl PreflopSolver {
         scaled: usize,
         p: usize,
         reaches: &mut [Vec<f32>],
+        keys: &mut multiway::ReachKeys,
         sigma: &[f32],
         skipped: &[bool],
         mode: u8,
@@ -3021,38 +3164,73 @@ impl PreflopSolver {
         next_fixed: bool,
         focus_prune: bool,
     ) -> Option<Vec<Vec<f32>>> {
+        let next_depth = (depth + 1) as u16;
         if depth < PAR_DEPTH && na > 1 {
             let base: &[Vec<f32>] = reaches;
+            let base_keys = *keys;
             (0..na)
                 .into_par_iter()
                 .map(|a| {
                     if skipped[a] {
                         return Some(vec![0f32; NUM_CLASSES]);
                     }
-                    let mut r: Vec<Vec<f32>> = base.to_vec();
-                    for h in 0..NUM_CLASSES {
-                        r[scaled][h] = base[scaled][h] * sigma[a * NUM_CLASSES + h];
-                    }
                     let child = self.children[child_start + a] as usize;
-                    self.traverse_inner(child, p, &mut r, mode, depth + 1, next_fixed, focus_prune)
+                    let sig = &sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES];
+                    let uniform_pos = is_uniform_pow2_positive(sig);
+                    let mut r: Vec<Vec<f32>> = base.to_vec();
+                    let mut any_pos = false;
+                    for h in 0..NUM_CLASSES {
+                        let v = base[scaled][h] * sig[h];
+                        r[scaled][h] = v;
+                        any_pos |= v > 0.0;
+                    }
+                    if !any_pos && scaled != p && (self.subtree_actors[child] & (1u32 << p)) == 0 {
+                        return Some(vec![0f32; NUM_CLASSES]);
+                    }
+                    let mut rk = base_keys;
+                    rk.set_child(scaled, child, next_depth, uniform_pos && any_pos);
+                    self.traverse_inner(
+                        child,
+                        p,
+                        &mut r,
+                        &mut rk,
+                        mode,
+                        depth + 1,
+                        next_fixed,
+                        focus_prune,
+                    )
                 })
                 .collect()
         } else {
             let saved = reaches[scaled].clone();
+            let saved_rk = keys.reach_key[scaled];
+            let saved_nk = keys.norm_key[scaled];
+            let saved_depth = keys.depth[scaled];
             let mut vals = Vec::with_capacity(na);
             for a in 0..na {
                 if skipped[a] {
                     vals.push(vec![0f32; NUM_CLASSES]);
                     continue;
                 }
-                for h in 0..NUM_CLASSES {
-                    reaches[scaled][h] = saved[h] * sigma[a * NUM_CLASSES + h];
-                }
                 let child = self.children[child_start + a] as usize;
+                let sig = &sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES];
+                let uniform_pos = is_uniform_pow2_positive(sig);
+                let mut any_pos = false;
+                for h in 0..NUM_CLASSES {
+                    let v = saved[h] * sig[h];
+                    reaches[scaled][h] = v;
+                    any_pos |= v > 0.0;
+                }
+                if !any_pos && scaled != p && (self.subtree_actors[child] & (1u32 << p)) == 0 {
+                    vals.push(vec![0f32; NUM_CLASSES]);
+                    continue;
+                }
+                keys.set_child(scaled, child, next_depth, uniform_pos && any_pos);
                 match self.traverse_inner(
                     child,
                     p,
                     reaches,
+                    keys,
                     mode,
                     depth + 1,
                     next_fixed,
@@ -3061,11 +3239,17 @@ impl PreflopSolver {
                     Some(v) => vals.push(v),
                     None => {
                         reaches[scaled].copy_from_slice(&saved);
+                        keys.reach_key[scaled] = saved_rk;
+                        keys.norm_key[scaled] = saved_nk;
+                        keys.depth[scaled] = saved_depth;
                         return None;
                     }
                 }
             }
             reaches[scaled].copy_from_slice(&saved);
+            keys.reach_key[scaled] = saved_rk;
+            keys.norm_key[scaled] = saved_nk;
+            keys.depth[scaled] = saved_depth;
             Some(vals)
         }
     }
@@ -3095,6 +3279,131 @@ impl PreflopSolver {
         self.stop_flag
             .as_ref()
             .is_some_and(|f| f.load(Ordering::Relaxed))
+    }
+
+    /// Test-only uncached f64 reference DCFR iteration calling the original
+    /// `terminal_value` path (without `PackedDeck`, `TraverseScratch`, or
+    /// `subtree_actors` zero-reach skip) to verify strategy/EV agreement.
+    #[cfg(test)]
+    pub(crate) fn iterate_uncached_f64_reference(&mut self) {
+        self.pf_free = None;
+        for p in 0..self.n {
+            if self.seat_static(p) {
+                continue;
+            }
+            let mut reaches = self.root_reaches();
+            self.traverse_uncached_ref(0, p, &mut reaches);
+        }
+        self.iteration += 1;
+        let t = self.iteration as f64;
+        let pos = (t.powf(DCFR_ALPHA) / (t.powf(DCFR_ALPHA) + 1.0)) as f32;
+        let neg = 0.5f32;
+        let sd = ((t / (t + 1.0)).powf(DCFR_GAMMA)) as f32;
+        unsafe {
+            for r in self.regrets.slice_mut().iter_mut() {
+                *r *= if *r > 0.0 { pos } else { neg };
+            }
+            for s in self.strat_sum.slice_mut().iter_mut() {
+                *s *= sd;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn traverse_uncached_ref(&self, node: usize, p: usize, reaches: &mut [Vec<f32>]) -> Vec<f32> {
+        let kind = self.nodes[node].kind;
+        if kind != KIND_ACTION {
+            let mut out = vec![0f32; NUM_CLASSES];
+            self.terminal_value(node, p, reaches, &mut out);
+            return out;
+        }
+        let (actor, na, data_off, child_start) = {
+            let nd = &self.nodes[node];
+            (
+                nd.actor as usize,
+                nd.actions.len(),
+                nd.data_off,
+                nd.child_start as usize,
+            )
+        };
+        let forced = self.forced_sigma(node);
+        let frozen = self.seat_frozen[actor];
+        let mut sigma = vec![0f32; na * NUM_CLASSES];
+        match &forced {
+            Some(f) => sigma.copy_from_slice(f),
+            None if !frozen => self.current_strategy(node, &mut sigma),
+            _ => sigma.copy_from_slice(&self.average_strategy(node)),
+        }
+        let updates_here = forced.is_none() && !frozen;
+        let skip_zero = (self.prune || forced.is_some()) && na > 1;
+        let skipped: Vec<bool> = (0..na)
+            .map(|a| {
+                if !skip_zero {
+                    return false;
+                }
+                if actor == p
+                    && updates_here
+                    && (self.iteration < PRUNE_WARMUP
+                        || self.iteration.is_multiple_of(PRUNE_REFRESH))
+                {
+                    return false;
+                }
+                sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES]
+                    .iter()
+                    .all(|&x| x == 0.0)
+            })
+            .collect();
+        let scaled = if actor == p { p } else { actor };
+        let saved = reaches[scaled].clone();
+        let mut vals = Vec::with_capacity(na);
+        for a in 0..na {
+            if skipped[a] {
+                vals.push(vec![0f32; NUM_CLASSES]);
+                continue;
+            }
+            for h in 0..NUM_CLASSES {
+                reaches[scaled][h] = saved[h] * sigma[a * NUM_CLASSES + h];
+            }
+            let child = self.children[child_start + a] as usize;
+            vals.push(self.traverse_uncached_ref(child, p, reaches));
+        }
+        reaches[scaled].copy_from_slice(&saved);
+        if actor == p {
+            let mut out = vec![0f32; NUM_CLASSES];
+            for h in 0..NUM_CLASSES {
+                let mut v = 0f32;
+                for (a, va) in vals.iter().enumerate() {
+                    v += sigma[a * NUM_CLASSES + h] * va[h];
+                }
+                out[h] = v;
+            }
+            if updates_here {
+                unsafe {
+                    for (a, va) in vals.iter().enumerate() {
+                        if skipped[a] {
+                            continue;
+                        }
+                        for h in 0..NUM_CLASSES {
+                            self.regrets
+                                .add(data_off + a * NUM_CLASSES + h, va[h] - out[h]);
+                            self.strat_sum.add(
+                                data_off + a * NUM_CLASSES + h,
+                                reaches[p][h] * sigma[a * NUM_CLASSES + h],
+                            );
+                        }
+                    }
+                }
+            }
+            out
+        } else {
+            let mut out = vec![0f32; NUM_CLASSES];
+            for va in &vals {
+                for h in 0..NUM_CLASSES {
+                    out[h] += va[h];
+                }
+            }
+            out
+        }
     }
 
     pub fn iterate(&mut self) {
@@ -3178,8 +3487,9 @@ impl PreflopSolver {
                 return false;
             }
             let mut reaches = self.root_reaches();
+            let mut keys = multiway::ReachKeys::new_pass(self.n);
             if self
-                .traverse_inner(0, p, &mut reaches, 0, 0, true, focus_prune)
+                .traverse_inner(0, p, &mut reaches, &mut keys, 0, 0, true, focus_prune)
                 .is_none()
             {
                 return false;
@@ -5623,7 +5933,8 @@ impl PreflopSolver {
         needs: CheckpointNeeds,
         depth: u32,
     ) -> Option<CheckpointValues> {
-        self.traverse_checkpoint_inner(node, p, reaches, br_mode, needs, depth, true)
+        let mut keys = multiway::ReachKeys::new_pass(self.n);
+        self.traverse_checkpoint_inner(node, p, reaches, &mut keys, br_mode, needs, depth, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5632,6 +5943,7 @@ impl PreflopSolver {
         node: usize,
         p: usize,
         reaches: &mut [Vec<f32>],
+        keys: &mut multiway::ReachKeys,
         br_mode: u8,
         needs: CheckpointNeeds,
         depth: u32,
@@ -5648,7 +5960,7 @@ impl PreflopSolver {
         let nd = &self.nodes[node];
         if nd.kind != KIND_ACTION {
             let mut values = vec![0f32; NUM_CLASSES];
-            self.terminal_value(node, p, reaches, &mut values);
+            self.terminal_value_cached(node, p, reaches, keys, &mut values);
             return Some(match (needs.br, needs.avg) {
                 (true, true) => CheckpointValues {
                     br: Some(values.clone()),
@@ -5704,6 +6016,7 @@ impl PreflopSolver {
                     actor,
                     p,
                     reaches,
+                    keys,
                     &sigma,
                     &child_needs,
                     br_mode,
@@ -5718,6 +6031,7 @@ impl PreflopSolver {
                 actor,
                 p,
                 reaches,
+                keys,
                 &sigma,
                 &child_needs,
                 br_mode,
@@ -5773,14 +6087,17 @@ impl PreflopSolver {
         actor: usize,
         p: usize,
         reaches: &mut [Vec<f32>],
+        keys: &mut multiway::ReachKeys,
         sigma: &[f32],
         child_needs: &[CheckpointNeeds],
         br_mode: u8,
         depth: u32,
         next_fixed: bool,
     ) -> Option<Vec<CheckpointValues>> {
+        let next_depth = (depth + 1) as u16;
         if depth < PAR_DEPTH && na > 1 {
             let base: &[Vec<f32>] = reaches;
+            let base_keys = *keys;
             (0..na)
                 .into_par_iter()
                 .map(|a| {
@@ -5788,14 +6105,23 @@ impl PreflopSolver {
                     if !want.br && !want.avg {
                         return Some(CheckpointValues::default());
                     }
+                    let child = self.children[child_start + a] as usize;
+                    let sig = &sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES];
+                    let uniform_pos = is_uniform_pow2_positive(sig);
                     let mut r = base.to_vec();
+                    let mut any_pos = false;
                     for h in 0..NUM_CLASSES {
-                        r[actor][h] = base[actor][h] * sigma[a * NUM_CLASSES + h];
+                        let v = base[actor][h] * sig[h];
+                        r[actor][h] = v;
+                        any_pos |= v > 0.0;
                     }
+                    let mut rk = base_keys;
+                    rk.set_child(actor, child, next_depth, uniform_pos && any_pos);
                     self.traverse_checkpoint_inner(
-                        self.children[child_start + a] as usize,
+                        child,
                         p,
                         &mut r,
+                        &mut rk,
                         br_mode,
                         want,
                         depth + 1,
@@ -5805,6 +6131,9 @@ impl PreflopSolver {
                 .collect::<Option<Vec<_>>>()
         } else {
             let saved = reaches[actor].clone();
+            let saved_rk = keys.reach_key[actor];
+            let saved_nk = keys.norm_key[actor];
+            let saved_depth = keys.depth[actor];
             let mut vals = Vec::with_capacity(na);
             for a in 0..na {
                 let want = child_needs[a];
@@ -5812,13 +6141,21 @@ impl PreflopSolver {
                     vals.push(CheckpointValues::default());
                     continue;
                 }
+                let child = self.children[child_start + a] as usize;
+                let sig = &sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES];
+                let uniform_pos = is_uniform_pow2_positive(sig);
+                let mut any_pos = false;
                 for h in 0..NUM_CLASSES {
-                    reaches[actor][h] = saved[h] * sigma[a * NUM_CLASSES + h];
+                    let v = saved[h] * sig[h];
+                    reaches[actor][h] = v;
+                    any_pos |= v > 0.0;
                 }
+                keys.set_child(actor, child, next_depth, uniform_pos && any_pos);
                 match self.traverse_checkpoint_inner(
-                    self.children[child_start + a] as usize,
+                    child,
                     p,
                     reaches,
+                    keys,
                     br_mode,
                     want,
                     depth + 1,
@@ -5827,11 +6164,17 @@ impl PreflopSolver {
                     Some(v) => vals.push(v),
                     None => {
                         reaches[actor].copy_from_slice(&saved);
+                        keys.reach_key[actor] = saved_rk;
+                        keys.norm_key[actor] = saved_nk;
+                        keys.depth[actor] = saved_depth;
                         return None;
                     }
                 }
             }
             reaches[actor].copy_from_slice(&saved);
+            keys.reach_key[actor] = saved_rk;
+            keys.norm_key[actor] = saved_nk;
+            keys.depth[actor] = saved_depth;
             Some(vals)
         }
     }
@@ -5943,13 +6286,16 @@ impl PreflopSolver {
         }
         let na = nd.actions.len();
         let mut out = Vec::with_capacity(na * NUM_CLASSES);
+        let base_keys = multiway::ReachKeys::new_pass(self.n);
         for a in 0..na {
             let mut r = reaches.clone();
+            let mut keys = base_keys;
             let values = self
                 .traverse_checkpoint_inner(
                     self.child(node, a),
                     p,
                     &mut r,
+                    &mut keys,
                     br_mode,
                     CheckpointNeeds {
                         br: true,

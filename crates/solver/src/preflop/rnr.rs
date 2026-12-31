@@ -30,6 +30,7 @@ use serde::Serialize;
 
 use super::{
     equity::{class_prob, NUM_CLASSES},
+    multiway::ReachKeys,
     Arena, PreflopSolver, DCFR_ALPHA, DCFR_GAMMA, KIND_ACTION, PAR_DEPTH, PRUNE_REFRESH,
     PRUNE_WARMUP,
 };
@@ -317,6 +318,7 @@ impl PreflopSolver {
         node: usize,
         tp: usize,
         reaches: &mut [Vec<f32>],
+        keys: &mut ReachKeys,
         mix: &[f32],
         depth: u32,
         ancestors_fixed: bool,
@@ -327,7 +329,7 @@ impl PreflopSolver {
         if nd.kind != KIND_ACTION {
             let mut out = vec![0f32; NUM_CLASSES];
             let mixed = self.mixed_reaches(f, ps, reaches, mix);
-            self.terminal_value(node, ps, &mixed, &mut out);
+            self.terminal_value_cached(node, ps, &mixed, keys, &mut out);
             return Some(out);
         }
         if depth < PAR_DEPTH && self.stop_requested() {
@@ -415,6 +417,7 @@ impl PreflopSolver {
                     actor,
                     tp,
                     reaches,
+                    keys,
                     &base_read,
                     &sigma,
                     free_ix,
@@ -435,6 +438,7 @@ impl PreflopSolver {
                 actor,
                 tp,
                 reaches,
+                keys,
                 &base_read,
                 &sigma,
                 free_ix,
@@ -496,6 +500,7 @@ impl PreflopSolver {
         actor: usize,
         tp: usize,
         reaches: &mut [Vec<f32>],
+        keys: &mut ReachKeys,
         base_read: &[f32],
         sigma: &[f32],
         free_ix: Option<usize>,
@@ -517,21 +522,27 @@ impl PreflopSolver {
                 a,
             )
         };
+        let next_depth = (depth + 1) as u16;
         if depth < PAR_DEPTH && na > 1 {
             let base: &[Vec<f32>] = reaches;
+            let base_keys = *keys;
             (0..na)
                 .into_par_iter()
                 .map(|a| {
                     if skipped[a] {
                         return Some(vec![0f32; NUM_CLASSES]);
                     }
+                    let child = self.children[cs + a] as usize;
                     let mut r = base.to_vec();
                     scale(&mut r, a);
+                    let mut rk = base_keys;
+                    rk.set_child(actor, child, next_depth, false);
                     self.traverse_rnr_inner(
                         f,
-                        self.children[cs + a] as usize,
+                        child,
                         tp,
                         &mut r,
+                        &mut rk,
                         mix,
                         depth + 1,
                         next_fixed,
@@ -540,18 +551,24 @@ impl PreflopSolver {
                 })
                 .collect()
         } else {
+            let saved_rk = keys.reach_key[actor];
+            let saved_nk = keys.norm_key[actor];
+            let saved_depth = keys.depth[actor];
             let mut vals = Vec::with_capacity(na);
             for a in 0..na {
                 if skipped[a] {
                     vals.push(vec![0f32; NUM_CLASSES]);
                     continue;
                 }
+                let child = self.children[cs + a] as usize;
                 scale(reaches, a);
+                keys.set_child(actor, child, next_depth, false);
                 match self.traverse_rnr_inner(
                     f,
-                    self.children[cs + a] as usize,
+                    child,
                     tp,
                     reaches,
+                    keys,
                     mix,
                     depth + 1,
                     next_fixed,
@@ -563,6 +580,9 @@ impl PreflopSolver {
                         if let (Some(k), Some(b)) = (free_ix, base_free) {
                             reaches[k].copy_from_slice(b);
                         }
+                        keys.reach_key[actor] = saved_rk;
+                        keys.norm_key[actor] = saved_nk;
+                        keys.depth[actor] = saved_depth;
                         return None;
                     }
                 }
@@ -571,6 +591,9 @@ impl PreflopSolver {
             if let (Some(k), Some(b)) = (free_ix, base_free) {
                 reaches[k].copy_from_slice(b);
             }
+            keys.reach_key[actor] = saved_rk;
+            keys.norm_key[actor] = saved_nk;
+            keys.depth[actor] = saved_depth;
             Some(vals)
         }
     }
@@ -584,7 +607,8 @@ impl PreflopSolver {
         mix: &[f32],
         depth: u32,
     ) -> Option<(Vec<f32>, Vec<f32>)> {
-        self.eval_rnr_inner(f, node, tp, reaches, mix, depth, true)
+        let mut keys = ReachKeys::new_pass(self.n);
+        self.eval_rnr_inner(f, node, tp, reaches, &mut keys, mix, depth, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -594,6 +618,7 @@ impl PreflopSolver {
         node: usize,
         tp: usize,
         reaches: &mut [Vec<f32>],
+        keys: &mut ReachKeys,
         mix: &[f32],
         depth: u32,
         ancestors_fixed: bool,
@@ -603,7 +628,7 @@ impl PreflopSolver {
         if nd.kind != KIND_ACTION {
             let mut out = vec![0f32; NUM_CLASSES];
             let mixed = self.mixed_reaches(f, ps, reaches, mix);
-            self.terminal_value(node, ps, &mixed, &mut out);
+            self.terminal_value_cached(node, ps, &mixed, keys, &mut out);
             return Some((out.clone(), out));
         }
         if depth < PAR_DEPTH && self.stop_requested() {
@@ -684,6 +709,7 @@ impl PreflopSolver {
                     actor,
                     tp,
                     reaches,
+                    keys,
                     &base_read,
                     &sigma,
                     free_ix,
@@ -703,6 +729,7 @@ impl PreflopSolver {
                 actor,
                 tp,
                 reaches,
+                keys,
                 &base_read,
                 &sigma,
                 free_ix,
@@ -750,6 +777,7 @@ impl PreflopSolver {
         actor: usize,
         tp: usize,
         reaches: &mut [Vec<f32>],
+        keys: &mut ReachKeys,
         base_read: &[f32],
         sigma: &[f32],
         free_ix: Option<usize>,
@@ -777,53 +805,52 @@ impl PreflopSolver {
             }
         };
         let zero = || (vec![0f32; NUM_CLASSES], vec![0f32; NUM_CLASSES]);
+        let next_depth = (depth + 1) as u16;
         if depth < PAR_DEPTH && na > 1 {
             let base: &[Vec<f32>] = reaches;
+            let base_keys = *keys;
             (0..na)
                 .into_par_iter()
                 .map(|a| {
                     if skipped[a] {
                         return Some(zero());
                     }
+                    let child = self.children[cs + a] as usize;
                     let mut r = base.to_vec();
                     scale(&mut r, a);
-                    self.eval_rnr_inner(
-                        f,
-                        self.children[cs + a] as usize,
-                        tp,
-                        &mut r,
-                        mix,
-                        depth + 1,
-                        next_fixed,
-                    )
+                    let mut rk = base_keys;
+                    rk.set_child(actor, child, next_depth, false);
+                    self.eval_rnr_inner(f, child, tp, &mut r, &mut rk, mix, depth + 1, next_fixed)
                 })
-                .collect::<Option<Vec<_>>>()
+                .collect()
         } else {
+            let saved_rk = keys.reach_key[actor];
+            let saved_nk = keys.norm_key[actor];
+            let saved_depth = keys.depth[actor];
             let mut vals = Vec::with_capacity(na);
             for a in 0..na {
                 if skipped[a] {
                     vals.push(zero());
                     continue;
                 }
+                let child = self.children[cs + a] as usize;
                 scale(reaches, a);
-                let v = self.eval_rnr_inner(
-                    f,
-                    self.children[cs + a] as usize,
-                    tp,
-                    reaches,
-                    mix,
-                    depth + 1,
-                    next_fixed,
-                );
-                match v {
+                keys.set_child(actor, child, next_depth, false);
+                match self.eval_rnr_inner(f, child, tp, reaches, keys, mix, depth + 1, next_fixed) {
                     Some(v) => vals.push(v),
                     None => {
                         restore(reaches);
+                        keys.reach_key[actor] = saved_rk;
+                        keys.norm_key[actor] = saved_nk;
+                        keys.depth[actor] = saved_depth;
                         return None;
                     }
                 }
             }
             restore(reaches);
+            keys.reach_key[actor] = saved_rk;
+            keys.norm_key[actor] = saved_nk;
+            keys.depth[actor] = saved_depth;
             Some(vals)
         }
     }
@@ -853,8 +880,19 @@ impl PreflopSolver {
                 return false;
             }
             let mut reaches = self.rnr_root_reaches(&f);
+            let mut keys = ReachKeys::new_pass(self.n);
             if self
-                .traverse_rnr_inner(&f, 0, tp, &mut reaches, mix, 0, true, focus_prune)
+                .traverse_rnr_inner(
+                    &f,
+                    0,
+                    tp,
+                    &mut reaches,
+                    &mut keys,
+                    mix,
+                    0,
+                    true,
+                    focus_prune,
+                )
                 .is_none()
             {
                 self.pf_free = Some(f);

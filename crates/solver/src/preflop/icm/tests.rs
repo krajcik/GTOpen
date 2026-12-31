@@ -2202,3 +2202,156 @@ fn bench_8max_pko_facing_3bet_setup() {
         pko_8max_facing_3bet_cfg([10000; 8]),
     );
 }
+
+/// Verify that the accelerated multiway/ICM traversal (`PackedDeck`,
+/// 2-slot per-seat `SeatCdf`, `PrefixPool` linear reduction, cached
+/// `icm_pair_odds` / `conditioned_mass`, uniform-action `norm_key` reuse,
+/// and `subtree_actors` zero-reach skipping) matches the uncached `f64`
+/// reference traversal across all action nodes, with side pots, bounties,
+/// blockers, cash/ICM modes, and strict repeatability.
+#[test]
+fn accelerated_multiway_traversal_matches_uncached_f64_reference() {
+    // 1) 4-max PKO with unequal stacks (side pots), bounties, blockers, leafnet+ICM
+    let c_pko = cfg(serde_json::json!({
+        "positions": ["CO", "BTN", "SB", "BB"],
+        "stack": 18.0,
+        "stacks": [18.0, 12.0, 7.0, 15.0],
+        "posts": [0.0, 0.0, 0.5, 1.0],
+        "ante": 0.15,
+        "limp": true,
+        "open_raises": [2.0],
+        "raise_mults": [3.0],
+        "max_raises": 2,
+        "add_allin": true,
+        "allin_threshold": 0.85,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "card_removal": true,
+        "realization": "leafnet",
+        "leaf_net": "v4",
+        "leaf_net_icm": "v1",
+        "icm": {
+            "payouts": [50.0, 30.0, 20.0],
+            "field_groups": [{"count": 4, "stack": 12.0}],
+            "stack_off": 0.4,
+            "clockwise_bust_order": true,
+            "bounties": {
+                "seats": [20.0, 15.0, 10.0, 25.0],
+                "elsewhere": 60.0,
+                "paid": 0.5
+            }
+        }
+    }));
+    let mut s_fast = PreflopSolver::new(c_pko.clone(), exact_table()).unwrap();
+    let mut s_fast2 = PreflopSolver::new(c_pko.clone(), exact_table()).unwrap();
+    let mut s_ref = PreflopSolver::new(c_pko, exact_table()).unwrap();
+    for _ in 0..4 {
+        s_fast.iterate();
+        s_fast2.iterate();
+        s_ref.iterate_uncached_f64_reference();
+    }
+    assert_eq!(
+        s_fast.arena_snapshot(),
+        s_fast2.arena_snapshot(),
+        "4max PKO accelerated traversal must be bit-deterministic across runs"
+    );
+    let evs_fast = s_fast.evs();
+    let evs_ref = s_ref.evs();
+    let max_ev_diff = evs_fast
+        .iter()
+        .zip(&evs_ref)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_ev_diff <= REFERENCE_CFR_FREQ_TOL,
+        "4max PKO max EV diff {max_ev_diff:.3e} > {REFERENCE_CFR_FREQ_TOL:.3e}"
+    );
+    assert_strategies_match_reference(
+        &s_fast,
+        &s_ref,
+        &[("CO_open", vec![])],
+        REFERENCE_CFR_FREQ_TOL,
+        "4max_pko_sidepot_vs_uncached_f64",
+    );
+
+    // 2) 5-max cash game (exercises non-ICM multiway_shares_cached path with card_removal=true)
+    let c_cash = cfg(serde_json::json!({
+        "positions": ["HJ", "CO", "BTN", "SB", "BB"],
+        "stack": 10.0,
+        "posts": [0.0, 0.0, 0.0, 0.5, 1.0],
+        "ante": 0.0,
+        "limp": true,
+        "open_raises": [2.0],
+        "raise_mults": [],
+        "max_raises": 1,
+        "add_allin": true,
+        "allin_threshold": 0.85,
+        "rake_pct": 5.0,
+        "rake_cap": 1.0,
+        "card_removal": true,
+        "realization": "raw"
+    }));
+    let mut sc_fast = PreflopSolver::new(c_cash.clone(), exact_table()).unwrap();
+    let mut sc_ref = PreflopSolver::new(c_cash, exact_table()).unwrap();
+    for _ in 0..4 {
+        sc_fast.iterate();
+        sc_ref.iterate_uncached_f64_reference();
+    }
+    assert_strategies_match_reference(
+        &sc_fast,
+        &sc_ref,
+        &[("HJ_open", vec![])],
+        REFERENCE_CFR_FREQ_TOL,
+        "5max_cash_vs_uncached_f64",
+    );
+}
+
+#[test]
+#[ignore = "explicit release benchmark for 8-max PKO DCFR iteration speed"]
+fn bench_8max_pko_iterations() {
+    use std::time::Instant;
+
+    // 1) Facing-3bet 8-max PKO: speed + full-tree exactness vs uncached f64 reference
+    let c3 = pko_8max_facing_3bet_cfg([10000; 8]);
+    let mut s3 = PreflopSolver::new(c3.clone(), exact_table()).unwrap();
+    let mut s3_ref = PreflopSolver::new(c3, exact_table()).unwrap();
+    for it in 1..=4 {
+        let t0 = Instant::now();
+        s3.iterate();
+        let fast_s = t0.elapsed().as_secs_f64();
+        if it <= 2 {
+            let t1 = Instant::now();
+            s3_ref.iterate_uncached_f64_reference();
+            let ref_s = t1.elapsed().as_secs_f64();
+            println!(
+                "[facing_3bet] iter {it}: fast={fast_s:.3}s ref_uncached_f64={ref_s:.3}s ({:.1}x)",
+                ref_s / fast_s
+            );
+        } else {
+            println!("[facing_3bet] iter {it}: fast={fast_s:.3}s");
+        }
+        if it == 2 {
+            assert_strategies_match_reference(
+                &s3,
+                &s3_ref,
+                &[("UTG_open", vec![])],
+                REFERENCE_CFR_FREQ_TOL,
+                "8max_facing_3bet_2iter_vs_uncached_f64",
+            );
+        }
+    }
+
+    // 2) Full 8-max UTG PKO tree (450,823 nodes): build + 4 iterations
+    let t0 = Instant::now();
+    let mut s_utg = PreflopSolver::new(pko_8max_utg_cfg([10000; 8]), exact_table()).unwrap();
+    println!(
+        "[utg_open] build={:.3}s nodes={}",
+        t0.elapsed().as_secs_f64(),
+        s_utg.nodes.len()
+    );
+    for it in 1..=4 {
+        let t1 = Instant::now();
+        s_utg.iterate();
+        println!("[utg_open] iter {it}: {:.3}s", t1.elapsed().as_secs_f64());
+    }
+}

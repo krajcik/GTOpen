@@ -301,7 +301,9 @@ impl PreflopSolver {
             closing_cache: Default::default(),
             closing_focus: None,
             closing_focus_path: Vec::new(),
+            subtree_actors: Vec::new(),
         };
+        compact.subtree_actors = super::compute_subtree_actors(&compact.nodes, &compact.children);
         let learning: std::collections::HashSet<usize> = plan["learning_node_indices"]
             .as_array()
             .unwrap()

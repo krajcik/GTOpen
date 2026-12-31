@@ -180,13 +180,26 @@ impl PreflopSolver {
         reaches: &[Vec<f32>],
         out: &mut [f32],
     ) {
-        let nd = &self.nodes[node];
         let mut prob = [1f64; NUM_CLASSES];
         let plain = reach_chances(p, reaches, &mut prob);
         if plain.partial_cmp(&0.0) != Some(Ordering::Greater) {
             out.iter_mut().for_each(|v| *v = 0.0);
             return;
         }
+        self.removal_terminal_value_with_prob(node, p, reaches, plain, &prob, out);
+    }
+
+    /// [`removal_terminal_value`] reusing precomputed `(plain, prob)` from the caller.
+    pub(super) fn removal_terminal_value_with_prob(
+        &self,
+        node: usize,
+        p: usize,
+        reaches: &[Vec<f32>],
+        plain: f64,
+        prob: &[f64; NUM_CLASSES],
+        out: &mut [f32],
+    ) {
+        let nd = &self.nodes[node];
         let me = 1u32 << p;
         if nd.kind == KIND_POT_SHARE
             && nd.live & me != 0
@@ -196,7 +209,7 @@ impl PreflopSolver {
             let q = (0..self.n)
                 .find(|&q| q != p && nd.live & (1 << q) != 0)
                 .expect("a second live seat");
-            self.removal_heads_up(node, p, &reaches[q], &prob, out);
+            self.removal_heads_up(node, p, &reaches[q], prob, out);
             return;
         }
         self.plain_terminal_value(node, p, reaches, out);

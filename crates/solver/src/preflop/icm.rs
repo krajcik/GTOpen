@@ -780,16 +780,24 @@ impl PreflopSolver {
         dists: &[Option<Vec<f32>>],
         set: u32,
         pairs: &mut [f64; 81],
-    ) -> Vec<f64> {
-        let mut out = vec![0.0; self.n];
-        let seats: Vec<usize> = (0..self.n).filter(|&q| set & (1 << q) != 0).collect();
-        if let [only] = seats[..] {
+    ) -> [f64; 9] {
+        let mut out = [0.0; 9];
+        let mut seats = [0usize; 9];
+        let mut ns = 0usize;
+        for q in 0..self.n {
+            if set & (1 << q) != 0 {
+                seats[ns] = q;
+                ns += 1;
+            }
+        }
+        let seats = &seats[..ns];
+        if let [only] = *seats {
             out[only] = 1.0;
             return out;
         }
-        for &w in &seats {
+        for &w in seats {
             let mut v = 1f64;
-            for &x in &seats {
+            for &x in seats {
                 if x == w {
                     continue;
                 }
@@ -805,16 +813,252 @@ impl PreflopSolver {
             }
             out[w] = v;
         }
-        let total: f64 = out.iter().sum();
+        let total: f64 = out[..self.n].iter().sum();
         if total > 0.0 {
-            out.iter_mut().for_each(|x| *x /= total);
+            out[..self.n].iter_mut().for_each(|x| *x /= total);
         } else {
             let k = seats.len() as f64;
-            for &w in &seats {
+            for &w in seats {
                 out[w] = 1.0 / k;
             }
         }
         out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn icm_range_odds_cached(
+        &self,
+        tables: &IcmTables,
+        scratch: &mut super::multiway::TraverseScratch,
+        reaches: &[Vec<f32>],
+        keys: &super::multiway::ReachKeys,
+        live_mask: u32,
+        set: u32,
+        pairs: &mut [f64; 81],
+    ) -> [f64; 9] {
+        let mut out = [0.0; 9];
+        let mut seats = [0usize; 9];
+        let mut ns = 0usize;
+        for q in 0..self.n {
+            if set & (1 << q) != 0 {
+                seats[ns] = q;
+                ns += 1;
+            }
+        }
+        let seats = &seats[..ns];
+        if let [only] = *seats {
+            out[only] = 1.0;
+            return out;
+        }
+        for &w in seats {
+            let mut v = 1f64;
+            for &x in seats {
+                if x == w {
+                    continue;
+                }
+                if pairs[w * 9 + x] < 0.0 {
+                    let w_ok = (live_mask & (1 << w)) != 0 && scratch.seat_has_mass(w);
+                    let x_ok = (live_mask & (1 << x)) != 0 && scratch.seat_has_mass(x);
+                    let r = if w_ok && x_ok {
+                        scratch.icm_pair_odds(&tables.bal, w, x, keys, reaches)
+                    } else {
+                        0.5
+                    };
+                    pairs[w * 9 + x] = r;
+                    pairs[x * 9 + w] = 1.0 - r;
+                }
+                v *= pairs[w * 9 + x];
+            }
+            out[w] = v;
+        }
+        let total: f64 = out[..self.n].iter().sum();
+        if total > 0.0 {
+            out[..self.n].iter_mut().for_each(|x| *x /= total);
+        } else {
+            let k = seats.len() as f64;
+            for &w in seats {
+                out[w] = 1.0 / k;
+            }
+        }
+        out
+    }
+
+    /// Cached version of [`icm_terminal_value`] used during tree traversals.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn icm_terminal_value_cached(
+        &self,
+        tables: &IcmTables,
+        node: usize,
+        p: usize,
+        reaches: &[Vec<f32>],
+        keys: &super::multiway::ReachKeys,
+        plain: f64,
+        prob: &[f64; NUM_CLASSES],
+        scratch: &mut super::multiway::TraverseScratch,
+        out: &mut [f32],
+    ) {
+        let nd = &self.nodes[node];
+        let term = &tables.terms[tables.index[node] as usize];
+        if nd.kind == KIND_FOLD_WIN {
+            let v = term.outcomes[0].1[p] as f64;
+            for (x, prob) in out.iter_mut().zip(prob) {
+                *x = (prob * v) as f32;
+            }
+            return;
+        }
+        for (q, reach) in reaches.iter().enumerate() {
+            if nd.live & (1 << q) != 0 {
+                scratch.ensure_norm(q, reach, keys);
+            }
+        }
+        let pots = &term.pots;
+        let j = pots
+            .iter()
+            .take_while(|(_, mask)| mask & (1 << p) != 0)
+            .count();
+
+        let mut odds: [(u32, [f64; 9]); 16] = [(0, [0.0; 9]); 16];
+        let mut odds_len = 0usize;
+        let mut pairs = [-1f64; 81];
+        let live_mask = nd.live;
+        let mut odds_of = |set: u32| -> [f64; 9] {
+            for &(s, v) in &odds[..odds_len] {
+                if s == set {
+                    return v;
+                }
+            }
+            let v = self
+                .icm_range_odds_cached(tables, scratch, reaches, keys, live_mask, set, &mut pairs);
+            if odds_len < odds.len() {
+                odds[odds_len] = (set, v);
+                odds_len += 1;
+            }
+            v
+        };
+        let me = 1u32 << p;
+        let mut v_t = [0.0f64; 10];
+        for (t, slot) in v_t.iter_mut().enumerate().take(j + 1) {
+            *slot = icm_v(pots, &term.outcomes, p, t, j, &mut odds_of);
+        }
+        let (mut base, mut c) = if j == 0 {
+            (v_t[0], 0.0)
+        } else {
+            (v_t[1], v_t[0] - v_t[1])
+        };
+        if let Some(a) = &term.stack_off {
+            let ja = a.pots.iter().take_while(|(_, mask)| mask & me != 0).count();
+            let w = a.weight;
+            if ja == 0 {
+                base = (1.0 - w) * base + w * icm_v(&a.pots, &a.outcomes, p, 0, 0, &mut odds_of);
+            } else {
+                let win = icm_v(&a.pots, &a.outcomes, p, 0, ja, &mut odds_of);
+                let lose = icm_v(&a.pots, &a.outcomes, p, ja, ja, &mut odds_of);
+                base = (1.0 - w) * base + w * (lose + a.commit[p] / a.wins[p] * (win - lose));
+                c = (1.0 - w) * c + w * a.pot / a.wins[p] * (win - lose);
+            }
+        }
+
+        if j == 0 {
+            if let Some(split) = &term.split {
+                let mut two = [0usize; 2];
+                let mut cnt = 0usize;
+                for q in 0..self.n {
+                    if (live_mask & (1 << q)) != 0 && scratch.seat_has_mass(q) {
+                        if cnt < 2 {
+                            two[cnt] = q;
+                        }
+                        cnt += 1;
+                    }
+                }
+                let split_odds = if cnt == 2 {
+                    let a = scratch.norm_dist(two[0]);
+                    let b = scratch.norm_dist(two[1]);
+                    let ties = &TieTable::standard().t;
+                    (0..NUM_CLASSES)
+                        .map(|k| b[k] * dot(&ties[k * NUM_CLASSES..(k + 1) * NUM_CLASSES], a))
+                        .sum::<f32>() as f64
+                } else {
+                    0.0
+                };
+                base += split_odds * split[p] as f64;
+            }
+            for (x, prob) in out.iter_mut().zip(prob) {
+                *x = (prob * base) as f32;
+            }
+            return;
+        }
+        if nd.side_pots.is_empty() {
+            if nd.live.count_ones() >= 3 && self.multiway.is_some() && self.three_way.is_none() {
+                let mut opp = [0usize; 8];
+                let mut m = 0usize;
+                for q in 0..self.n {
+                    if q != p && (live_mask & (1 << q)) != 0 && scratch.seat_has_mass(q) {
+                        opp[m] = q;
+                        m += 1;
+                    }
+                }
+                let equities = self.multiway_shares_cached(scratch, &opp[..m], reaches, keys);
+                let rake = self.rake_of(nd.pot);
+                let pot_eff = nd.pot - rake;
+                let corr = self.leaf3_correction(node, p);
+                let inv = nd.invested[p];
+                let c = c.max(0.0);
+                let inv_pot = c / nd.pot;
+                if self.cfg.card_removal {
+                    for h in 0..NUM_CLASSES {
+                        let learned = corr.map_or(0.0, |cc| nd.pot * cc[h] as f64);
+                        let plain_chip = (plain * (pot_eff * equities[h] + learned - inv)) as f32;
+                        let chip = (plain_chip as f64 / plain * prob[h]) as f32;
+                        out[h] = (prob[h] * base + (chip as f64 + prob[h] * inv) * inv_pot) as f32;
+                    }
+                } else {
+                    for h in 0..NUM_CLASSES {
+                        let learned = corr.map_or(0.0, |cc| nd.pot * cc[h] as f64);
+                        let chip = (plain * (pot_eff * equities[h] + learned - inv)) as f32;
+                        out[h] = (prob[h] * base + (chip as f64 + prob[h] * inv) * inv_pot) as f32;
+                    }
+                }
+                self.icm_add_split(term, p, nd.live, reaches, prob, out);
+                return;
+            }
+            let mut chip = [0f32; NUM_CLASSES];
+            self.chip_terminal_value_with_prob(node, p, reaches, plain, prob, &mut chip);
+            let inv = nd.invested[p];
+            let c = c.max(0.0);
+            for h in 0..NUM_CLASSES {
+                out[h] = (prob[h] * base + (chip[h] as f64 + prob[h] * inv) * c / nd.pot) as f32;
+            }
+            self.icm_add_split(term, p, nd.live, reaches, prob, out);
+            return;
+        }
+        let mut value = [v_t[j]; NUM_CLASSES];
+        for (t, &(_, mask)) in pots[..j].iter().enumerate() {
+            let mut opp = [0usize; 8];
+            let mut m = 0usize;
+            for q in 0..self.n {
+                if q != p && (mask & (1 << q)) != 0 && scratch.seat_has_mass(q) {
+                    opp[m] = q;
+                    m += 1;
+                }
+            }
+            let b = if m >= 2 && self.multiway.is_some() && self.three_way.is_none() {
+                self.multiway_shares_cached(scratch, &opp[..m], reaches, keys)
+            } else {
+                let opponents: Vec<Vec<f32>> = opp[..m]
+                    .iter()
+                    .map(|&q| scratch.norm_dist(q).to_vec())
+                    .collect();
+                self.showdown_shares(&opponents)
+            };
+            let c = v_t[t] - v_t[t + 1];
+            for h in 0..NUM_CLASSES {
+                value[h] += b[h] * c;
+            }
+        }
+        for h in 0..NUM_CLASSES {
+            out[h] = (prob[h] * value[h]) as f32;
+        }
+        self.icm_add_split(term, p, nd.live, reaches, prob, out);
     }
 
     /// Terminal value for traverser `p` in an ICM game, times `prob` (per
@@ -857,14 +1101,14 @@ impl PreflopSolver {
 
         // V[t]: average prize change given the traverser first wins pot t
         // (t = j: wins nothing), over how the other pots fall.
-        let mut odds: Vec<(u32, Vec<f64>)> = Vec::new();
+        let mut odds: Vec<(u32, [f64; 9])> = Vec::new();
         let mut pairs = [-1f64; 81];
-        let mut odds_of = |set: u32| -> Vec<f64> {
-            if let Some((_, v)) = odds.iter().find(|(s, _)| *s == set) {
-                return v.clone();
+        let mut odds_of = |set: u32| -> [f64; 9] {
+            if let Some(&(_, v)) = odds.iter().find(|(s, _)| *s == set) {
+                return v;
             }
             let v = self.icm_range_odds(tables, &dists, set, &mut pairs);
-            odds.push((set, v.clone()));
+            odds.push((set, v));
             v
         };
         let me = 1u32 << p;
@@ -987,7 +1231,7 @@ fn icm_v(
     p: usize,
     t: usize,
     j: usize,
-    odds_of: &mut dyn FnMut(u32) -> Vec<f64>,
+    odds_of: &mut impl FnMut(u32) -> [f64; 9],
 ) -> f64 {
     let me = 1u32 << p;
     let (mut num, mut den) = (0f64, 0f64);
