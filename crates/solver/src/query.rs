@@ -1243,38 +1243,6 @@ impl Solver {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A hand whose entire solved mass sits on zero-target actions can't be
-    /// raked; it must be assigned the target distribution — never uniform
-    /// over all actions, which would leak forbidden actions into the lock.
-    #[test]
-    fn rake_assigns_target_to_unrakeable_hands() {
-        // 2 actions x 3 hands; hand 2 is pure on action 1 (the forbidden one)
-        let mut sigma = vec![
-            0.6, 0.3, 0.0, // action 0
-            0.4, 0.7, 1.0, // action 1
-        ];
-        let reach = [1.0f32, 1.0, 1.0];
-        let target = [1.0f32, 0.0];
-        rake_to_target(&mut sigma, 2, 3, &reach, &target);
-        for i in 0..3 {
-            assert!(
-                (sigma[i] - 1.0).abs() < 1e-6,
-                "hand {i} action0 should be 1.0, got {}",
-                sigma[i]
-            );
-            assert!(
-                sigma[3 + i].abs() < 1e-6,
-                "hand {i} action1 should be 0.0, got {}",
-                sigma[3 + i]
-            );
-        }
-    }
-}
-
 // ======================= postflop player profiles ==========================
 //
 // The preflop player model continued past the flop: HUD stats compile into
@@ -1969,5 +1937,37 @@ impl Solver {
             }
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A hand whose entire solved mass sits on zero-target actions can't be
+    /// raked; it must be assigned the target distribution — never uniform
+    /// over all actions, which would leak forbidden actions into the lock.
+    #[test]
+    fn rake_assigns_target_to_unrakeable_hands() {
+        // 2 actions x 3 hands; hand 2 is pure on action 1 (the forbidden one)
+        let mut sigma = vec![
+            0.6, 0.3, 0.0, // action 0
+            0.4, 0.7, 1.0, // action 1
+        ];
+        let reach = [1.0f32, 1.0, 1.0];
+        let target = [1.0f32, 0.0];
+        rake_to_target(&mut sigma, 2, 3, &reach, &target);
+        for i in 0..3 {
+            assert!(
+                (sigma[i] - 1.0).abs() < 1e-6,
+                "hand {i} action0 should be 1.0, got {}",
+                sigma[i]
+            );
+            assert!(
+                sigma[3 + i].abs() < 1e-6,
+                "hand {i} action1 should be 0.0, got {}",
+                sigma[3 + i]
+            );
+        }
     }
 }

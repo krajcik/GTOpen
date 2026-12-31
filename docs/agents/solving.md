@@ -88,9 +88,17 @@ every warm start does, with an empty average and the clock at `WARM_CLOCK`.
 
 ### Three-player menu and FirstPass benchmark (`Ks9d4c`, `Td9d6h`)
 
-Status: **blocked — no CUDA GPU on `dev-vm` (`cm-server`)**. The 8-run CUDA
-recalculation has not been executed and is not complete. Do not substitute CPU
-or Metal measurements for CUDA.
+FirstPass cut time to target by **18.1–32.1%** in all four matched pairs.
+Adding the 75% pot opening increased time by **3.0–18.5%** at the same start.
+
+An external assistant ran the benchmark via `dev-vm` on Windows x64 on
+2026-12-31, 19:21–20:58 UTC (exit 0), at GTOpen
+`dfd6e26482983d8102dabee8a94d7f4ec797a2c2` on an NVIDIA GeForce RTX 5060 Ti
+(16,311 MiB, driver 621.24). For gpucost#02 we verified `bench.log`, `run.txt`
+and `results.md` against `SHA256SUMS` and checked the log against the supplied
+SHA-256 `654801354d0d0495b0b70c7108071c365523331ba1329ef3151e99dfea30e733`.
+All eight timed rows show CUDA traversal and met the full-tree target. All four
+requested passes logged build, rounds and carry times. The warm-up is excluded.
 
 Reproduction command (run on one free CUDA card, separate from fast checks):
 
@@ -105,10 +113,6 @@ Non-CUDA check of menu composition and result filtering (runs without a card):
 cargo test --release --locked -p solver --test first_pass_bench comparison_eligibility
 ```
 
-- **Revision:** branch `cm/gpucost-01` based on `e5097cff1` (record the exact
-  checked-out commit when the CUDA run executes).
-- **Card:** unavailable on `dev-vm` (`cm-server`: no `nvidia-smi`, no
-  `/dev/nvidia*`, no PCI GPU device).
 - **Parameters:** ranges `R0`–`R2` from `crates/solver/tests/first_pass_bench.rs`;
   pot `9 BB`, stacks `97 BB`, rake `5%` capped at `3 BB`, `allin_threshold = 0.85`,
   `add_allin = false`, `max_raises = 1`; flops `Ks9d4c` and `Td9d6h`; menus
@@ -123,32 +127,29 @@ cargo test --release --locked -p solver --test first_pass_bench comparison_eligi
   traversal, Metal or non-CUDA execution, missing GPU confirmation, unexecuted
   requested FirstPass, or `exploit_pct_pot > 0.3` at `MAX_ROUNDS` are excluded.
 
-| Board | Menu | Start | Time (s) | Rounds | `exploit_pct_pot` | Executor / exclusion reason |
+| Board | Menu | Start | Time (s) | Full-tree rounds | `exploit_pct_pot` | Executor |
 | --- | --- | --- | ---: | ---: | ---: | --- |
-| `Ks9d4c` | `lean3-v1` | `today` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
-| `Ks9d4c` | `lean3-v1` | `100:16:16:20` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
-| `Ks9d4c` | `lean3-v1+p0f75` | `today` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
-| `Ks9d4c` | `lean3-v1+p0f75` | `100:16:16:20` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
-| `Td9d6h` | `lean3-v1` | `today` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
-| `Td9d6h` | `lean3-v1` | `100:16:16:20` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
-| `Td9d6h` | `lean3-v1+p0f75` | `today` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
-| `Td9d6h` | `lean3-v1+p0f75` | `100:16:16:20` | — | — | — | excluded: blocked — no CUDA GPU on `dev-vm` (not run) |
+| `Ks9d4c` | `lean3-v1` | `today` | 950.38 | 150 | 0.296 | CUDA |
+| `Ks9d4c` | `lean3-v1` | `100:16:16:20` | 778.49 | 110 | 0.283 | CUDA |
+| `Ks9d4c` | `lean3-v1+p0f75` | `today` | 1126.01 | 140 | 0.276 | CUDA |
+| `Ks9d4c` | `lean3-v1+p0f75` | `100:16:16:20` | 914.03 | 100 | 0.298 | CUDA |
+| `Td9d6h` | `lean3-v1` | `today` | 575.44 | 150 | 0.291 | CUDA |
+| `Td9d6h` | `lean3-v1` | `100:16:16:20` | 390.66 | 80 | 0.297 | CUDA |
+| `Td9d6h` | `lean3-v1+p0f75` | `today` | 592.48 | 120 | 0.257 | CUDA |
+| `Td9d6h` | `lean3-v1+p0f75` | `100:16:16:20` | 454.80 | 70 | 0.289 | CUDA |
 
-Pairwise time comparisons (second factor held fixed; no conclusions are drawn
-from incomplete pairs):
+We recalculated each time change from the rows above. Menu changes are relative
+to `lean3-v1` at the same start; FirstPass changes are relative to `today`
+with the same menu. Negative means less time.
 
-- **Menu effect (`lean3-v1` vs `lean3-v1+p0f75`, fixed board and start):**
-  - `Ks9d4c`, `today`: incomplete (0/2 valid CUDA runs) — no conclusion.
-  - `Ks9d4c`, `100:16:16:20`: incomplete (0/2 valid CUDA runs) — no conclusion.
-  - `Td9d6h`, `today`: incomplete (0/2 valid CUDA runs) — no conclusion.
-  - `Td9d6h`, `100:16:16:20`: incomplete (0/2 valid CUDA runs) — no conclusion.
-- **FirstPass effect (`today` vs `100:16:16:20`, fixed board and menu):**
-  - `Ks9d4c`, `lean3-v1`: incomplete (0/2 valid CUDA runs) — no conclusion.
-  - `Ks9d4c`, `lean3-v1+p0f75`: incomplete (0/2 valid CUDA runs) — no conclusion.
-  - `Td9d6h`, `lean3-v1`: incomplete (0/2 valid CUDA runs) — no conclusion.
-  - `Td9d6h`, `lean3-v1+p0f75`: incomplete (0/2 valid CUDA runs) — no conclusion.
+| Board | Add 75%, cold | Add 75%, FirstPass | FirstPass, `lean3-v1` | FirstPass, `lean3-v1+p0f75` |
+| --- | ---: | ---: | ---: | ---: |
+| `Ks9d4c` | +175.63 s (+18.5%) | +135.54 s (+17.4%) | -171.89 s (-18.1%) | -211.98 s (-18.8%) |
+| `Td9d6h` | +17.04 s (+3.0%) | +64.14 s (+16.4%) | -184.78 s (-32.1%) | -137.68 s (-23.2%) |
 
 Interpretation boundaries:
+- One run per configuration, three-player postflop only. These timings do not
+  predict eight-handed preflop performance or measure run-to-run variation.
 - Reaching the same `exploit_pct_pot <= 0.3` on `lean3-v1` and `lean3-v1+p0f75`
   does not imply equal strategies or EVs: they are different game trees.
 - Wall-clock time in `first_pass_bench` covers the postflop GPU solve path

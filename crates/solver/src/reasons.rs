@@ -1370,7 +1370,11 @@ impl Solver {
             reach: plan.reach_p[i],
             freq: plan.sigma_p[plan.target * nh + i],
             base_freq: plan.sigma_p[plan.base * nh + i],
-            gain: live.then(|| ((row.target - row.base) / v) as f32),
+            gain: if live {
+                Some(((row.target - row.base) / v) as f32)
+            } else {
+                None
+            },
             parts: live.then_some(parts),
             who,
             how,

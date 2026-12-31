@@ -475,7 +475,13 @@ pub fn exploit_view(s: &MwSolver, path: &[PathStep], p: usize) -> Result<Exploit
             }
         }
     }
-    let avg = |x: f64| (wsum > 1e-12).then(|| (x / wsum) as f32);
+    let avg = |x: f64| {
+        if wsum > 1e-12 {
+            Some((x / wsum) as f32)
+        } else {
+            None
+        }
+    };
     Ok(ExploitView {
         node_type: node_type(node),
         exploiter: p as u8,
