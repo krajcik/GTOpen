@@ -326,6 +326,43 @@ fn estimate_matches_the_built_tree() {
 }
 
 #[test]
+fn seed_9001_storage_and_node_guard() {
+    // Recorded complete count, not a reconstruction from the smaller UTG fixture.
+    let mut est = estimate_tree(&three([30.0, 10.0, 30.0], &[2.5])).unwrap();
+    assert_eq!(est.temporary_table_bytes(), Some(0));
+    est.nodes = 34_118_032;
+    est.arena_len = (est.nodes - 1) * NUM_CLASSES as u64;
+    assert_eq!(est.temporary_table_bytes(), Some(46_127_577_912));
+    // Even if all physical memory were available, the node guard still wins.
+    let mb = 34_254_135_296.0 / (1024.0 * 1024.0) * 0.40;
+    let err = est.reserve_tree((mb * 830.0) as u64, mb).err().unwrap();
+    assert!(err.contains("node limit"));
+    est.truncated = true;
+    assert_eq!(est.temporary_table_bytes(), None);
+}
+
+#[test]
+fn file_tables_match_heap_after_each_update() {
+    let c = three([30.0, 10.0, 30.0], &[2.5]);
+    let mut heap = PreflopSolver::new(c.clone(), table()).unwrap();
+    let mut disk = PreflopSolver::with_storage(c, table(), |_| true).unwrap();
+    assert!(matches!(disk.regrets, Arena::File(_)));
+    assert!(matches!(disk.strat_sum, Arena::File(_)));
+    for _ in 0..24 {
+        heap.iterate();
+        disk.iterate();
+        let (r, s) = heap.arena_snapshot();
+        let (dr, ds) = disk.arena_snapshot();
+        assert_eq!((r.len(), s.len()), (dr.len(), ds.len()));
+        assert!(r
+            .iter()
+            .chain(&s)
+            .zip(dr.iter().chain(&ds))
+            .all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+}
+
+#[test]
 fn preflight_refuses_before_reserving_the_tree() {
     let mut est = estimate_tree(&three([30.0, 10.0, 30.0], &[2.5])).unwrap();
     let error = |e: &TreeEstimate, nodes, mb| e.reserve_tree(nodes, mb).err().unwrap();

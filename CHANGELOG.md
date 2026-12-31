@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.11 - 2026-12-31
+
+- Very large preflop games beyond the graphics card's indexing range now keep their training tables in temporary files, so the system can free memory during a solve. The game size limits stay the same.
+
 ## 1.71.10 - 2026-12-31
 
 - Preflop Lab uses less memory to build large games, especially when different bets lead to the same tournament payouts.

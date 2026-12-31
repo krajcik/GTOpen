@@ -1016,24 +1016,72 @@ fn bucket_of(st: &BuildState) -> u8 {
 /// node belongs to exactly one subtree of the parallel fan-out, so its
 /// regret/strategy block is touched by exactly one thread, and reads never
 /// cross into a sibling's subtree during the parallel section.
-pub(crate) struct Arena(UnsafeCell<Vec<f32>>);
+pub(crate) enum Arena {
+    Heap(Box<[UnsafeCell<f32>]>),
+    File(memmap2::MmapRaw),
+}
 unsafe impl Sync for Arena {}
 impl Arena {
     fn new(n: usize) -> Self {
-        Arena(UnsafeCell::new(vec![0.0; n]))
+        // SAFETY: UnsafeCell<f32> has f32's layout and zero bits mean +0.0.
+        Self::Heap(unsafe { Box::new_zeroed_slice(n).assume_init() })
+    }
+
+    fn training(n: usize, on_disk: bool) -> Result<Self, String> {
+        if !on_disk {
+            return Ok(Self::new(n));
+        }
+        // A sparse set_len can fail with SIGBUS on a later update. Write and
+        // sync the zeros before mapping, so insufficient space fails the build.
+        let bytes = n * size_of::<f32>(); // checked by reserve_tree
+        let map = || -> std::io::Result<_> {
+            use std::io::Write;
+            let mut file = tempfile::tempfile()?;
+            const ZERO: &[u8] = &[0; 256 * 1024];
+            for i in (0..bytes).step_by(ZERO.len()) {
+                file.write_all(&ZERO[..ZERO.len().min(bytes - i)])?;
+            }
+            file.sync_data()?;
+            memmap2::MmapRaw::map_raw(&file)
+        };
+        let map = map().map_err(|e| format!("preflop temporary table ({bytes} bytes): {e}"))?;
+        if map.len() != bytes || !map.as_mut_ptr().cast::<f32>().is_aligned() {
+            return Err("invalid preflop table mapping".into());
+        }
+        Ok(Self::File(map))
+    }
+
+    // Both owners keep a stable, aligned allocation. The anonymous temporary
+    // file has no other users; the mapping retains its storage until drop.
+    #[inline]
+    fn parts(&self) -> (*mut f32, usize) {
+        match self {
+            Self::Heap(cells) => (cells.as_ptr().cast_mut().cast(), cells.len()),
+            Self::File(map) => (map.as_mut_ptr().cast(), map.len() / size_of::<f32>()),
+        }
+    }
+    #[inline]
+    unsafe fn block(&self, offset: usize, count: usize) -> &[f32] {
+        let (ptr, len) = self.parts();
+        assert!(offset <= len && count <= len - offset);
+        std::slice::from_raw_parts(ptr.add(offset), count)
     }
     #[inline]
     unsafe fn slice(&self) -> &[f32] {
-        &*self.0.get()
+        let (ptr, len) = self.parts();
+        std::slice::from_raw_parts(ptr, len)
     }
     #[allow(clippy::mut_from_ref)]
     #[inline]
     unsafe fn slice_mut(&self) -> &mut [f32] {
-        &mut *self.0.get()
+        let (ptr, len) = self.parts();
+        std::slice::from_raw_parts_mut(ptr, len)
     }
     #[inline]
     unsafe fn add(&self, i: usize, v: f32) {
-        (&mut *self.0.get())[i] += v;
+        let (ptr, len) = self.parts();
+        assert!(i < len);
+        *ptr.add(i) += v;
     }
 }
 
@@ -1325,7 +1373,18 @@ impl PreflopSolver {
         Ok(out)
     }
 
+    /// Tables beyond the GPU's u32 indexing range use anonymous temporary
+    /// files instead of committed heap. Allow 8 bytes per arena entry on the
+    /// temporary volume. The OS controls residency; tree limits still apply.
     pub fn new(cfg: PreflopConfig, eq: Arc<EquityTable>) -> Result<Self, String> {
+        Self::with_storage(cfg, eq, TreeEstimate::file_tables)
+    }
+
+    fn with_storage(
+        cfg: PreflopConfig,
+        eq: Arc<EquityTable>,
+        use_disk: impl FnOnce(&TreeEstimate) -> bool,
+    ) -> Result<Self, String> {
         let mut realization_note = String::new();
         let fit = if cfg.realization == "calibrated" || balanced_family(&cfg.realization) {
             match RealizationFit::load_default_shared() {
@@ -1395,8 +1454,10 @@ impl PreflopSolver {
             s.install_leaf_model()?;
             s.install_leaf3()?;
         }
-        s.regrets = Arena::new(s.arena_len);
-        s.strat_sum = Arena::new(s.arena_len);
+        debug_assert_eq!(est.arena_len, s.arena_len as u64);
+        let on_disk = use_disk(&est);
+        s.regrets = Arena::training(s.arena_len, on_disk)?;
+        s.strat_sum = Arena::training(s.arena_len, on_disk)?;
         Ok(s)
     }
 
@@ -1721,16 +1782,15 @@ impl PreflopSolver {
         let nd = &self.nodes[node];
         let na = nd.actions.len();
         // SAFETY: read-only view; concurrent writers only touch other subtrees
-        let regrets = unsafe { self.regrets.slice() };
+        let regrets = unsafe { self.regrets.block(nd.data_off, na * NUM_CLASSES) };
         for h in 0..NUM_CLASSES {
             let mut sum = 0f32;
             for a in 0..na {
-                sum += regrets[nd.data_off + a * NUM_CLASSES + h].max(0.0);
+                sum += regrets[a * NUM_CLASSES + h].max(0.0);
             }
             if sum > 1e-12 {
                 for a in 0..na {
-                    sigma[a * NUM_CLASSES + h] =
-                        regrets[nd.data_off + a * NUM_CLASSES + h].max(0.0) / sum;
+                    sigma[a * NUM_CLASSES + h] = regrets[a * NUM_CLASSES + h].max(0.0) / sum;
                 }
             } else {
                 let u = 1.0 / na as f32;
@@ -5598,6 +5658,22 @@ pub struct TreeEstimate {
 }
 
 impl TreeEstimate {
+    fn file_tables(&self) -> bool {
+        self.arena_len > u32::MAX as u64
+    }
+
+    /// Total temporary file length for both CPU training tables, if admitted.
+    /// Zero means heap storage. This is not a bound on resident memory.
+    pub fn temporary_table_bytes(&self) -> Option<u64> {
+        if self.truncated {
+            None
+        } else if self.file_tables() {
+            self.arena_len.checked_mul(8)
+        } else {
+            Some(0)
+        }
+    }
+
     /// Reject even a partial count before reserving either buffer. Every non-root
     /// node has one incoming edge. Growing geometrically instead can nearly
     /// double the node storage and keeps both buffers live during a reallocation.
