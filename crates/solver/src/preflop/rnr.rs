@@ -31,8 +31,8 @@ use serde::Serialize;
 use super::{
     equity::{class_prob, NUM_CLASSES},
     multiway::ReachKeys,
-    Arena, PreflopSolver, DCFR_ALPHA, DCFR_GAMMA, KIND_ACTION, PAR_DEPTH, PRUNE_REFRESH,
-    PRUNE_WARMUP,
+    par_depth_limit, Arena, PreflopSolver, DCFR_ALPHA, DCFR_GAMMA, KIND_ACTION, PAR_DEPTH,
+    PRUNE_REFRESH, PRUNE_WARMUP,
 };
 
 /// The free types' own arenas. Only the ruled seats' action nodes have a
@@ -523,7 +523,7 @@ impl PreflopSolver {
             )
         };
         let next_depth = (depth + 1) as u16;
-        if depth < PAR_DEPTH && na > 1 {
+        if depth < par_depth_limit() && na > 1 {
             let base: &[Vec<f32>] = reaches;
             let base_keys = *keys;
             (0..na)
@@ -806,7 +806,7 @@ impl PreflopSolver {
         };
         let zero = || (vec![0f32; NUM_CLASSES], vec![0f32; NUM_CLASSES]);
         let next_depth = (depth + 1) as u16;
-        if depth < PAR_DEPTH && na > 1 {
+        if depth < par_depth_limit() && na > 1 {
             let base: &[Vec<f32>] = reaches;
             let base_keys = *keys;
             (0..na)

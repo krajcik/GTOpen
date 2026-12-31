@@ -51,7 +51,71 @@ const QUAD_W4: [f64; 4] = [
 
 const SAMPLE_BLOCKS: usize = SAMPLES / 4;
 const MAX_SEATS: usize = 9;
-const SEAT_CDF_SLOTS: usize = 2;
+const SEAT_CDF_SLOTS: usize = 4;
+const SHALLOW_PREFIX_DEPTH: u16 = 5;
+pub const ROTATION_WINDOW_STEP: usize = 32;
+pub const ROTATION_WINDOWS: usize = SAMPLES / ROTATION_WINDOW_STEP;
+const BLOCKS_PER_WINDOW_STEP: usize = ROTATION_WINDOW_STEP / 4;
+
+/// Contiguous (modulo `SAMPLE_BLOCKS`) window of 4-sample blocks used during a
+/// traversal pass. `SampleWindow::FULL` covers all 1,024 canonical deals;
+/// rotating windows match `gpu/sample_rotation.rs` (`WINDOW_STEP = 32`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SampleWindow {
+    pub(crate) start_block: u16,
+    pub(crate) num_blocks: u16,
+}
+
+impl SampleWindow {
+    pub(crate) const FULL: Self = Self {
+        start_block: 0,
+        num_blocks: SAMPLE_BLOCKS as u16,
+    };
+
+    /// Same SplitMix64 window schedule as `gpu/sample_rotation.rs::window_index`.
+    #[inline]
+    pub(crate) fn from_rotation(seed: u64, round: u32, seat: usize, samples: u32) -> Self {
+        let mut z = seed
+            .wrapping_add(
+                ((round as u64) << 8 | (seat as u64 & 0xff)).wrapping_mul(0x9e3779b97f4a7c15),
+            )
+            .wrapping_add(0x9e3779b97f4a7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+        let w = ((z ^ (z >> 31)) % ROTATION_WINDOWS as u64) as usize;
+        Self::from_window_index(w, samples)
+    }
+
+    #[inline]
+    pub(crate) fn from_window_index(window_idx: usize, samples: u32) -> Self {
+        debug_assert!(window_idx < ROTATION_WINDOWS);
+        debug_assert!(
+            samples > 0
+                && (samples as usize) <= SAMPLES
+                && (samples as usize).is_multiple_of(ROTATION_WINDOW_STEP)
+        );
+        Self {
+            start_block: (window_idx * BLOCKS_PER_WINDOW_STEP) as u16,
+            num_blocks: (samples as usize / 4) as u16,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn samples(self) -> usize {
+        self.num_blocks as usize * 4
+    }
+
+    #[inline]
+    pub(crate) fn block_ranges(self) -> [std::ops::Range<usize>; 2] {
+        let s = self.start_block as usize;
+        let n = self.num_blocks as usize;
+        if s + n <= SAMPLE_BLOCKS {
+            [s..s + n, 0..0]
+        } else {
+            [s..SAMPLE_BLOCKS, 0..(s + n - SAMPLE_BLOCKS)]
+        }
+    }
+}
 const ONE_TWELFTH: f64 = 1.0 / 12.0;
 
 pub struct CoupledDeck {
@@ -89,18 +153,37 @@ pub(crate) struct PackedDeck {
     block_map: Vec<[u8; 4]>,
 }
 
+/// Cache-line-aligned `(less, equal)` pair for one rank group across 4 particles
+/// (exactly 64 bytes = 1 cache line so both vectors stream in a single fetch).
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Default)]
+struct CdfPair {
+    less: Vec4,
+    equal: Vec4,
+}
+
+/// Cache-line-aligned linear reduction coefficients `(c0, c1)` for `finish_linear`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy, Default)]
+struct LinPair {
+    c0: Vec4,
+    c1: Vec4,
+}
+
 /// One opponent's `(less, equal)` rank-group CDFs across all 1024 particles,
-/// packed in 4-particle `f64` [`Vec4`] vectors.
+/// packed in 64-byte cache-line [`CdfPair`] entries with exact per-block
+/// `first_nz` zero-prefix bounds (for `g < first_nz[b]`, both `less` and `equal`
+/// are identically `+0.0` across all 4 lanes).
 struct SeatCdf {
-    less: Vec<Vec4>,
-    equal: Vec<Vec4>,
+    pairs: Vec<CdfPair>,
+    first_nz: [u8; SAMPLE_BLOCKS],
 }
 
 impl SeatCdf {
     fn new(total_vecs: usize) -> Self {
         Self {
-            less: vec![Vec4::default(); total_vecs],
-            equal: vec![Vec4::default(); total_vecs],
+            pairs: vec![CdfPair::default(); total_vecs],
+            first_nz: [0; SAMPLE_BLOCKS],
         }
     }
 }
@@ -120,9 +203,11 @@ pub(crate) struct ReachKey {
 /// reuse cached normalized distributions, `BAL * norm`, `SeatCdf`, and `PrefixPool`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReachKeys {
+    seat_pass: [u64; MAX_SEATS],
     pub(crate) reach_key: [ReachKey; MAX_SEATS],
     pub(crate) norm_key: [ReachKey; MAX_SEATS],
     pub(crate) depth: [u16; MAX_SEATS],
+    pub(crate) sample_window: SampleWindow,
 }
 
 static NEXT_PASS_ID: AtomicU64 = AtomicU64::new(1);
@@ -130,18 +215,59 @@ static NEXT_PASS_ID: AtomicU64 = AtomicU64::new(1);
 impl ReachKeys {
     pub(crate) fn new_pass(n: usize) -> Self {
         let pass = NEXT_PASS_ID.fetch_add(1, Ordering::Relaxed);
+        let mut seat_pass = [0u64; MAX_SEATS];
         let mut reach_key = [ReachKey::default(); MAX_SEATS];
         let mut norm_key = [ReachKey::default(); MAX_SEATS];
         for q in 0..n {
+            seat_pass[q] = pass;
             let k = ReachKey { pass, node: 0 };
             reach_key[q] = k;
             norm_key[q] = k;
         }
         Self {
+            seat_pass,
             reach_key,
             norm_key,
             depth: [0; MAX_SEATS],
+            sample_window: SampleWindow::FULL,
         }
+    }
+
+    /// Allocate one fresh pass ID per seat so unaffected seats keep their
+    /// cached normalized distributions, `SeatCdf`, `BAL * norm`, and
+    /// `PrefixPool` entries across alternating traversers in one iteration.
+    pub(crate) fn next_seat_passes(n: usize) -> [u64; MAX_SEATS] {
+        let base = NEXT_PASS_ID.fetch_add(n as u64, Ordering::Relaxed);
+        let mut passes = [0u64; MAX_SEATS];
+        for (q, slot) in passes.iter_mut().enumerate().take(n) {
+            *slot = base + q as u64;
+        }
+        passes
+    }
+
+    pub(crate) fn from_seat_passes(n: usize, passes: &[u64; MAX_SEATS]) -> Self {
+        let mut reach_key = [ReachKey::default(); MAX_SEATS];
+        let mut norm_key = [ReachKey::default(); MAX_SEATS];
+        for q in 0..n {
+            let k = ReachKey {
+                pass: passes[q],
+                node: 0,
+            };
+            reach_key[q] = k;
+            norm_key[q] = k;
+        }
+        Self {
+            seat_pass: *passes,
+            reach_key,
+            norm_key,
+            depth: [0; MAX_SEATS],
+            sample_window: SampleWindow::FULL,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn bump_seat_pass(passes: &mut [u64; MAX_SEATS], seat: usize) {
+        passes[seat] = NEXT_PASS_ID.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
@@ -153,11 +279,6 @@ impl ReachKeys {
     }
 
     #[inline]
-    pub(crate) fn pass_id(&self) -> u64 {
-        self.reach_key[0].pass
-    }
-
-    #[inline]
     pub(crate) fn set_child(
         &mut self,
         seat: usize,
@@ -165,7 +286,7 @@ impl ReachKeys {
         next_depth: u16,
         preserve_norm: bool,
     ) {
-        let k = Self::child_key(self.pass_id(), child_node);
+        let k = Self::child_key(self.seat_pass[seat], child_node);
         self.reach_key[seat] = k;
         if !preserve_norm {
             self.norm_key[seat] = k;
@@ -175,19 +296,26 @@ impl ReachKeys {
 }
 
 struct PrefixLevel<const Q: usize> {
-    prod: [Vec<Vec4>; Q],
-    c0: Vec<Vec4>,
-    c1: Vec<Vec4>,
+    prod: Vec<[Vec4; Q]>,
+    lin: Vec<LinPair>,
+    first_nz: [u8; SAMPLE_BLOCKS],
     lin_ready: bool,
 }
 
 impl<const Q: usize> PrefixLevel<Q> {
     fn new(total_vecs: usize) -> Self {
         Self {
-            prod: std::array::from_fn(|_| vec![Vec4::default(); total_vecs]),
-            c0: vec![Vec4::default(); total_vecs],
-            c1: vec![Vec4::default(); total_vecs],
+            prod: vec![[Vec4::default(); Q]; total_vecs],
+            lin: Vec::new(),
+            first_nz: [0; SAMPLE_BLOCKS],
             lin_ready: false,
+        }
+    }
+
+    #[inline]
+    fn ensure_lin(&mut self, total_vecs: usize) {
+        if self.lin.len() < total_vecs {
+            self.lin.resize(total_vecs, LinPair::default());
         }
     }
 }
@@ -217,58 +345,141 @@ impl<const Q: usize> PrefixPool<Q> {
         }
     }
 
-    /// Ensure `levels[need - 2]` holds the product of `opps[0..need]` and its
-    /// linear reduction `(c0, c1)`, returning `(&c0, &c1)`.
-    fn linear_for(
+    /// Evaluate multiway equities with shallow-prefix caching (`depth <= SHALLOW_PREFIX_DEPTH`)
+    /// and zero-write L1-fused tail multiplication for deep opponent seats.
+    #[allow(clippy::too_many_arguments)]
+    fn eval(
         &mut self,
+        packed: &PackedDeck,
         opps: &[(usize, ReachKey)],
+        depths: &[u16],
         slots: &[usize],
         cdfs: &[SeatCdf],
         points: [f64; Q],
         weights: [f64; Q],
-        total_vecs: usize,
-    ) -> (&[Vec4], &[Vec4]) {
-        let need = opps.len();
-        debug_assert!((2..=7).contains(&need));
-        self.ensure_levels(need - 1, total_vecs);
-        let matched = (0..self.len.min(need))
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        let m = opps.len();
+        debug_assert!((3..=8).contains(&m));
+        let prefix_max = m - 1;
+        let matched = (0..self.len.min(prefix_max))
             .take_while(|&i| self.keys[i] == opps[i])
             .count();
-        if matched < need {
+
+        if matched == prefix_max {
+            let lvl = &mut self.levels[prefix_max - 2];
+            if !lvl.lin_ready {
+                lvl.ensure_lin(packed.total_vecs);
+                reduce_prefix_linear::<Q>(
+                    packed,
+                    &lvl.prod,
+                    &lvl.first_nz,
+                    &mut lvl.lin,
+                    points,
+                    weights,
+                    window,
+                );
+                lvl.lin_ready = true;
+            }
+            return packed.finish_linear(&lvl.lin, &lvl.first_nz, &cdfs[slots[m - 1]], window);
+        }
+
+        let shallow_end = (0..prefix_max)
+            .take_while(|&i| depths[i] <= SHALLOW_PREFIX_DEPTH)
+            .count();
+
+        let base = if shallow_end >= 2 && shallow_end > matched {
+            self.ensure_levels(shallow_end - 1, packed.total_vecs);
             let mut filled = if matched >= 2 {
                 matched
             } else {
-                let c0 = &cdfs[slots[0]];
-                let c1 = &cdfs[slots[1]];
-                init_prefix_pair::<Q>(c0, c1, &mut self.levels[0].prod, points, total_vecs);
-                self.levels[0].lin_ready = false;
+                let lvl0 = &mut self.levels[0];
+                init_prefix_pair::<Q>(
+                    packed,
+                    &cdfs[slots[0]],
+                    &cdfs[slots[1]],
+                    &mut lvl0.prod,
+                    &mut lvl0.first_nz,
+                    points,
+                    window,
+                );
+                lvl0.lin_ready = false;
                 2
             };
-            while filled < need {
+            while filled < shallow_end {
                 let (prev_slice, next_slice) = self.levels.split_at_mut(filled - 1);
-                let src = &prev_slice[filled - 2].prod;
+                let prev = &prev_slice[filled - 2];
                 let dst = &mut next_slice[0];
-                let c = &cdfs[slots[filled]];
-                mul_prefix_step::<Q>(src, c, &mut dst.prod, points, total_vecs);
+                mul_prefix_step::<Q>(
+                    packed,
+                    &prev.prod,
+                    &prev.first_nz,
+                    &cdfs[slots[filled]],
+                    &mut dst.prod,
+                    &mut dst.first_nz,
+                    points,
+                    window,
+                );
                 dst.lin_ready = false;
                 filled += 1;
             }
-            self.keys[..need].copy_from_slice(opps);
-            self.len = need;
+            self.keys[..shallow_end].copy_from_slice(&opps[..shallow_end]);
+            self.len = shallow_end;
+            shallow_end
+        } else if matched >= 2 {
+            matched
+        } else {
+            0
+        };
+
+        if base == prefix_max {
+            let lvl = &mut self.levels[prefix_max - 2];
+            if !lvl.lin_ready {
+                lvl.ensure_lin(packed.total_vecs);
+                reduce_prefix_linear::<Q>(
+                    packed,
+                    &lvl.prod,
+                    &lvl.first_nz,
+                    &mut lvl.lin,
+                    points,
+                    weights,
+                    window,
+                );
+                lvl.lin_ready = true;
+            }
+            return packed.finish_linear(&lvl.lin, &lvl.first_nz, &cdfs[slots[m - 1]], window);
         }
-        let lvl = &mut self.levels[need - 2];
-        if !lvl.lin_ready {
-            reduce_prefix_linear::<Q>(
+
+        if base >= 2 {
+            let mut tail: [&SeatCdf; 8] = [&cdfs[slots[0]]; 8];
+            let tail_len = m - base;
+            for i in 0..tail_len {
+                tail[i] = &cdfs[slots[base + i]];
+            }
+            let lvl = &self.levels[base - 2];
+            return packed.finish_from_prod::<Q>(
                 &lvl.prod,
-                &mut lvl.c0,
-                &mut lvl.c1,
+                &lvl.first_nz,
+                &tail[..tail_len],
                 points,
                 weights,
-                total_vecs,
+                window,
             );
-            lvl.lin_ready = true;
         }
-        (&lvl.c0, &lvl.c1)
+
+        if m == 3 && Q == 2 {
+            return packed.equities_3_fused(
+                &cdfs[slots[0]],
+                &cdfs[slots[1]],
+                &cdfs[slots[2]],
+                window,
+            );
+        }
+        let mut all: [&SeatCdf; 8] = [&cdfs[slots[0]]; 8];
+        for i in 0..m {
+            all[i] = &cdfs[slots[i]];
+        }
+        packed.equities_direct::<Q>(&all[..m], points, weights, window)
     }
 }
 
@@ -277,14 +488,17 @@ impl<const Q: usize> PrefixPool<Q> {
 pub(crate) struct TraverseScratch {
     deck_ptr: usize,
     total_vecs: usize,
+    active_window: SampleWindow,
     sum_key: [ReachKey; MAX_SEATS],
     seat_sum: [f64; MAX_SEATS],
     norm_key: [ReachKey; MAX_SEATS],
     seat_norm: [[f32; NUM_CLASSES]; MAX_SEATS],
-    cond_key: [ReachKey; MAX_SEATS],
-    seat_cond: [[f64; NUM_CLASSES]; MAX_SEATS],
-    bal_key: [ReachKey; MAX_SEATS],
-    seat_bal: [[f32; NUM_CLASSES]; MAX_SEATS],
+    cond_keys: [[ReachKey; SEAT_CDF_SLOTS]; MAX_SEATS],
+    cond_next: [u8; MAX_SEATS],
+    seat_cond: Box<[[[f64; NUM_CLASSES]; SEAT_CDF_SLOTS]; MAX_SEATS]>,
+    bal_keys: [[ReachKey; SEAT_CDF_SLOTS]; MAX_SEATS],
+    bal_next: [u8; MAX_SEATS],
+    seat_bal: Box<[[[f32; NUM_CLASSES]; SEAT_CDF_SLOTS]; MAX_SEATS]>,
     /// 2-way per-seat `SeatCdf` cache so deeper re-raise subtrees do not evict
     /// the ancestor reach of an earlier-acting seat.
     cdf_keys: [[ReachKey; SEAT_CDF_SLOTS]; MAX_SEATS],
@@ -301,14 +515,17 @@ impl TraverseScratch {
         Self {
             deck_ptr: 0,
             total_vecs: 0,
+            active_window: SampleWindow::FULL,
             sum_key: [ReachKey::default(); MAX_SEATS],
             seat_sum: [0.0; MAX_SEATS],
             norm_key: [ReachKey::default(); MAX_SEATS],
             seat_norm: [[0.0; NUM_CLASSES]; MAX_SEATS],
-            cond_key: [ReachKey::default(); MAX_SEATS],
-            seat_cond: [[0.0; NUM_CLASSES]; MAX_SEATS],
-            bal_key: [ReachKey::default(); MAX_SEATS],
-            seat_bal: [[0.0; NUM_CLASSES]; MAX_SEATS],
+            cond_keys: [[ReachKey::default(); SEAT_CDF_SLOTS]; MAX_SEATS],
+            cond_next: [0; MAX_SEATS],
+            seat_cond: Box::new([[[0.0; NUM_CLASSES]; SEAT_CDF_SLOTS]; MAX_SEATS]),
+            bal_keys: [[ReachKey::default(); SEAT_CDF_SLOTS]; MAX_SEATS],
+            bal_next: [0; MAX_SEATS],
+            seat_bal: Box::new([[[0.0; NUM_CLASSES]; SEAT_CDF_SLOTS]; MAX_SEATS]),
             cdf_keys: [[ReachKey::default(); SEAT_CDF_SLOTS]; MAX_SEATS],
             cdf_next: [0; MAX_SEATS],
             seat_cdfs: Vec::new(),
@@ -319,7 +536,7 @@ impl TraverseScratch {
         }
     }
 
-    fn bind_deck(&mut self, packed: &PackedDeck) {
+    fn bind_deck(&mut self, packed: &PackedDeck, window: SampleWindow) {
         let ptr = packed as *const PackedDeck as usize;
         if self.deck_ptr != ptr || self.total_vecs != packed.total_vecs {
             self.deck_ptr = ptr;
@@ -331,6 +548,15 @@ impl TraverseScratch {
             self.prefix_q3 = PrefixPool::new();
             self.prefix_q4 = PrefixPool::new();
             self.prefix_q5 = PrefixPool::new();
+            self.active_window = window;
+        } else if self.active_window != window {
+            self.cdf_keys = [[ReachKey::default(); SEAT_CDF_SLOTS]; MAX_SEATS];
+            self.cdf_next = [0; MAX_SEATS];
+            self.prefix_q2.len = 0;
+            self.prefix_q3.len = 0;
+            self.prefix_q4.len = 0;
+            self.prefix_q5.len = 0;
+            self.active_window = window;
         }
     }
 
@@ -390,19 +616,18 @@ impl TraverseScratch {
         self.ensure_norm(q, reach, keys);
         let key = keys.norm_key[q];
         let base = q * SEAT_CDF_SLOTS;
-        if self.cdf_keys[q][0] == key {
-            self.cdf_next[q] = 1;
-            return base;
-        }
-        if self.cdf_keys[q][1] == key {
-            self.cdf_next[q] = 0;
-            return base + 1;
+        if let Some(sub) = self.cdf_keys[q].iter().position(|&k| k == key) {
+            return base + sub;
         }
         let sub = self.cdf_next[q] as usize;
-        self.cdf_next[q] = (sub ^ 1) as u8;
+        self.cdf_next[q] = ((sub + 1) % SEAT_CDF_SLOTS) as u8;
         self.cdf_keys[q][sub] = key;
         let idx = base + sub;
-        packed.fill_seat_cdf(&self.seat_norm[q], &mut self.seat_cdfs[idx]);
+        packed.fill_seat_cdf(
+            &self.seat_norm[q],
+            keys.sample_window,
+            &mut self.seat_cdfs[idx],
+        );
         idx
     }
 
@@ -423,11 +648,17 @@ impl TraverseScratch {
             let key = keys.reach_key[q];
             let s = self.reach_sum(q, reach, key);
             plain *= s;
-            if self.cond_key[q] != key {
-                removal::conditioned_mass(reach, &mut self.seat_cond[q]);
-                self.cond_key[q] = key;
-            }
-            let cm = &self.seat_cond[q];
+            let sub = match self.cond_keys[q].iter().position(|&k| k == key) {
+                Some(s) => s,
+                None => {
+                    let s = self.cond_next[q] as usize;
+                    self.cond_next[q] = ((s + 1) % SEAT_CDF_SLOTS) as u8;
+                    self.cond_keys[q][s] = key;
+                    removal::conditioned_mass(reach, &mut self.seat_cond[q][s]);
+                    s
+                }
+            };
+            let cm = &self.seat_cond[q][sub];
             for (c, &m) in chance.iter_mut().zip(cm) {
                 *c *= m;
             }
@@ -449,15 +680,21 @@ impl TraverseScratch {
         self.ensure_norm(w, &reaches[w], keys);
         self.ensure_norm(x, &reaches[x], keys);
         let kw = keys.norm_key[w];
-        if self.bal_key[w] != kw {
-            let a = &self.seat_norm[w];
-            let dst = &mut self.seat_bal[w];
-            for (j, slot) in dst.iter_mut().enumerate() {
-                *slot = dot_f32(&bal[j * NUM_CLASSES..(j + 1) * NUM_CLASSES], a);
+        let sub = match self.bal_keys[w].iter().position(|&k| k == kw) {
+            Some(s) => s,
+            None => {
+                let s = self.bal_next[w] as usize;
+                self.bal_next[w] = ((s + 1) % SEAT_CDF_SLOTS) as u8;
+                self.bal_keys[w][s] = kw;
+                let a = &self.seat_norm[w];
+                let dst = &mut self.seat_bal[w][s];
+                for (j, entry) in dst.iter_mut().enumerate() {
+                    *entry = dot_f32(&bal[j * NUM_CLASSES..(j + 1) * NUM_CLASSES], a);
+                }
+                s
             }
-            self.bal_key[w] = kw;
-        }
-        let u = &self.seat_bal[w];
+        };
+        let u = &self.seat_bal[w][sub];
         let b = &self.seat_norm[x];
         let mut total = 0.0f32;
         for j in 0..NUM_CLASSES {
@@ -484,7 +721,8 @@ impl TraverseScratch {
         if m == 0 {
             return [1.0; NUM_CLASSES];
         }
-        self.bind_deck(packed);
+        let window = keys.sample_window;
+        self.bind_deck(packed, window);
         if self.seat_cdfs.len() < MAX_SEATS * SEAT_CDF_SLOTS {
             self.seat_cdfs.resize_with(MAX_SEATS * SEAT_CDF_SLOTS, || {
                 SeatCdf::new(packed.total_vecs)
@@ -506,59 +744,61 @@ impl TraverseScratch {
             }
         }
         let mut key_list = [(0usize, ReachKey::default()); 8];
+        let mut depth_list = [0u16; 8];
         let mut slot_list = [0usize; 8];
         for i in 0..m {
             key_list[i] = (ordered[i].0, ordered[i].1);
+            depth_list[i] = ordered[i].2;
             slot_list[i] = ordered[i].3;
         }
 
         match m {
-            1 => packed.equities_1(&self.seat_cdfs[slot_list[0]]),
-            2 => packed.equities_2(&self.seat_cdfs[slot_list[0]], &self.seat_cdfs[slot_list[1]]),
-            3 => {
-                let (c0, c1) = self.prefix_q2.linear_for(
-                    &key_list[..2],
-                    &slot_list[..2],
-                    &self.seat_cdfs,
-                    QUAD_T2,
-                    QUAD_W2,
-                    packed.total_vecs,
-                );
-                packed.finish_linear(c0, c1, &self.seat_cdfs[slot_list[2]])
-            }
-            4..=5 => {
-                let (c0, c1) = self.prefix_q3.linear_for(
-                    &key_list[..m - 1],
-                    &slot_list[..m - 1],
-                    &self.seat_cdfs,
-                    QUAD_T3,
-                    QUAD_W3,
-                    packed.total_vecs,
-                );
-                packed.finish_linear(c0, c1, &self.seat_cdfs[slot_list[m - 1]])
-            }
-            6..=7 => {
-                let (c0, c1) = self.prefix_q4.linear_for(
-                    &key_list[..m - 1],
-                    &slot_list[..m - 1],
-                    &self.seat_cdfs,
-                    QUAD_T4,
-                    QUAD_W4,
-                    packed.total_vecs,
-                );
-                packed.finish_linear(c0, c1, &self.seat_cdfs[slot_list[m - 1]])
-            }
-            _ => {
-                let (c0, c1) = self.prefix_q5.linear_for(
-                    &key_list[..m - 1],
-                    &slot_list[..m - 1],
-                    &self.seat_cdfs,
-                    QUAD_T,
-                    QUAD_W,
-                    packed.total_vecs,
-                );
-                packed.finish_linear(c0, c1, &self.seat_cdfs[slot_list[m - 1]])
-            }
+            1 => packed.equities_1(&self.seat_cdfs[slot_list[0]], window),
+            2 => packed.equities_2(
+                &self.seat_cdfs[slot_list[0]],
+                &self.seat_cdfs[slot_list[1]],
+                window,
+            ),
+            3 => self.prefix_q2.eval(
+                packed,
+                &key_list[..3],
+                &depth_list[..3],
+                &slot_list[..3],
+                &self.seat_cdfs,
+                QUAD_T2,
+                QUAD_W2,
+                window,
+            ),
+            4..=5 => self.prefix_q3.eval(
+                packed,
+                &key_list[..m],
+                &depth_list[..m],
+                &slot_list[..m],
+                &self.seat_cdfs,
+                QUAD_T3,
+                QUAD_W3,
+                window,
+            ),
+            6..=7 => self.prefix_q4.eval(
+                packed,
+                &key_list[..m],
+                &depth_list[..m],
+                &slot_list[..m],
+                &self.seat_cdfs,
+                QUAD_T4,
+                QUAD_W4,
+                window,
+            ),
+            _ => self.prefix_q5.eval(
+                packed,
+                &key_list[..m],
+                &depth_list[..m],
+                &slot_list[..m],
+                &self.seat_cdfs,
+                QUAD_T,
+                QUAD_W,
+                window,
+            ),
         }
     }
 }
@@ -589,6 +829,11 @@ fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 }
 
 impl PackedDeck {
+    pub(crate) fn shared_ref() -> &'static Self {
+        static PACKED: OnceLock<PackedDeck> = OnceLock::new();
+        PACKED.get_or_init(|| Self::from_deck(&CoupledDeck::shared()))
+    }
+
     pub(crate) fn shared() -> Arc<Self> {
         static PACKED: OnceLock<Arc<PackedDeck>> = OnceLock::new();
         PACKED
@@ -619,7 +864,12 @@ impl PackedDeck {
             }
             samples.push((g as u16, s, map));
         }
-        samples.sort_by_key(|&(g, s, _)| (g, s));
+        // Sort within each 32-sample rotation step so every 32-sample window
+        // preserves the exact canonical deal set of `gpu/sample_rotation.rs`
+        // while keeping dense 4-sample packing (<2% padding).
+        for chunk in samples.as_chunks_mut::<ROTATION_WINDOW_STEP>().0 {
+            chunk.sort_by_key(|&(g, s, _)| (g, s));
+        }
 
         let mut block_groups = [0u16; SAMPLE_BLOCKS];
         let mut block_off = [0u32; SAMPLE_BLOCKS + 1];
@@ -649,19 +899,18 @@ impl PackedDeck {
         }
     }
 
-    fn fill_seat_cdf(&self, dist: &[f32], out: &mut SeatCdf) {
+    fn fill_seat_cdf(&self, dist: &[f32], window: SampleWindow, out: &mut SeatCdf) {
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is available.
-            unsafe { self.fill_seat_cdf_avx2(dist, out) };
+            unsafe { self.fill_seat_cdf_avx2(dist, window, out) };
             return;
         }
-        self.fill_seat_cdf_portable(dist, out);
+        self.fill_seat_cdf_portable(dist, window, out);
     }
 
-    fn fill_seat_cdf_portable(&self, dist: &[f32], out: &mut SeatCdf) {
-        debug_assert_eq!(out.less.len(), self.total_vecs);
-        debug_assert_eq!(out.equal.len(), self.total_vecs);
+    fn fill_seat_cdf_portable(&self, dist: &[f32], window: SampleWindow, out: &mut SeatCdf) {
+        debug_assert_eq!(out.pairs.len(), self.total_vecs);
         let mut nz = [(0u8, 0.0f64); NUM_CLASSES];
         let mut nnz = 0usize;
         for (h, &v) in dist.iter().enumerate().take(NUM_CLASSES) {
@@ -672,30 +921,41 @@ impl PackedDeck {
         }
         let nz = &nz[..nnz];
         let mut eq = [Vec4::default(); NUM_CLASSES];
-        for b in 0..SAMPLE_BLOCKS {
-            let g_cnt = self.block_groups[b] as usize;
-            let off = self.block_off[b] as usize;
-            eq[..g_cnt].fill(Vec4::default());
-            let map = &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES];
-            for &(h, d) in nz {
-                // SAFETY: h < NUM_CLASSES and every lane in map[h] < g_cnt <= NUM_CLASSES.
-                unsafe {
-                    let g = *map.get_unchecked(h as usize);
-                    eq.get_unchecked_mut(g[0] as usize).0[0] += d;
-                    eq.get_unchecked_mut(g[1] as usize).0[1] += d;
-                    eq.get_unchecked_mut(g[2] as usize).0[2] += d;
-                    eq.get_unchecked_mut(g[3] as usize).0[3] += d;
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let off = self.block_off[b] as usize;
+                eq[..g_cnt].fill(Vec4::default());
+                let map = &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES];
+                let mut first = g_cnt;
+                for &(h, d) in nz {
+                    // SAFETY: h < NUM_CLASSES and every lane in map[h] < g_cnt <= NUM_CLASSES.
+                    unsafe {
+                        let g = *map.get_unchecked(h as usize);
+                        let g0 = g[0] as usize;
+                        let g1 = g[1] as usize;
+                        let g2 = g[2] as usize;
+                        let g3 = g[3] as usize;
+                        first = first.min(g0.min(g1).min(g2.min(g3)));
+                        eq.get_unchecked_mut(g0).0[0] += d;
+                        eq.get_unchecked_mut(g1).0[1] += d;
+                        eq.get_unchecked_mut(g2).0[2] += d;
+                        eq.get_unchecked_mut(g3).0[3] += d;
+                    }
                 }
-            }
-            let mut r = [0.0f64; 4];
-            for g in 0..g_cnt {
-                // SAFETY: g < g_cnt <= NUM_CLASSES and off + g < total_vecs.
-                unsafe {
-                    let e = eq.get_unchecked(g).0;
-                    *out.less.get_unchecked_mut(off + g) = Vec4(r);
-                    *out.equal.get_unchecked_mut(off + g) = Vec4(e);
-                    for lane in 0..4 {
-                        r[lane] += e[lane];
+                out.first_nz[b] = first as u8;
+                let mut r = [0.0f64; 4];
+                for g in first..g_cnt {
+                    // SAFETY: g < g_cnt <= NUM_CLASSES and off + g < total_vecs.
+                    unsafe {
+                        let e = eq.get_unchecked(g).0;
+                        *out.pairs.get_unchecked_mut(off + g) = CdfPair {
+                            less: Vec4(r),
+                            equal: Vec4(e),
+                        };
+                        for lane in 0..4 {
+                            r[lane] += e[lane];
+                        }
                     }
                 }
             }
@@ -704,7 +964,7 @@ impl PackedDeck {
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
-    unsafe fn fill_seat_cdf_avx2(&self, dist: &[f32], out: &mut SeatCdf) {
+    unsafe fn fill_seat_cdf_avx2(&self, dist: &[f32], window: SampleWindow, out: &mut SeatCdf) {
         #[cfg(target_arch = "x86")]
         use std::arch::x86::*;
         #[cfg(target_arch = "x86_64")]
@@ -721,96 +981,146 @@ impl PackedDeck {
         let nz = &nz[..nnz];
         let mut eq = [Vec4::default(); NUM_CLASSES];
         let zero = _mm256_setzero_pd();
-        for b in 0..SAMPLE_BLOCKS {
-            let g_cnt = self.block_groups[b] as usize;
-            let off = self.block_off[b] as usize;
-            for g in 0..g_cnt {
-                _mm256_store_pd(eq.get_unchecked_mut(g).0.as_mut_ptr(), zero);
-            }
-            let map = &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES];
-            for &(h, d) in nz {
-                let g = *map.get_unchecked(h as usize);
-                eq.get_unchecked_mut(g[0] as usize).0[0] += d;
-                eq.get_unchecked_mut(g[1] as usize).0[1] += d;
-                eq.get_unchecked_mut(g[2] as usize).0[2] += d;
-                eq.get_unchecked_mut(g[3] as usize).0[3] += d;
-            }
-            let mut run = zero;
-            for g in 0..g_cnt {
-                let ev = _mm256_load_pd(eq.get_unchecked(g).0.as_ptr());
-                _mm256_store_pd(out.less.get_unchecked_mut(off + g).0.as_mut_ptr(), run);
-                _mm256_store_pd(out.equal.get_unchecked_mut(off + g).0.as_mut_ptr(), ev);
-                run = _mm256_add_pd(run, ev);
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let off = self.block_off[b] as usize;
+                for g in 0..g_cnt {
+                    _mm256_store_pd(eq.get_unchecked_mut(g).0.as_mut_ptr(), zero);
+                }
+                let map = &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES];
+                let mut first = g_cnt;
+                for &(h, d) in nz {
+                    let g = *map.get_unchecked(h as usize);
+                    let g0 = g[0] as usize;
+                    let g1 = g[1] as usize;
+                    let g2 = g[2] as usize;
+                    let g3 = g[3] as usize;
+                    first = first.min(g0.min(g1).min(g2.min(g3)));
+                    eq.get_unchecked_mut(g0).0[0] += d;
+                    eq.get_unchecked_mut(g1).0[1] += d;
+                    eq.get_unchecked_mut(g2).0[2] += d;
+                    eq.get_unchecked_mut(g3).0[3] += d;
+                }
+                out.first_nz[b] = first as u8;
+                let mut run = zero;
+                for g in first..g_cnt {
+                    let ev = _mm256_load_pd(eq.get_unchecked(g).0.as_ptr());
+                    let dst = out.pairs.get_unchecked_mut(off + g);
+                    _mm256_store_pd(dst.less.0.as_mut_ptr(), run);
+                    _mm256_store_pd(dst.equal.0.as_mut_ptr(), ev);
+                    run = _mm256_add_pd(run, ev);
+                }
             }
         }
     }
 
-    fn equities_1(&self, c0: &SeatCdf) -> [f64; NUM_CLASSES] {
+    fn equities_1(&self, c0: &SeatCdf, window: SampleWindow) -> [f64; NUM_CLASSES] {
         let mut sums = [0.0f64; NUM_CLASSES];
         let mut gv = [Vec4::default(); NUM_CLASSES];
-        for b in 0..SAMPLE_BLOCKS {
-            let g_cnt = self.block_groups[b] as usize;
-            let off = self.block_off[b] as usize;
-            for g in 0..g_cnt {
-                let l = c0.less[off + g].0;
-                let e = c0.equal[off + g].0;
-                gv[g] = Vec4([
-                    l[0] + 0.5 * e[0],
-                    l[1] + 0.5 * e[1],
-                    l[2] + 0.5 * e[2],
-                    l[3] + 0.5 * e[3],
-                ]);
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let g_start = c0.first_nz[b] as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                if g_start > 0 {
+                    gv[..g_start].fill(Vec4::default());
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let p0 = &c0.pairs[off + g];
+                    let l = p0.less.0;
+                    let e = p0.equal.0;
+                    gv[g] = Vec4([
+                        l[0] + 0.5 * e[0],
+                        l[1] + 0.5 * e[1],
+                        l[2] + 0.5 * e[2],
+                        l[3] + 0.5 * e[3],
+                    ]);
+                }
+                scatter_block_vec4(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
             }
-            scatter_block_vec4(
-                &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
-                &gv,
-                &mut sums,
-            );
         }
-        scale_sums(&mut sums);
+        scale_sums(&mut sums, window.samples());
         sums
     }
 
-    fn equities_2(&self, c0: &SeatCdf, c1: &SeatCdf) -> [f64; NUM_CLASSES] {
+    fn equities_2(&self, c0: &SeatCdf, c1: &SeatCdf, window: SampleWindow) -> [f64; NUM_CLASSES] {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA are available.
+            return unsafe { self.equities_2_avx2_fma(c0, c1, window) };
+        }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is available.
-            return unsafe { self.equities_2_avx2(c0, c1) };
+            return unsafe { self.equities_2_avx2(c0, c1, window) };
         }
-        self.equities_2_portable(c0, c1)
+        self.equities_2_portable(c0, c1, window)
     }
 
-    fn equities_2_portable(&self, c0: &SeatCdf, c1: &SeatCdf) -> [f64; NUM_CLASSES] {
+    fn equities_2_portable(
+        &self,
+        c0: &SeatCdf,
+        c1: &SeatCdf,
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
         let mut sums = [0.0f64; NUM_CLASSES];
         let mut gv = [Vec4::default(); NUM_CLASSES];
-        for b in 0..SAMPLE_BLOCKS {
-            let g_cnt = self.block_groups[b] as usize;
-            let off = self.block_off[b] as usize;
-            for g in 0..g_cnt {
-                let l0 = c0.less[off + g].0;
-                let e0 = c0.equal[off + g].0;
-                let l1 = c1.less[off + g].0;
-                let e1 = c1.equal[off + g].0;
-                gv[g] = Vec4([
-                    (l0[0] + 0.5 * e0[0]) * (l1[0] + 0.5 * e1[0]) + ONE_TWELFTH * (e0[0] * e1[0]),
-                    (l0[1] + 0.5 * e0[1]) * (l1[1] + 0.5 * e1[1]) + ONE_TWELFTH * (e0[1] * e1[1]),
-                    (l0[2] + 0.5 * e0[2]) * (l1[2] + 0.5 * e1[2]) + ONE_TWELFTH * (e0[2] * e1[2]),
-                    (l0[3] + 0.5 * e0[3]) * (l1[3] + 0.5 * e1[3]) + ONE_TWELFTH * (e0[3] * e1[3]),
-                ]);
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let g_start = c0.first_nz[b].max(c1.first_nz[b]) as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                if g_start > 0 {
+                    gv[..g_start].fill(Vec4::default());
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let p0 = &c0.pairs[off + g];
+                    let p1 = &c1.pairs[off + g];
+                    let l0 = p0.less.0;
+                    let e0 = p0.equal.0;
+                    let l1 = p1.less.0;
+                    let e1 = p1.equal.0;
+                    gv[g] = Vec4([
+                        (l0[0] + 0.5 * e0[0]) * (l1[0] + 0.5 * e1[0])
+                            + ONE_TWELFTH * (e0[0] * e1[0]),
+                        (l0[1] + 0.5 * e0[1]) * (l1[1] + 0.5 * e1[1])
+                            + ONE_TWELFTH * (e0[1] * e1[1]),
+                        (l0[2] + 0.5 * e0[2]) * (l1[2] + 0.5 * e1[2])
+                            + ONE_TWELFTH * (e0[2] * e1[2]),
+                        (l0[3] + 0.5 * e0[3]) * (l1[3] + 0.5 * e1[3])
+                            + ONE_TWELFTH * (e0[3] * e1[3]),
+                    ]);
+                }
+                scatter_block_vec4(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
             }
-            scatter_block_vec4(
-                &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
-                &gv,
-                &mut sums,
-            );
         }
-        scale_sums(&mut sums);
+        scale_sums(&mut sums, window.samples());
         sums
     }
 
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     #[target_feature(enable = "avx2")]
-    unsafe fn equities_2_avx2(&self, c0: &SeatCdf, c1: &SeatCdf) -> [f64; NUM_CLASSES] {
+    unsafe fn equities_2_avx2(
+        &self,
+        c0: &SeatCdf,
+        c1: &SeatCdf,
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
         #[cfg(target_arch = "x86")]
         use std::arch::x86::*;
         #[cfg(target_arch = "x86_64")]
@@ -818,75 +1128,163 @@ impl PackedDeck {
 
         let mut sums = [0.0f64; NUM_CLASSES];
         let mut gv = [Vec4::default(); NUM_CLASSES];
+        let zero = _mm256_setzero_pd();
         let half = _mm256_set1_pd(0.5);
         let c12 = _mm256_set1_pd(ONE_TWELFTH);
-        for b in 0..SAMPLE_BLOCKS {
-            let g_cnt = self.block_groups[b] as usize;
-            let off = self.block_off[b] as usize;
-            for g in 0..g_cnt {
-                let idx = off + g;
-                let l0 = _mm256_load_pd(c0.less.get_unchecked(idx).0.as_ptr());
-                let e0 = _mm256_load_pd(c0.equal.get_unchecked(idx).0.as_ptr());
-                let l1 = _mm256_load_pd(c1.less.get_unchecked(idx).0.as_ptr());
-                let e1 = _mm256_load_pd(c1.equal.get_unchecked(idx).0.as_ptr());
-                let m0 = _mm256_add_pd(l0, _mm256_mul_pd(half, e0));
-                let m1 = _mm256_add_pd(l1, _mm256_mul_pd(half, e1));
-                let v = _mm256_add_pd(
-                    _mm256_mul_pd(m0, m1),
-                    _mm256_mul_pd(c12, _mm256_mul_pd(e0, e1)),
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let g_start = c0.first_nz[b].max(c1.first_nz[b]) as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                for g in 0..g_start {
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), zero);
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let idx = off + g;
+                    let p0 = c0.pairs.get_unchecked(idx);
+                    let p1 = c1.pairs.get_unchecked(idx);
+                    let l0 = _mm256_load_pd(p0.less.0.as_ptr());
+                    let e0 = _mm256_load_pd(p0.equal.0.as_ptr());
+                    let l1 = _mm256_load_pd(p1.less.0.as_ptr());
+                    let e1 = _mm256_load_pd(p1.equal.0.as_ptr());
+                    let a0 = _mm256_add_pd(l0, _mm256_mul_pd(half, e0));
+                    let a1 = _mm256_add_pd(l1, _mm256_mul_pd(half, e1));
+                    let v = _mm256_add_pd(
+                        _mm256_mul_pd(a0, a1),
+                        _mm256_mul_pd(c12, _mm256_mul_pd(e0, e1)),
+                    );
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), v);
+                }
+                scatter_block_vec4_avx2(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
                 );
-                _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), v);
             }
-            scatter_block_vec4_avx2(
-                &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
-                &gv,
-                &mut sums,
-            );
         }
-        scale_sums(&mut sums);
+        scale_sums(&mut sums, window.samples());
         sums
     }
 
-    fn finish_linear(&self, c0: &[Vec4], c1: &[Vec4], last: &SeatCdf) -> [f64; NUM_CLASSES] {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn equities_2_avx2_fma(
+        &self,
+        c0: &SeatCdf,
+        c1: &SeatCdf,
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let mut sums = [0.0f64; NUM_CLASSES];
+        let mut gv = [Vec4::default(); NUM_CLASSES];
+        let zero = _mm256_setzero_pd();
+        let half = _mm256_set1_pd(0.5);
+        let c12 = _mm256_set1_pd(ONE_TWELFTH);
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let g_start = c0.first_nz[b].max(c1.first_nz[b]) as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                for g in 0..g_start {
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), zero);
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let idx = off + g;
+                    let p0 = c0.pairs.get_unchecked(idx);
+                    let p1 = c1.pairs.get_unchecked(idx);
+                    let l0 = _mm256_load_pd(p0.less.0.as_ptr());
+                    let e0 = _mm256_load_pd(p0.equal.0.as_ptr());
+                    let l1 = _mm256_load_pd(p1.less.0.as_ptr());
+                    let e1 = _mm256_load_pd(p1.equal.0.as_ptr());
+                    let a0 = _mm256_fmadd_pd(half, e0, l0);
+                    let a1 = _mm256_fmadd_pd(half, e1, l1);
+                    let v = _mm256_fmadd_pd(c12, _mm256_mul_pd(e0, e1), _mm256_mul_pd(a0, a1));
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), v);
+                }
+                scatter_block_vec4_avx2(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
+            }
+        }
+        scale_sums(&mut sums, window.samples());
+        sums
+    }
+
+    fn finish_linear(
+        &self,
+        lin: &[LinPair],
+        lin_fnz: &[u8; SAMPLE_BLOCKS],
+        last: &SeatCdf,
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA are available.
+            return unsafe { self.finish_linear_avx2_fma(lin, lin_fnz, last, window) };
+        }
         #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
         if std::is_x86_feature_detected!("avx2") {
             // SAFETY: AVX2 is available.
-            return unsafe { self.finish_linear_avx2(c0, c1, last) };
+            return unsafe { self.finish_linear_avx2(lin, lin_fnz, last, window) };
         }
-        self.finish_linear_portable(c0, c1, last)
+        self.finish_linear_portable(lin, lin_fnz, last, window)
     }
 
     fn finish_linear_portable(
         &self,
-        c0: &[Vec4],
-        c1: &[Vec4],
+        lin: &[LinPair],
+        lin_fnz: &[u8; SAMPLE_BLOCKS],
         last: &SeatCdf,
+        window: SampleWindow,
     ) -> [f64; NUM_CLASSES] {
         let mut sums = [0.0f64; NUM_CLASSES];
         let mut gv = [Vec4::default(); NUM_CLASSES];
-        for b in 0..SAMPLE_BLOCKS {
-            let g_cnt = self.block_groups[b] as usize;
-            let off = self.block_off[b] as usize;
-            for (g, slot) in gv.iter_mut().enumerate().take(g_cnt) {
-                let idx = off + g;
-                let a0 = c0[idx].0;
-                let a1 = c1[idx].0;
-                let ll = last.less[idx].0;
-                let le = last.equal[idx].0;
-                *slot = Vec4([
-                    a0[0] * ll[0] + a1[0] * le[0],
-                    a0[1] * ll[1] + a1[1] * le[1],
-                    a0[2] * ll[2] + a1[2] * le[2],
-                    a0[3] * ll[3] + a1[3] * le[3],
-                ]);
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let g_start = lin_fnz[b].max(last.first_nz[b]) as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                if g_start > 0 {
+                    gv[..g_start].fill(Vec4::default());
+                }
+                let off = self.block_off[b] as usize;
+                for (g, slot) in gv.iter_mut().enumerate().take(g_cnt).skip(g_start) {
+                    let idx = off + g;
+                    let lp = &lin[idx];
+                    let cp = &last.pairs[idx];
+                    let a0 = lp.c0.0;
+                    let a1 = lp.c1.0;
+                    let ll = cp.less.0;
+                    let le = cp.equal.0;
+                    *slot = Vec4([
+                        a0[0] * ll[0] + a1[0] * le[0],
+                        a0[1] * ll[1] + a1[1] * le[1],
+                        a0[2] * ll[2] + a1[2] * le[2],
+                        a0[3] * ll[3] + a1[3] * le[3],
+                    ]);
+                }
+                scatter_block_vec4(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
             }
-            scatter_block_vec4(
-                &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
-                &gv,
-                &mut sums,
-            );
         }
-        scale_sums(&mut sums);
+        scale_sums(&mut sums, window.samples());
         sums
     }
 
@@ -894,9 +1292,10 @@ impl PackedDeck {
     #[target_feature(enable = "avx2")]
     unsafe fn finish_linear_avx2(
         &self,
-        c0: &[Vec4],
-        c1: &[Vec4],
+        lin: &[LinPair],
+        lin_fnz: &[u8; SAMPLE_BLOCKS],
         last: &SeatCdf,
+        window: SampleWindow,
     ) -> [f64; NUM_CLASSES] {
         #[cfg(target_arch = "x86")]
         use std::arch::x86::*;
@@ -905,25 +1304,480 @@ impl PackedDeck {
 
         let mut sums = [0.0f64; NUM_CLASSES];
         let mut gv = [Vec4::default(); NUM_CLASSES];
-        for b in 0..SAMPLE_BLOCKS {
-            let g_cnt = self.block_groups[b] as usize;
-            let off = self.block_off[b] as usize;
-            for g in 0..g_cnt {
-                let idx = off + g;
-                let a0 = _mm256_load_pd(c0.get_unchecked(idx).0.as_ptr());
-                let a1 = _mm256_load_pd(c1.get_unchecked(idx).0.as_ptr());
-                let ll = _mm256_load_pd(last.less.get_unchecked(idx).0.as_ptr());
-                let le = _mm256_load_pd(last.equal.get_unchecked(idx).0.as_ptr());
-                let v = _mm256_add_pd(_mm256_mul_pd(a0, ll), _mm256_mul_pd(a1, le));
-                _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), v);
+        let zero = _mm256_setzero_pd();
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let g_start = lin_fnz[b].max(last.first_nz[b]) as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                for g in 0..g_start {
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), zero);
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let idx = off + g;
+                    let lp = lin.get_unchecked(idx);
+                    let cp = last.pairs.get_unchecked(idx);
+                    let a0 = _mm256_load_pd(lp.c0.0.as_ptr());
+                    let a1 = _mm256_load_pd(lp.c1.0.as_ptr());
+                    let ll = _mm256_load_pd(cp.less.0.as_ptr());
+                    let le = _mm256_load_pd(cp.equal.0.as_ptr());
+                    let v = _mm256_add_pd(_mm256_mul_pd(a0, ll), _mm256_mul_pd(a1, le));
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), v);
+                }
+                scatter_block_vec4_avx2(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
             }
-            scatter_block_vec4_avx2(
-                &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
-                &gv,
-                &mut sums,
-            );
         }
-        scale_sums(&mut sums);
+        scale_sums(&mut sums, window.samples());
+        sums
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn finish_linear_avx2_fma(
+        &self,
+        lin: &[LinPair],
+        lin_fnz: &[u8; SAMPLE_BLOCKS],
+        last: &SeatCdf,
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let mut sums = [0.0f64; NUM_CLASSES];
+        let mut gv = [Vec4::default(); NUM_CLASSES];
+        let zero = _mm256_setzero_pd();
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let g_start = lin_fnz[b].max(last.first_nz[b]) as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                for g in 0..g_start {
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), zero);
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let idx = off + g;
+                    let lp = lin.get_unchecked(idx);
+                    let cp = last.pairs.get_unchecked(idx);
+                    let a0 = _mm256_load_pd(lp.c0.0.as_ptr());
+                    let a1 = _mm256_load_pd(lp.c1.0.as_ptr());
+                    let ll = _mm256_load_pd(cp.less.0.as_ptr());
+                    let le = _mm256_load_pd(cp.equal.0.as_ptr());
+                    let v = _mm256_fmadd_pd(a1, le, _mm256_mul_pd(a0, ll));
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), v);
+                }
+                scatter_block_vec4_avx2(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
+            }
+        }
+        scale_sums(&mut sums, window.samples());
+        sums
+    }
+
+    fn equities_3_fused(
+        &self,
+        c0: &SeatCdf,
+        c1: &SeatCdf,
+        c2: &SeatCdf,
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA are available.
+            return unsafe { self.equities_3_fused_avx2_fma(c0, c1, c2, window) };
+        }
+        self.equities_direct::<2>(&[c0, c1, c2], QUAD_T2, QUAD_W2, window)
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn equities_3_fused_avx2_fma(
+        &self,
+        c0: &SeatCdf,
+        c1: &SeatCdf,
+        c2: &SeatCdf,
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let mut sums = [0.0f64; NUM_CLASSES];
+        let mut gv = [Vec4::default(); NUM_CLASSES];
+        let zero = _mm256_setzero_pd();
+        let t0 = _mm256_set1_pd(QUAD_T2[0]);
+        let t1 = _mm256_set1_pd(QUAD_T2[1]);
+        let half = _mm256_set1_pd(0.5);
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let g_start = c0.first_nz[b].max(c1.first_nz[b]).max(c2.first_nz[b]) as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                for g in 0..g_start {
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), zero);
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let idx = off + g;
+                    let cp0 = c0.pairs.get_unchecked(idx);
+                    let cp1 = c1.pairs.get_unchecked(idx);
+                    let cp2 = c2.pairs.get_unchecked(idx);
+                    let l0 = _mm256_load_pd(cp0.less.0.as_ptr());
+                    let e0 = _mm256_load_pd(cp0.equal.0.as_ptr());
+                    let l1 = _mm256_load_pd(cp1.less.0.as_ptr());
+                    let e1 = _mm256_load_pd(cp1.equal.0.as_ptr());
+                    let l2 = _mm256_load_pd(cp2.less.0.as_ptr());
+                    let e2 = _mm256_load_pd(cp2.equal.0.as_ptr());
+                    let p0 = _mm256_mul_pd(
+                        _mm256_mul_pd(_mm256_fmadd_pd(t0, e0, l0), _mm256_fmadd_pd(t0, e1, l1)),
+                        _mm256_fmadd_pd(t0, e2, l2),
+                    );
+                    let p1 = _mm256_mul_pd(
+                        _mm256_mul_pd(_mm256_fmadd_pd(t1, e0, l0), _mm256_fmadd_pd(t1, e1, l1)),
+                        _mm256_fmadd_pd(t1, e2, l2),
+                    );
+                    let v = _mm256_mul_pd(half, _mm256_add_pd(p0, p1));
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), v);
+                }
+                scatter_block_vec4_avx2(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
+            }
+        }
+        scale_sums(&mut sums, window.samples());
+        sums
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_from_prod<const Q: usize>(
+        &self,
+        prod: &[[Vec4; Q]],
+        prod_fnz: &[u8; SAMPLE_BLOCKS],
+        tail: &[&SeatCdf],
+        points: [f64; Q],
+        weights: [f64; Q],
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA are available.
+            return unsafe {
+                self.finish_from_prod_avx2_fma::<Q>(prod, prod_fnz, tail, points, weights, window)
+            };
+        }
+        self.finish_from_prod_portable::<Q>(prod, prod_fnz, tail, points, weights, window)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_from_prod_portable<const Q: usize>(
+        &self,
+        prod: &[[Vec4; Q]],
+        prod_fnz: &[u8; SAMPLE_BLOCKS],
+        tail: &[&SeatCdf],
+        points: [f64; Q],
+        weights: [f64; Q],
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        let mut sums = [0.0f64; NUM_CLASSES];
+        let mut gv = [Vec4::default(); NUM_CLASSES];
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let mut g_start = prod_fnz[b];
+                for c in tail {
+                    g_start = g_start.max(c.first_nz[b]);
+                }
+                let g_start = g_start as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                if g_start > 0 {
+                    gv[..g_start].fill(Vec4::default());
+                }
+                let off = self.block_off[b] as usize;
+                for (g, slot) in gv.iter_mut().enumerate().take(g_cnt).skip(g_start) {
+                    let idx = off + g;
+                    let pr = &prod[idx];
+                    let mut p = [[0.0f64; 4]; Q];
+                    for k in 0..Q {
+                        p[k] = pr[k].0;
+                    }
+                    for c in tail {
+                        let cp = &c.pairs[idx];
+                        let l = cp.less.0;
+                        let e = cp.equal.0;
+                        for k in 0..Q {
+                            let t = points[k];
+                            for lane in 0..4 {
+                                p[k][lane] *= l[lane] + t * e[lane];
+                            }
+                        }
+                    }
+                    let mut acc = [0.0f64; 4];
+                    for k in 0..Q {
+                        let w = weights[k];
+                        for lane in 0..4 {
+                            acc[lane] += w * p[k][lane];
+                        }
+                    }
+                    *slot = Vec4(acc);
+                }
+                scatter_block_vec4(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
+            }
+        }
+        scale_sums(&mut sums, window.samples());
+        sums
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn finish_from_prod_avx2_fma<const Q: usize>(
+        &self,
+        prod: &[[Vec4; Q]],
+        prod_fnz: &[u8; SAMPLE_BLOCKS],
+        tail: &[&SeatCdf],
+        points: [f64; Q],
+        weights: [f64; Q],
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let mut sums = [0.0f64; NUM_CLASSES];
+        let mut gv = [Vec4::default(); NUM_CLASSES];
+        let zero = _mm256_setzero_pd();
+        let mut vt = [zero; Q];
+        let mut vw = [zero; Q];
+        for k in 0..Q {
+            vt[k] = _mm256_set1_pd(points[k]);
+            vw[k] = _mm256_set1_pd(weights[k]);
+        }
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let mut g_start = prod_fnz[b];
+                for c in tail {
+                    g_start = g_start.max(c.first_nz[b]);
+                }
+                let g_start = g_start as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                for g in 0..g_start {
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), zero);
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let idx = off + g;
+                    let pr = prod.get_unchecked(idx);
+                    let mut p = [zero; Q];
+                    for (k, slot) in p.iter_mut().enumerate() {
+                        *slot = _mm256_load_pd(pr.get_unchecked(k).0.as_ptr());
+                    }
+                    for c in tail {
+                        let cp = c.pairs.get_unchecked(idx);
+                        let l = _mm256_load_pd(cp.less.0.as_ptr());
+                        let e = _mm256_load_pd(cp.equal.0.as_ptr());
+                        for k in 0..Q {
+                            p[k] = _mm256_mul_pd(p[k], _mm256_fmadd_pd(vt[k], e, l));
+                        }
+                    }
+                    let mut acc = _mm256_mul_pd(vw[0], p[0]);
+                    for k in 1..Q {
+                        acc = _mm256_fmadd_pd(vw[k], p[k], acc);
+                    }
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), acc);
+                }
+                scatter_block_vec4_avx2(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
+            }
+        }
+        scale_sums(&mut sums, window.samples());
+        sums
+    }
+
+    fn equities_direct<const Q: usize>(
+        &self,
+        cdfs: &[&SeatCdf],
+        points: [f64; Q],
+        weights: [f64; Q],
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+            // SAFETY: AVX2 and FMA are available.
+            return unsafe { self.equities_direct_avx2_fma::<Q>(cdfs, points, weights, window) };
+        }
+        self.equities_direct_portable::<Q>(cdfs, points, weights, window)
+    }
+
+    fn equities_direct_portable<const Q: usize>(
+        &self,
+        cdfs: &[&SeatCdf],
+        points: [f64; Q],
+        weights: [f64; Q],
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        let mut sums = [0.0f64; NUM_CLASSES];
+        let mut gv = [Vec4::default(); NUM_CLASSES];
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let mut g_start = 0u8;
+                for c in cdfs {
+                    g_start = g_start.max(c.first_nz[b]);
+                }
+                let g_start = g_start as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                if g_start > 0 {
+                    gv[..g_start].fill(Vec4::default());
+                }
+                let off = self.block_off[b] as usize;
+                for (g, slot) in gv.iter_mut().enumerate().take(g_cnt).skip(g_start) {
+                    let idx = off + g;
+                    let cp0 = &cdfs[0].pairs[idx];
+                    let l0 = cp0.less.0;
+                    let e0 = cp0.equal.0;
+                    let mut p = [[0.0f64; 4]; Q];
+                    for k in 0..Q {
+                        let t = points[k];
+                        for lane in 0..4 {
+                            p[k][lane] = l0[lane] + t * e0[lane];
+                        }
+                    }
+                    for c in &cdfs[1..] {
+                        let cp = &c.pairs[idx];
+                        let l = cp.less.0;
+                        let e = cp.equal.0;
+                        for k in 0..Q {
+                            let t = points[k];
+                            for lane in 0..4 {
+                                p[k][lane] *= l[lane] + t * e[lane];
+                            }
+                        }
+                    }
+                    let mut acc = [0.0f64; 4];
+                    for k in 0..Q {
+                        let w = weights[k];
+                        for lane in 0..4 {
+                            acc[lane] += w * p[k][lane];
+                        }
+                    }
+                    *slot = Vec4(acc);
+                }
+                scatter_block_vec4(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
+            }
+        }
+        scale_sums(&mut sums, window.samples());
+        sums
+    }
+
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn equities_direct_avx2_fma<const Q: usize>(
+        &self,
+        cdfs: &[&SeatCdf],
+        points: [f64; Q],
+        weights: [f64; Q],
+        window: SampleWindow,
+    ) -> [f64; NUM_CLASSES] {
+        #[cfg(target_arch = "x86")]
+        use std::arch::x86::*;
+        #[cfg(target_arch = "x86_64")]
+        use std::arch::x86_64::*;
+
+        let mut sums = [0.0f64; NUM_CLASSES];
+        let mut gv = [Vec4::default(); NUM_CLASSES];
+        let zero = _mm256_setzero_pd();
+        let mut vt = [zero; Q];
+        let mut vw = [zero; Q];
+        for k in 0..Q {
+            vt[k] = _mm256_set1_pd(points[k]);
+            vw[k] = _mm256_set1_pd(weights[k]);
+        }
+        let first = cdfs[0];
+        let rest = &cdfs[1..];
+        for range in window.block_ranges() {
+            for b in range {
+                let g_cnt = self.block_groups[b] as usize;
+                let mut g_start = first.first_nz[b];
+                for c in rest {
+                    g_start = g_start.max(c.first_nz[b]);
+                }
+                let g_start = g_start as usize;
+                if g_start >= g_cnt {
+                    continue;
+                }
+                for g in 0..g_start {
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), zero);
+                }
+                let off = self.block_off[b] as usize;
+                for g in g_start..g_cnt {
+                    let idx = off + g;
+                    let cp0 = first.pairs.get_unchecked(idx);
+                    let l0 = _mm256_load_pd(cp0.less.0.as_ptr());
+                    let e0 = _mm256_load_pd(cp0.equal.0.as_ptr());
+                    let mut p = [zero; Q];
+                    for k in 0..Q {
+                        p[k] = _mm256_fmadd_pd(vt[k], e0, l0);
+                    }
+                    for c in rest {
+                        let cp = c.pairs.get_unchecked(idx);
+                        let l = _mm256_load_pd(cp.less.0.as_ptr());
+                        let e = _mm256_load_pd(cp.equal.0.as_ptr());
+                        for k in 0..Q {
+                            p[k] = _mm256_mul_pd(p[k], _mm256_fmadd_pd(vt[k], e, l));
+                        }
+                    }
+                    let mut acc = _mm256_mul_pd(vw[0], p[0]);
+                    for k in 1..Q {
+                        acc = _mm256_fmadd_pd(vw[k], p[k], acc);
+                    }
+                    _mm256_store_pd(gv.get_unchecked_mut(g).0.as_mut_ptr(), acc);
+                }
+                scatter_block_vec4_avx2(
+                    &self.block_map[b * NUM_CLASSES..(b + 1) * NUM_CLASSES],
+                    &gv,
+                    &mut sums,
+                );
+            }
+        }
+        scale_sums(&mut sums, window.samples());
         sums
     }
 
@@ -936,35 +1790,18 @@ impl PackedDeck {
         let mut cdfs: Vec<SeatCdf> = Vec::with_capacity(m);
         for dist in opponents {
             let mut c = SeatCdf::new(self.total_vecs);
-            self.fill_seat_cdf(dist, &mut c);
+            self.fill_seat_cdf(dist, SampleWindow::FULL, &mut c);
             cdfs.push(c);
         }
+        let refs: Vec<&SeatCdf> = cdfs.iter().collect();
         match m {
-            1 => self.equities_1(&cdfs[0]),
-            2 => self.equities_2(&cdfs[0], &cdfs[1]),
-            3 => self.equities_slice::<2>(&cdfs, QUAD_T2, QUAD_W2),
-            4..=5 => self.equities_slice::<3>(&cdfs, QUAD_T3, QUAD_W3),
-            6..=7 => self.equities_slice::<4>(&cdfs, QUAD_T4, QUAD_W4),
-            _ => self.equities_slice::<5>(&cdfs, QUAD_T, QUAD_W),
+            1 => self.equities_1(refs[0], SampleWindow::FULL),
+            2 => self.equities_2(refs[0], refs[1], SampleWindow::FULL),
+            3 => self.equities_3_fused(refs[0], refs[1], refs[2], SampleWindow::FULL),
+            4..=5 => self.equities_direct::<3>(&refs, QUAD_T3, QUAD_W3, SampleWindow::FULL),
+            6..=7 => self.equities_direct::<4>(&refs, QUAD_T4, QUAD_W4, SampleWindow::FULL),
+            _ => self.equities_direct::<5>(&refs, QUAD_T, QUAD_W, SampleWindow::FULL),
         }
-    }
-
-    fn equities_slice<const Q: usize>(
-        &self,
-        cdfs: &[SeatCdf],
-        points: [f64; Q],
-        weights: [f64; Q],
-    ) -> [f64; NUM_CLASSES] {
-        let mut prefix: [Vec<Vec4>; Q] =
-            std::array::from_fn(|_| vec![Vec4::default(); self.total_vecs]);
-        init_prefix_pair::<Q>(&cdfs[0], &cdfs[1], &mut prefix, points, self.total_vecs);
-        for c in &cdfs[2..cdfs.len() - 1] {
-            mul_prefix_in_place::<Q>(&mut prefix, c, points, self.total_vecs);
-        }
-        let mut c0 = vec![Vec4::default(); self.total_vecs];
-        let mut c1 = vec![Vec4::default(); self.total_vecs];
-        reduce_prefix_linear::<Q>(&prefix, &mut c0, &mut c1, points, weights, self.total_vecs);
-        self.finish_linear(&c0, &c1, &cdfs[cdfs.len() - 1])
     }
 }
 
@@ -998,38 +1835,55 @@ unsafe fn scatter_block_vec4_avx2(
 }
 
 #[inline]
-fn scale_sums(sums: &mut [f64; NUM_CLASSES]) {
-    let inv = 1.0 / (SAMPLES as f64);
+fn scale_sums(sums: &mut [f64; NUM_CLASSES], samples: usize) {
+    let inv = 1.0 / (samples as f64);
     for x in sums.iter_mut() {
         *x *= inv;
     }
 }
 
 fn init_prefix_pair<const Q: usize>(
+    packed: &PackedDeck,
     c0: &SeatCdf,
     c1: &SeatCdf,
-    dst: &mut [Vec<Vec4>; Q],
+    dst: &mut [[Vec4; Q]],
+    dst_fnz: &mut [u8; SAMPLE_BLOCKS],
     points: [f64; Q],
-    len: usize,
+    window: SampleWindow,
 ) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA are available.
+        unsafe { init_prefix_pair_avx2_fma::<Q>(packed, c0, c1, dst, dst_fnz, points, window) };
+        return;
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 is available.
-        unsafe { init_prefix_pair_avx2::<Q>(c0, c1, dst, points, len) };
+        unsafe { init_prefix_pair_avx2::<Q>(packed, c0, c1, dst, dst_fnz, points, window) };
         return;
     }
-    for i in 0..len {
-        let l0 = c0.less[i].0;
-        let e0 = c0.equal[i].0;
-        let l1 = c1.less[i].0;
-        let e1 = c1.equal[i].0;
-        for k in 0..Q {
-            let t = points[k];
-            let mut out = [0.0f64; 4];
-            for lane in 0..4 {
-                out[lane] = (l0[lane] + t * e0[lane]) * (l1[lane] + t * e1[lane]);
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = c0.first_nz[b].max(c1.first_nz[b]);
+            dst_fnz[b] = g_start;
+            let off = packed.block_off[b] as usize;
+            for g in g_start as usize..g_cnt {
+                let i = off + g;
+                let l0 = c0.pairs[i].less.0;
+                let e0 = c0.pairs[i].equal.0;
+                let l1 = c1.pairs[i].less.0;
+                let e1 = c1.pairs[i].equal.0;
+                for k in 0..Q {
+                    let t = points[k];
+                    let mut out = [0.0f64; 4];
+                    for lane in 0..4 {
+                        out[lane] = (l0[lane] + t * e0[lane]) * (l1[lane] + t * e1[lane]);
+                    }
+                    dst[i][k] = Vec4(out);
+                }
             }
-            dst[k][i] = Vec4(out);
         }
     }
 }
@@ -1037,11 +1891,13 @@ fn init_prefix_pair<const Q: usize>(
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn init_prefix_pair_avx2<const Q: usize>(
+    packed: &PackedDeck,
     c0: &SeatCdf,
     c1: &SeatCdf,
-    dst: &mut [Vec<Vec4>; Q],
+    dst: &mut [[Vec4; Q]],
+    dst_fnz: &mut [u8; SAMPLE_BLOCKS],
     points: [f64; Q],
-    len: usize,
+    window: SampleWindow,
 ) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
@@ -1052,58 +1908,143 @@ unsafe fn init_prefix_pair_avx2<const Q: usize>(
     for k in 0..Q {
         vt[k] = _mm256_set1_pd(points[k]);
     }
-    for i in 0..len {
-        let l0 = _mm256_load_pd(c0.less.get_unchecked(i).0.as_ptr());
-        let e0 = _mm256_load_pd(c0.equal.get_unchecked(i).0.as_ptr());
-        let l1 = _mm256_load_pd(c1.less.get_unchecked(i).0.as_ptr());
-        let e1 = _mm256_load_pd(c1.equal.get_unchecked(i).0.as_ptr());
-        for k in 0..Q {
-            let f0 = _mm256_add_pd(l0, _mm256_mul_pd(vt[k], e0));
-            let f1 = _mm256_add_pd(l1, _mm256_mul_pd(vt[k], e1));
-            _mm256_store_pd(
-                dst[k].get_unchecked_mut(i).0.as_mut_ptr(),
-                _mm256_mul_pd(f0, f1),
-            );
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = c0.first_nz[b].max(c1.first_nz[b]);
+            dst_fnz[b] = g_start;
+            let off = packed.block_off[b] as usize;
+            for g in g_start as usize..g_cnt {
+                let i = off + g;
+                let cp0 = c0.pairs.get_unchecked(i);
+                let cp1 = c1.pairs.get_unchecked(i);
+                let l0 = _mm256_load_pd(cp0.less.0.as_ptr());
+                let e0 = _mm256_load_pd(cp0.equal.0.as_ptr());
+                let l1 = _mm256_load_pd(cp1.less.0.as_ptr());
+                let e1 = _mm256_load_pd(cp1.equal.0.as_ptr());
+                let out = dst.get_unchecked_mut(i);
+                for (k, &vtk) in vt.iter().enumerate() {
+                    let f0 = _mm256_add_pd(l0, _mm256_mul_pd(vtk, e0));
+                    let f1 = _mm256_add_pd(l1, _mm256_mul_pd(vtk, e1));
+                    _mm256_store_pd(
+                        out.get_unchecked_mut(k).0.as_mut_ptr(),
+                        _mm256_mul_pd(f0, f1),
+                    );
+                }
+            }
         }
     }
 }
 
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn init_prefix_pair_avx2_fma<const Q: usize>(
+    packed: &PackedDeck,
+    c0: &SeatCdf,
+    c1: &SeatCdf,
+    dst: &mut [[Vec4; Q]],
+    dst_fnz: &mut [u8; SAMPLE_BLOCKS],
+    points: [f64; Q],
+    window: SampleWindow,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut vt = [_mm256_setzero_pd(); Q];
+    for k in 0..Q {
+        vt[k] = _mm256_set1_pd(points[k]);
+    }
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = c0.first_nz[b].max(c1.first_nz[b]);
+            dst_fnz[b] = g_start;
+            let off = packed.block_off[b] as usize;
+            for g in g_start as usize..g_cnt {
+                let i = off + g;
+                let cp0 = c0.pairs.get_unchecked(i);
+                let cp1 = c1.pairs.get_unchecked(i);
+                let l0 = _mm256_load_pd(cp0.less.0.as_ptr());
+                let e0 = _mm256_load_pd(cp0.equal.0.as_ptr());
+                let l1 = _mm256_load_pd(cp1.less.0.as_ptr());
+                let e1 = _mm256_load_pd(cp1.equal.0.as_ptr());
+                let out = dst.get_unchecked_mut(i);
+                for (k, &vtk) in vt.iter().enumerate() {
+                    let f0 = _mm256_fmadd_pd(vtk, e0, l0);
+                    let f1 = _mm256_fmadd_pd(vtk, e1, l1);
+                    _mm256_store_pd(
+                        out.get_unchecked_mut(k).0.as_mut_ptr(),
+                        _mm256_mul_pd(f0, f1),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn mul_prefix_step<const Q: usize>(
-    src: &[Vec<Vec4>; Q],
+    packed: &PackedDeck,
+    src: &[[Vec4; Q]],
+    src_fnz: &[u8; SAMPLE_BLOCKS],
     c: &SeatCdf,
-    dst: &mut [Vec<Vec4>; Q],
+    dst: &mut [[Vec4; Q]],
+    dst_fnz: &mut [u8; SAMPLE_BLOCKS],
     points: [f64; Q],
-    len: usize,
+    window: SampleWindow,
 ) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA are available.
+        unsafe {
+            mul_prefix_step_avx2_fma::<Q>(packed, src, src_fnz, c, dst, dst_fnz, points, window)
+        };
+        return;
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 is available.
-        unsafe { mul_prefix_step_avx2::<Q>(src, c, dst, points, len) };
+        unsafe { mul_prefix_step_avx2::<Q>(packed, src, src_fnz, c, dst, dst_fnz, points, window) };
         return;
     }
-    for i in 0..len {
-        let l = c.less[i].0;
-        let e = c.equal[i].0;
-        for k in 0..Q {
-            let t = points[k];
-            let sv = src[k][i].0;
-            let mut out = [0.0f64; 4];
-            for lane in 0..4 {
-                out[lane] = sv[lane] * (l[lane] + t * e[lane]);
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = src_fnz[b].max(c.first_nz[b]);
+            dst_fnz[b] = g_start;
+            let off = packed.block_off[b] as usize;
+            for g in g_start as usize..g_cnt {
+                let i = off + g;
+                let l = c.pairs[i].less.0;
+                let e = c.pairs[i].equal.0;
+                for k in 0..Q {
+                    let t = points[k];
+                    let sv = src[i][k].0;
+                    let mut out = [0.0f64; 4];
+                    for lane in 0..4 {
+                        out[lane] = sv[lane] * (l[lane] + t * e[lane]);
+                    }
+                    dst[i][k] = Vec4(out);
+                }
             }
-            dst[k][i] = Vec4(out);
         }
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
 unsafe fn mul_prefix_step_avx2<const Q: usize>(
-    src: &[Vec<Vec4>; Q],
+    packed: &PackedDeck,
+    src: &[[Vec4; Q]],
+    src_fnz: &[u8; SAMPLE_BLOCKS],
     c: &SeatCdf,
-    dst: &mut [Vec<Vec4>; Q],
+    dst: &mut [[Vec4; Q]],
+    dst_fnz: &mut [u8; SAMPLE_BLOCKS],
     points: [f64; Q],
-    len: usize,
+    window: SampleWindow,
 ) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
@@ -1114,52 +2055,41 @@ unsafe fn mul_prefix_step_avx2<const Q: usize>(
     for k in 0..Q {
         vt[k] = _mm256_set1_pd(points[k]);
     }
-    for i in 0..len {
-        let l = _mm256_load_pd(c.less.get_unchecked(i).0.as_ptr());
-        let e = _mm256_load_pd(c.equal.get_unchecked(i).0.as_ptr());
-        for k in 0..Q {
-            let sv = _mm256_load_pd(src[k].get_unchecked(i).0.as_ptr());
-            let f = _mm256_add_pd(l, _mm256_mul_pd(vt[k], e));
-            _mm256_store_pd(
-                dst[k].get_unchecked_mut(i).0.as_mut_ptr(),
-                _mm256_mul_pd(sv, f),
-            );
-        }
-    }
-}
-
-fn mul_prefix_in_place<const Q: usize>(
-    buf: &mut [Vec<Vec4>; Q],
-    c: &SeatCdf,
-    points: [f64; Q],
-    len: usize,
-) {
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    if std::is_x86_feature_detected!("avx2") {
-        // SAFETY: AVX2 is available.
-        unsafe { mul_prefix_in_place_avx2::<Q>(buf, c, points, len) };
-        return;
-    }
-    for i in 0..len {
-        let l = c.less[i].0;
-        let e = c.equal[i].0;
-        for k in 0..Q {
-            let t = points[k];
-            let slot = &mut buf[k][i].0;
-            for lane in 0..4 {
-                slot[lane] *= l[lane] + t * e[lane];
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = src_fnz[b].max(c.first_nz[b]);
+            dst_fnz[b] = g_start;
+            let off = packed.block_off[b] as usize;
+            for g in g_start as usize..g_cnt {
+                let i = off + g;
+                let cp = c.pairs.get_unchecked(i);
+                let l = _mm256_load_pd(cp.less.0.as_ptr());
+                let e = _mm256_load_pd(cp.equal.0.as_ptr());
+                let sp = src.get_unchecked(i);
+                let dp = dst.get_unchecked_mut(i);
+                for (k, &vtk) in vt.iter().enumerate() {
+                    let sv = _mm256_load_pd(sp.get_unchecked(k).0.as_ptr());
+                    let f = _mm256_add_pd(l, _mm256_mul_pd(vtk, e));
+                    _mm256_store_pd(dp.get_unchecked_mut(k).0.as_mut_ptr(), _mm256_mul_pd(sv, f));
+                }
             }
         }
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-#[target_feature(enable = "avx2")]
-unsafe fn mul_prefix_in_place_avx2<const Q: usize>(
-    buf: &mut [Vec<Vec4>; Q],
+#[target_feature(enable = "avx2,fma")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn mul_prefix_step_avx2_fma<const Q: usize>(
+    packed: &PackedDeck,
+    src: &[[Vec4; Q]],
+    src_fnz: &[u8; SAMPLE_BLOCKS],
     c: &SeatCdf,
+    dst: &mut [[Vec4; Q]],
+    dst_fnz: &mut [u8; SAMPLE_BLOCKS],
     points: [f64; Q],
-    len: usize,
+    window: SampleWindow,
 ) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
@@ -1170,58 +2100,92 @@ unsafe fn mul_prefix_in_place_avx2<const Q: usize>(
     for k in 0..Q {
         vt[k] = _mm256_set1_pd(points[k]);
     }
-    for i in 0..len {
-        let l = _mm256_load_pd(c.less.get_unchecked(i).0.as_ptr());
-        let e = _mm256_load_pd(c.equal.get_unchecked(i).0.as_ptr());
-        for k in 0..Q {
-            let ptr = buf[k].get_unchecked_mut(i).0.as_mut_ptr();
-            let sv = _mm256_load_pd(ptr);
-            let f = _mm256_add_pd(l, _mm256_mul_pd(vt[k], e));
-            _mm256_store_pd(ptr, _mm256_mul_pd(sv, f));
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = src_fnz[b].max(c.first_nz[b]);
+            dst_fnz[b] = g_start;
+            let off = packed.block_off[b] as usize;
+            for g in g_start as usize..g_cnt {
+                let i = off + g;
+                let cp = c.pairs.get_unchecked(i);
+                let l = _mm256_load_pd(cp.less.0.as_ptr());
+                let e = _mm256_load_pd(cp.equal.0.as_ptr());
+                let sp = src.get_unchecked(i);
+                let dp = dst.get_unchecked_mut(i);
+                for (k, &vtk) in vt.iter().enumerate() {
+                    let sv = _mm256_load_pd(sp.get_unchecked(k).0.as_ptr());
+                    let f = _mm256_fmadd_pd(vtk, e, l);
+                    _mm256_store_pd(dp.get_unchecked_mut(k).0.as_mut_ptr(), _mm256_mul_pd(sv, f));
+                }
+            }
         }
     }
 }
 
 fn reduce_prefix_linear<const Q: usize>(
-    prod: &[Vec<Vec4>; Q],
-    c0: &mut [Vec4],
-    c1: &mut [Vec4],
+    packed: &PackedDeck,
+    prod: &[[Vec4; Q]],
+    prod_fnz: &[u8; SAMPLE_BLOCKS],
+    lin: &mut [LinPair],
     points: [f64; Q],
     weights: [f64; Q],
-    len: usize,
+    window: SampleWindow,
 ) {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA are available.
+        unsafe {
+            reduce_prefix_linear_avx2_fma::<Q>(packed, prod, prod_fnz, lin, points, weights, window)
+        };
+        return;
+    }
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: AVX2 is available.
-        unsafe { reduce_prefix_linear_avx2::<Q>(prod, c0, c1, points, weights, len) };
+        unsafe {
+            reduce_prefix_linear_avx2::<Q>(packed, prod, prod_fnz, lin, points, weights, window)
+        };
         return;
     }
-    for i in 0..len {
-        let mut a0 = [0.0f64; 4];
-        let mut a1 = [0.0f64; 4];
-        for k in 0..Q {
-            let wk = weights[k];
-            let wtk = wk * points[k];
-            let pv = prod[k][i].0;
-            for lane in 0..4 {
-                a0[lane] += wk * pv[lane];
-                a1[lane] += wtk * pv[lane];
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = prod_fnz[b] as usize;
+            let off = packed.block_off[b] as usize;
+            for g in g_start..g_cnt {
+                let i = off + g;
+                let pr = &prod[i];
+                let mut a0 = [0.0f64; 4];
+                let mut a1 = [0.0f64; 4];
+                for k in 0..Q {
+                    let wk = weights[k];
+                    let wtk = wk * points[k];
+                    let pv = pr[k].0;
+                    for lane in 0..4 {
+                        a0[lane] += wk * pv[lane];
+                        a1[lane] += wtk * pv[lane];
+                    }
+                }
+                lin[i] = LinPair {
+                    c0: Vec4(a0),
+                    c1: Vec4(a1),
+                };
             }
         }
-        c0[i] = Vec4(a0);
-        c1[i] = Vec4(a1);
     }
 }
 
 #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
 unsafe fn reduce_prefix_linear_avx2<const Q: usize>(
-    prod: &[Vec<Vec4>; Q],
-    c0: &mut [Vec4],
-    c1: &mut [Vec4],
+    packed: &PackedDeck,
+    prod: &[[Vec4; Q]],
+    prod_fnz: &[u8; SAMPLE_BLOCKS],
+    lin: &mut [LinPair],
     points: [f64; Q],
     weights: [f64; Q],
-    len: usize,
+    window: SampleWindow,
 ) {
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
@@ -1234,16 +2198,72 @@ unsafe fn reduce_prefix_linear_avx2<const Q: usize>(
         vw[k] = _mm256_set1_pd(weights[k]);
         vwt[k] = _mm256_set1_pd(weights[k] * points[k]);
     }
-    for i in 0..len {
-        let mut a0 = _mm256_setzero_pd();
-        let mut a1 = _mm256_setzero_pd();
-        for k in 0..Q {
-            let pv = _mm256_load_pd(prod[k].get_unchecked(i).0.as_ptr());
-            a0 = _mm256_add_pd(a0, _mm256_mul_pd(vw[k], pv));
-            a1 = _mm256_add_pd(a1, _mm256_mul_pd(vwt[k], pv));
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = prod_fnz[b] as usize;
+            let off = packed.block_off[b] as usize;
+            for g in g_start..g_cnt {
+                let i = off + g;
+                let pr = prod.get_unchecked(i);
+                let mut a0 = _mm256_setzero_pd();
+                let mut a1 = _mm256_setzero_pd();
+                for k in 0..Q {
+                    let pv = _mm256_load_pd(pr.get_unchecked(k).0.as_ptr());
+                    a0 = _mm256_add_pd(a0, _mm256_mul_pd(vw[k], pv));
+                    a1 = _mm256_add_pd(a1, _mm256_mul_pd(vwt[k], pv));
+                }
+                let dst = lin.get_unchecked_mut(i);
+                _mm256_store_pd(dst.c0.0.as_mut_ptr(), a0);
+                _mm256_store_pd(dst.c1.0.as_mut_ptr(), a1);
+            }
         }
-        _mm256_store_pd(c0.get_unchecked_mut(i).0.as_mut_ptr(), a0);
-        _mm256_store_pd(c1.get_unchecked_mut(i).0.as_mut_ptr(), a1);
+    }
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn reduce_prefix_linear_avx2_fma<const Q: usize>(
+    packed: &PackedDeck,
+    prod: &[[Vec4; Q]],
+    prod_fnz: &[u8; SAMPLE_BLOCKS],
+    lin: &mut [LinPair],
+    points: [f64; Q],
+    weights: [f64; Q],
+    window: SampleWindow,
+) {
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+
+    let mut vw = [_mm256_setzero_pd(); Q];
+    let mut vwt = [_mm256_setzero_pd(); Q];
+    for k in 0..Q {
+        vw[k] = _mm256_set1_pd(weights[k]);
+        vwt[k] = _mm256_set1_pd(weights[k] * points[k]);
+    }
+    for range in window.block_ranges() {
+        for b in range {
+            let g_cnt = packed.block_groups[b] as usize;
+            let g_start = prod_fnz[b] as usize;
+            let off = packed.block_off[b] as usize;
+            for g in g_start..g_cnt {
+                let i = off + g;
+                let pr = prod.get_unchecked(i);
+                let pv0 = _mm256_load_pd(pr.get_unchecked(0).0.as_ptr());
+                let mut a0 = _mm256_mul_pd(vw[0], pv0);
+                let mut a1 = _mm256_mul_pd(vwt[0], pv0);
+                for k in 1..Q {
+                    let pv = _mm256_load_pd(pr.get_unchecked(k).0.as_ptr());
+                    a0 = _mm256_fmadd_pd(vw[k], pv, a0);
+                    a1 = _mm256_fmadd_pd(vwt[k], pv, a1);
+                }
+                let dst = lin.get_unchecked_mut(i);
+                _mm256_store_pd(dst.c0.0.as_mut_ptr(), a0);
+                _mm256_store_pd(dst.c1.0.as_mut_ptr(), a1);
+            }
+        }
     }
 }
 
@@ -1573,6 +2593,237 @@ mod tests {
             same[168] = 1.0;
             assert!((table.equities(&vec![same; n - 1])[168] - 1.0 / n as f64).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn per_seat_reach_keys_and_fused_prefix_match_exact_f64() {
+        let deck = CoupledDeck::shared();
+        let packed = PackedDeck::shared_ref();
+
+        // 1) Per-seat pass bumps isolate only the mutated seat while preserving
+        // unaffected seats' norm_key/reach_key across alternating passes.
+        let mut passes = ReachKeys::next_seat_passes(4);
+        let mut k0 = ReachKeys::from_seat_passes(4, &passes);
+        k0.set_child(0, 10, 1, false);
+        k0.set_child(2, 20, 2, false);
+        ReachKeys::bump_seat_pass(&mut passes, 0);
+        let mut k1 = ReachKeys::from_seat_passes(4, &passes);
+        k1.set_child(0, 10, 1, false);
+        k1.set_child(2, 20, 2, false);
+        assert_ne!(
+            k0.reach_key[0], k1.reach_key[0],
+            "bumped seat must change pass"
+        );
+        assert_ne!(
+            k0.norm_key[0], k1.norm_key[0],
+            "bumped seat must change norm_key"
+        );
+        assert_eq!(
+            k0.reach_key[2], k1.reach_key[2],
+            "unaffected seat must reuse reach_key"
+        );
+        assert_eq!(
+            k0.norm_key[2], k1.norm_key[2],
+            "unaffected seat must reuse norm_key"
+        );
+
+        // 2) Fused deep-tail / shallow-prefix evaluation matches exact CoupledDeck::equities
+        // across m = 1..=8 with mixed shallow (<=5) and deep (>5) opponent depths.
+        let reaches: Vec<Vec<f32>> = (0..8)
+            .map(|q| quadrature_test_range(q, q % 2 == 1))
+            .collect();
+        for m in 1..=8 {
+            let opp_seats: Vec<usize> = (0..m).collect();
+            let opp_dists: Vec<Vec<f32>> = opp_seats.iter().map(|&q| reaches[q].clone()).collect();
+            let expected = deck.equities(&opp_dists);
+
+            for deep_shift in [0u16, 4, 7] {
+                let mut keys = ReachKeys::new_pass(8);
+                for &q in &opp_seats {
+                    keys.set_child(q, 100 + q, deep_shift + q as u16, false);
+                }
+                let actual = with_traverse_scratch(|sc| {
+                    sc.multiway_equities(packed, &opp_seats, &reaches, &keys)
+                });
+                for h in 0..NUM_CLASSES {
+                    assert!(
+                        (actual[h] - expected[h]).abs() < 2e-12,
+                        "m={m} deep_shift={deep_shift} h={h}: {} vs {}",
+                        actual[h],
+                        expected[h]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sample_rotation_windows_average_to_full_1024_and_conserve_pot() {
+        let deck = CoupledDeck::shared();
+        let packed = PackedDeck::shared_ref();
+        let reaches: Vec<Vec<f32>> = (0..5).map(|q| quadrature_test_range(q, q == 2)).collect();
+
+        // Mean over all 32 windows (including wrap-around window 31 for 64 samples)
+        // must equal the full 1,024-sample exact equity to f64 precision.
+        for samples in [32u32, 64u32] {
+            for m in [2usize, 3, 4] {
+                let opp_seats: Vec<usize> = (0..m).collect();
+                let opp_dists: Vec<Vec<f32>> =
+                    opp_seats.iter().map(|&q| reaches[q].clone()).collect();
+                let full = deck.equities(&opp_dists);
+                let mut mean = [0.0f64; NUM_CLASSES];
+                let mut max_win_shift = 0.0f64;
+                for w in 0..ROTATION_WINDOWS {
+                    let mut keys = ReachKeys::new_pass(5);
+                    keys.sample_window = SampleWindow::from_window_index(w, samples);
+                    for &q in &opp_seats {
+                        keys.set_child(q, 50 + q, 2 + q as u16, false);
+                    }
+                    let eq = with_traverse_scratch(|sc| {
+                        sc.multiway_equities(packed, &opp_seats, &reaches, &keys)
+                    });
+                    for h in 0..NUM_CLASSES {
+                        mean[h] += eq[h] / ROTATION_WINDOWS as f64;
+                        max_win_shift = max_win_shift.max((eq[h] - full[h]).abs());
+                    }
+                }
+                assert!(
+                    max_win_shift > 1e-3,
+                    "windows must actually vary (samples={samples} m={m})"
+                );
+                for h in 0..NUM_CLASSES {
+                    assert!(
+                        (mean[h] - full[h]).abs() < 2e-12,
+                        "samples={samples} m={m} h={h}: window mean {} vs full {}",
+                        mean[h],
+                        full[h]
+                    );
+                }
+            }
+        }
+
+        // Every individual window (including wrap-around w=31 at 64 samples) conserves pot = 1.0.
+        for w in [0usize, 15, ROTATION_WINDOWS - 1] {
+            let mut pot = 0.0f64;
+            for p in 0..4 {
+                let opp_seats: Vec<usize> = (0..4).filter(|&q| q != p).collect();
+                let mut keys = ReachKeys::new_pass(4);
+                keys.sample_window = SampleWindow::from_window_index(w, 64);
+                for &q in &opp_seats {
+                    keys.set_child(q, 70 + q, 3 + q as u16, false);
+                }
+                let eq = with_traverse_scratch(|sc| {
+                    sc.multiway_equities(packed, &opp_seats, &reaches[..4], &keys)
+                });
+                pot += eq
+                    .iter()
+                    .zip(&reaches[p])
+                    .map(|(e, &r)| e * r as f64)
+                    .sum::<f64>();
+            }
+            assert!(
+                (pot - 1.0).abs() < 1e-6,
+                "window {w} pot conservation: {pot}"
+            );
+        }
+    }
+
+    #[test]
+    fn first_nz_zero_prefix_and_sparse_ranges_match_exact_f64() {
+        let deck = CoupledDeck::shared();
+        let packed = PackedDeck::shared_ref();
+
+        // Build tight sparse ranges (1, 2, 4, or 8 active classes with exact dyadic
+        // weights summing to 1.0 so f32 re-normalization in `ensure_norm` is exact)
+        // that push `first_nz[b] > 0` across most sample blocks, plus one dense range.
+        let mut sparse_reaches: Vec<Vec<f32>> = (0..8)
+            .map(|q| {
+                let mut r = vec![0.0f32; NUM_CLASSES];
+                let count = 1usize << (q % 4);
+                let w = 1.0f32 / count as f32;
+                for k in 0..count {
+                    let h = (q * 19 + k * 7) % NUM_CLASSES;
+                    r[h] = w;
+                }
+                debug_assert_eq!(r.iter().sum::<f32>(), 1.0);
+                r
+            })
+            .collect();
+
+        // Confirm that `first_nz` actually skips non-trivial zero prefixes on sparse ranges.
+        let mut probe = SeatCdf::new(packed.total_vecs);
+        packed.fill_seat_cdf(&sparse_reaches[0], SampleWindow::FULL, &mut probe);
+        assert!(
+            probe.first_nz.iter().any(|&v| v > 0),
+            "tight sparse range must produce non-zero first_nz bounds"
+        );
+
+        // Exactness across m = 1..=8 for both shallow PrefixPool hits (finish_linear,
+        // finish_from_prod) and deep fused/direct paths, including mixed dense + sparse.
+        let dense = quadrature_test_range(0, false);
+        sparse_reaches[7] = dense;
+        for m in 1..=8 {
+            let opp_seats: Vec<usize> = (0..m).collect();
+            let opp_dists: Vec<Vec<f32>> = opp_seats
+                .iter()
+                .map(|&q| sparse_reaches[q].clone())
+                .collect();
+            let expected = deck.old_five_point_equities(&opp_dists);
+
+            for deep_shift in [0u16, 4, 7] {
+                let mut keys = ReachKeys::new_pass(8);
+                for &q in &opp_seats {
+                    keys.set_child(q, 200 + q, deep_shift + q as u16, false);
+                }
+                let actual = with_traverse_scratch(|sc| {
+                    sc.multiway_equities(packed, &opp_seats, &sparse_reaches, &keys)
+                });
+                for h in 0..NUM_CLASSES {
+                    assert!(
+                        (actual[h] - expected[h]).abs() < 2e-12,
+                        "sparse first_nz mismatch m={m} deep_shift={deep_shift} h={h}: {} vs {}",
+                        actual[h],
+                        expected[h]
+                    );
+                }
+            }
+        }
+
+        // All-zero opponent edge case (`first_nz[b] == g_cnt` for every block) must
+        // cleanly skip all blocks and return exact zeros without stale buffer bleed.
+        let mut zero_cdf = SeatCdf::new(packed.total_vecs);
+        packed.fill_seat_cdf(
+            &vec![0.0f32; NUM_CLASSES],
+            SampleWindow::FULL,
+            &mut zero_cdf,
+        );
+        for b in 0..SAMPLE_BLOCKS {
+            assert_eq!(
+                zero_cdf.first_nz[b] as usize,
+                packed.block_groups[b] as usize
+            );
+        }
+        assert_eq!(
+            packed.equities_1(&zero_cdf, SampleWindow::FULL),
+            [0.0; NUM_CLASSES]
+        );
+        assert_eq!(
+            packed.equities_2(&probe, &zero_cdf, SampleWindow::FULL),
+            [0.0; NUM_CLASSES]
+        );
+        assert_eq!(
+            packed.equities_3_fused(&probe, &probe, &zero_cdf, SampleWindow::FULL),
+            [0.0; NUM_CLASSES]
+        );
+        assert_eq!(
+            packed.equities_direct::<3>(
+                &[&probe, &probe, &probe, &zero_cdf],
+                QUAD_T3,
+                QUAD_W3,
+                SampleWindow::from_window_index(ROTATION_WINDOWS - 1, 64),
+            ),
+            [0.0; NUM_CLASSES]
+        );
     }
 }
 

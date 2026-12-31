@@ -1041,6 +1041,19 @@ impl Arena {
 /// sequential (tasks get too small to be worth scheduling).
 const PAR_DEPTH: u32 = 7;
 
+/// Active fan-out depth adapted to the current Rayon thread pool size so low-core
+/// runs keep deep contiguous DFS locality while wide pools still scale out.
+#[inline]
+pub(super) fn par_depth_limit() -> u32 {
+    match rayon::current_num_threads() {
+        0..=1 => 0,
+        2 => 4,
+        3..=4 => 5,
+        5..=8 => 6,
+        _ => PAR_DEPTH,
+    }
+}
+
 /// True when every class takes the exact same positive power-of-two weight
 /// (`1.0`, `0.5`, `0.25`, ...): multiplying by a power of two shifts only the
 /// exponent bits, so the normalized distribution `r / sum(r)` is bit-identical
@@ -1152,6 +1165,11 @@ pub struct PreflopSolver {
     pub(crate) closing_focus_path: Vec<(usize, usize)>,
     /// Bitmask of seats owning at least one `KIND_ACTION` node in each node's subtree.
     pub(crate) subtree_actors: Vec<u32>,
+    /// Optional CPU rotating sample window for 3+ way learning passes,
+    /// mirroring `gpu/sample_rotation.rs` (`(samples, seed, active)`).
+    /// Evaluation paths (`action_values`, `node_view`, `gaps_and_evs`, `evs`)
+    /// always use all `multiway::SAMPLES` (1,024) canonical deals.
+    pub(crate) sample_rotation: Option<(u32, u64, bool)>,
 }
 
 /// The balanced model's pairwise shares for every class pair: the
@@ -1379,6 +1397,7 @@ impl PreflopSolver {
             closing_focus: None,
             closing_focus_path: Vec::new(),
             subtree_actors: Vec::new(),
+            sample_rotation: None,
         };
         let init = root_state(&s.cfg, n);
         // limits sampled once — reading /proc/meminfo per action node costs
@@ -1395,6 +1414,40 @@ impl PreflopSolver {
         s.regrets = Arena::new(s.arena_len);
         s.strat_sum = Arena::new(s.arena_len);
         Ok(s)
+    }
+
+    /// Learn on a rotating deterministic share of the 1,024 canonical multiway
+    /// deals during `iterate()` / `try_iterate()`, matching the GPU server's
+    /// `sample_rotation` schedule (`samples` must be a multiple of 32 in `32..1024`).
+    /// Evaluation paths (`evs`, `gaps_and_evs`, `action_values`, `node_view`)
+    /// always evaluate all 1,024 deals.
+    pub fn learn_on_samples(&mut self, samples: u32, seed: u64) -> Result<(), String> {
+        let s = samples as usize;
+        if s == 0 || s >= multiway::SAMPLES || !s.is_multiple_of(multiway::ROTATION_WINDOW_STEP) {
+            return Err(format!(
+                "sample rotation takes whole steps of {} samples in 32..{}, not {samples}",
+                multiway::ROTATION_WINDOW_STEP,
+                multiway::SAMPLES
+            ));
+        }
+        self.sample_rotation = Some((samples, seed, true));
+        Ok(())
+    }
+
+    /// Enable or disable an installed CPU sample rotation without losing its
+    /// configured `(samples, seed)`.
+    pub fn set_rotating(&mut self, on: bool) {
+        if let Some(rot) = self.sample_rotation.as_mut() {
+            rot.2 = on;
+        }
+    }
+
+    /// Active multiway sample count used during learning passes (1,024 when full).
+    pub fn learning_samples(&self) -> u32 {
+        match self.sample_rotation {
+            Some((samples, _, true)) => samples,
+            _ => multiway::SAMPLES as u32,
+        }
     }
 
     /// Versioned payoff identity; old saves retain their original model.
@@ -1485,8 +1538,8 @@ impl PreflopSolver {
         if self.rnr_active().is_some() && self.cfg.has_bounties() {
             MULTIWAY_SHARES_RNR_BOUNTY_HITS.with(|c| c.set(c.get() + 1));
         }
-        let packed = multiway::PackedDeck::shared();
-        scratch.multiway_equities(&packed, opp_seats, reaches, keys)
+        let packed = multiway::PackedDeck::shared_ref();
+        scratch.multiway_equities(packed, opp_seats, reaches, keys)
     }
 
     #[cfg(test)]
@@ -1708,8 +1761,10 @@ impl PreflopSolver {
     /// The hero is exempt from its own PROFILE (not from point locks): hero
     /// mode computes the seat's free max-exploit line.
     pub(crate) fn forced_sigma(&self, node: usize) -> Option<Vec<f32>> {
-        if let Some(l) = self.point_locks.get(&(node as u32)) {
-            return Some(l.clone());
+        if !self.point_locks.is_empty() {
+            if let Some(l) = self.point_locks.get(&(node as u32)) {
+                return Some(l.clone());
+            }
         }
         let nd = &self.nodes[node];
         if self.hero == Some(nd.actor as usize) {
@@ -2983,17 +3038,48 @@ impl PreflopSolver {
         ancestors_fixed: bool,
         focus_prune: bool,
     ) -> Option<Vec<f32>> {
+        let mut out = [0f32; NUM_CLASSES];
+        if self.traverse_into(
+            node,
+            p,
+            reaches,
+            keys,
+            mode,
+            depth,
+            ancestors_fixed,
+            focus_prune,
+            &mut out,
+        ) {
+            Some(out.to_vec())
+        } else {
+            None
+        }
+    }
+
+    /// Zero-allocation recursive traversal writing counterfactual values into `out`.
+    /// Uses stack buffers for `sigma`, `skipped`, saved reaches, and child values
+    /// (falling back to heap only when `na > 8`), eliminating millions of per-node
+    /// allocations on large 8-max trees while preserving bit-identical arithmetic.
+    #[allow(clippy::too_many_arguments)]
+    fn traverse_into(
+        &self,
+        node: usize,
+        p: usize,
+        reaches: &mut [Vec<f32>],
+        keys: &mut multiway::ReachKeys,
+        mode: u8,
+        depth: u32,
+        ancestors_fixed: bool,
+        focus_prune: bool,
+        out: &mut [f32; NUM_CLASSES],
+    ) -> bool {
         let kind = self.nodes[node].kind;
         if kind != KIND_ACTION {
-            let mut out = vec![0f32; NUM_CLASSES];
-            self.terminal_value_cached(node, p, reaches, keys, &mut out);
-            return Some(out);
+            self.terminal_value_cached(node, p, reaches, keys, out);
+            return true;
         }
-        // Stop check at the fan-out depths only (an atomic load per task,
-        // never per node). Returning None aborts the pass cleanly so no
-        // ancestor writes regrets or strat_sum from an interrupted branch.
         if depth < PAR_DEPTH && self.stop_requested() {
-            return None;
+            return false;
         }
         let (actor, na, data_off, child_start) = {
             let nd = &self.nodes[node];
@@ -3004,26 +3090,26 @@ impl PreflopSolver {
                 nd.child_start as usize,
             )
         };
-        let forced = self.forced_sigma(node);
+        let forced = if !self.point_locks.is_empty() || self.seat_profiles[actor].is_some() {
+            self.forced_sigma(node)
+        } else {
+            None
+        };
         let frozen = self.seat_frozen[actor];
-        let mut sigma = vec![0f32; na * NUM_CLASSES];
+        let mut sigma_stack = [0f32; 8 * NUM_CLASSES];
+        let mut sigma_heap = Vec::new();
+        let sigma: &mut [f32] = if na <= 8 {
+            &mut sigma_stack[..na * NUM_CLASSES]
+        } else {
+            sigma_heap.resize(na * NUM_CLASSES, 0.0);
+            &mut sigma_heap
+        };
         match &forced {
             Some(f) => sigma.copy_from_slice(f),
-            None if mode == 0 && !frozen => self.current_strategy(node, &mut sigma),
+            None if mode == 0 && !frozen => self.current_strategy(node, sigma),
             _ => sigma.copy_from_slice(&self.average_strategy(node)),
         }
 
-        // Regret-based pruning: an action with zero CURRENT mass for every
-        // class contributes exactly zero here (every terminal below sees
-        // zero reach from this actor, and the traverser's regret deltas
-        // inside are zero), so the subtree can be skipped — EXCEPT where
-        // the traversal needs it anyway: the traverser's own regret
-        // refresh (periodic, so pruned actions can revive) and mode 2,
-        // where best response deviates INTO zero-mass actions by design.
-        // At `forced_sigma` nodes, zero-mass actions are skipped from iter 0
-        // even when `prune == false` (except mode 2).
-        // When `focus_prune` is active (all strict ancestors of closing_focus
-        // are fixed), skip off-path sibling subtrees of strict ancestors.
         let updates_here = mode == 0 && forced.is_none() && !frozen;
         let focus_only = if focus_prune {
             self.closing_focus_path
@@ -3033,82 +3119,201 @@ impl PreflopSolver {
             None
         };
         let skip_zero = (self.prune || forced.is_some()) && na > 1;
-        let skipped: Vec<bool> = (0..na)
-            .map(|a| {
-                if focus_only.is_some_and(|only| a != only) {
-                    return true;
-                }
-                if !skip_zero {
-                    return false;
-                }
-                if actor == p {
-                    if mode == 2 || (mode == 3 && forced.is_none() && !frozen) {
-                        return false;
-                    }
-                    if updates_here
-                        && (self.iteration < PRUNE_WARMUP
-                            || self.iteration.is_multiple_of(PRUNE_REFRESH))
-                    {
-                        return false;
-                    }
-                }
-                sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES]
+        let mut skipped_stack = [false; 16];
+        let mut skipped_heap = Vec::new();
+        let skipped: &mut [bool] = if na <= 16 {
+            &mut skipped_stack[..na]
+        } else {
+            skipped_heap.resize(na, false);
+            &mut skipped_heap
+        };
+        let own_no_prune = actor == p
+            && (mode == 2
+                || (mode == 3 && forced.is_none() && !frozen)
+                || (updates_here
+                    && (self.iteration < PRUNE_WARMUP
+                        || self.iteration.is_multiple_of(PRUNE_REFRESH))));
+        for (a, slot) in skipped.iter_mut().enumerate() {
+            if focus_only.is_some_and(|only| a != only) {
+                *slot = true;
+            } else if !skip_zero || own_no_prune {
+                *slot = false;
+            } else {
+                *slot = sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES]
                     .iter()
-                    .all(|&x| x == 0.0)
-            })
-            .collect();
+                    .all(|&x| x == 0.0);
+            }
+        }
 
-        // whose reach scales into the children (p at own nodes for the
-        // strat-sum weighting; the actor's otherwise)
         let scaled = if actor == p { p } else { actor };
         let next_fixed = ancestors_fixed && (forced.is_some() || frozen);
-        let vals: Vec<Vec<f32>> = if actor == p && na == 2 {
-            match joint_allin::closing_allin_cfv(self, node, reaches, ancestors_fixed) {
-                Ok(Some(joint_vals)) => joint_vals,
-                Err(_) => return None,
-                Ok(None) => self.traverse_children(
-                    child_start,
-                    na,
-                    scaled,
+
+        // Fast path for non-traverser sequential nodes: accumulate directly into
+        // `out` with a single stack buffer for each child (zero per-action buffer).
+        if actor != p && !(depth < par_depth_limit() && na > 1) {
+            out.fill(0.0);
+            let mut saved = [0f32; NUM_CLASSES];
+            saved.copy_from_slice(&reaches[scaled]);
+            let saved_rk = keys.reach_key[scaled];
+            let saved_nk = keys.norm_key[scaled];
+            let saved_depth = keys.depth[scaled];
+            let next_depth = (depth + 1) as u16;
+            let mut child_out = [0f32; NUM_CLASSES];
+            for a in 0..na {
+                if skipped[a] {
+                    continue;
+                }
+                let child = self.children[child_start + a] as usize;
+                let sig = &sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES];
+                let uniform_pos = is_uniform_pow2_positive(sig);
+                let mut any_pos = false;
+                let dst = &mut reaches[scaled];
+                for h in 0..NUM_CLASSES {
+                    let v = saved[h] * sig[h];
+                    dst[h] = v;
+                    any_pos |= v > 0.0;
+                }
+                if !any_pos && (self.subtree_actors[child] & (1u32 << p)) == 0 {
+                    continue;
+                }
+                keys.norm_key[scaled] = saved_nk;
+                keys.depth[scaled] = saved_depth;
+                keys.set_child(scaled, child, next_depth, uniform_pos && any_pos);
+                if !self.traverse_into(
+                    child,
                     p,
                     reaches,
                     keys,
-                    &sigma,
-                    &skipped,
                     mode,
-                    depth,
+                    depth + 1,
                     next_fixed,
                     focus_prune,
-                )?,
+                    &mut child_out,
+                ) {
+                    reaches[scaled].copy_from_slice(&saved);
+                    keys.reach_key[scaled] = saved_rk;
+                    keys.norm_key[scaled] = saved_nk;
+                    keys.depth[scaled] = saved_depth;
+                    return false;
+                }
+                for h in 0..NUM_CLASSES {
+                    out[h] += child_out[h];
+                }
             }
+            reaches[scaled].copy_from_slice(&saved);
+            keys.reach_key[scaled] = saved_rk;
+            keys.norm_key[scaled] = saved_nk;
+            keys.depth[scaled] = saved_depth;
+            return true;
+        }
+
+        // Traverser sequential path with `na <= 8` and no closing joint override
+        let mut joint_vals_opt = None;
+        if actor == p && na == 2 {
+            match joint_allin::closing_allin_cfv(self, node, reaches, ancestors_fixed) {
+                Ok(Some(jv)) => joint_vals_opt = Some(jv),
+                Err(_) => return false,
+                Ok(None) => {}
+            }
+        }
+
+        let mut vals_stack = [[0f32; NUM_CLASSES]; 8];
+        let mut vals_heap: Vec<[f32; NUM_CLASSES]> = Vec::new();
+        let vals: &mut [[f32; NUM_CLASSES]] = if na <= 8 {
+            &mut vals_stack[..na]
         } else {
-            self.traverse_children(
+            vals_heap.resize(na, [0f32; NUM_CLASSES]);
+            &mut vals_heap
+        };
+
+        if let Some(jv) = joint_vals_opt {
+            for (dst, src) in vals.iter_mut().zip(jv) {
+                dst.copy_from_slice(&src);
+            }
+        } else if depth < par_depth_limit() && na > 1 {
+            let par_res = self.traverse_children(
                 child_start,
                 na,
                 scaled,
                 p,
                 reaches,
                 keys,
-                &sigma,
-                &skipped,
+                sigma,
+                skipped,
                 mode,
                 depth,
                 next_fixed,
                 focus_prune,
-            )?
-        };
+            );
+            let Some(par_vals) = par_res else {
+                return false;
+            };
+            for (dst, src) in vals.iter_mut().zip(par_vals) {
+                dst.copy_from_slice(&src);
+            }
+        } else {
+            let mut saved = [0f32; NUM_CLASSES];
+            saved.copy_from_slice(&reaches[scaled]);
+            let saved_rk = keys.reach_key[scaled];
+            let saved_nk = keys.norm_key[scaled];
+            let saved_depth = keys.depth[scaled];
+            let next_depth = (depth + 1) as u16;
+            for (a, val_slot) in vals.iter_mut().enumerate() {
+                if skipped[a] {
+                    val_slot.fill(0.0);
+                    continue;
+                }
+                let child = self.children[child_start + a] as usize;
+                let sig = &sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES];
+                let uniform_pos = is_uniform_pow2_positive(sig);
+                let mut any_pos = false;
+                let dst = &mut reaches[scaled];
+                for h in 0..NUM_CLASSES {
+                    let v = saved[h] * sig[h];
+                    dst[h] = v;
+                    any_pos |= v > 0.0;
+                }
+                if !any_pos && scaled != p && (self.subtree_actors[child] & (1u32 << p)) == 0 {
+                    val_slot.fill(0.0);
+                    continue;
+                }
+                keys.norm_key[scaled] = saved_nk;
+                keys.depth[scaled] = saved_depth;
+                keys.set_child(scaled, child, next_depth, uniform_pos && any_pos);
+                if !self.traverse_into(
+                    child,
+                    p,
+                    reaches,
+                    keys,
+                    mode,
+                    depth + 1,
+                    next_fixed,
+                    focus_prune,
+                    val_slot,
+                ) {
+                    reaches[scaled].copy_from_slice(&saved);
+                    keys.reach_key[scaled] = saved_rk;
+                    keys.norm_key[scaled] = saved_nk;
+                    keys.depth[scaled] = saved_depth;
+                    return false;
+                }
+            }
+            reaches[scaled].copy_from_slice(&saved);
+            keys.reach_key[scaled] = saved_rk;
+            keys.norm_key[scaled] = saved_nk;
+            keys.depth[scaled] = saved_depth;
+        }
 
         if actor == p {
-            let mut out = vec![0f32; NUM_CLASSES];
             if mode == 2 || (mode == 3 && forced.is_none() && !frozen) {
                 for h in 0..NUM_CLASSES {
                     let mut best = f32::NEG_INFINITY;
-                    for v in &vals {
+                    for v in vals.iter() {
                         best = best.max(v[h]);
                     }
                     out[h] = best;
                 }
-                return Some(out);
+                return true;
             }
             for h in 0..NUM_CLASSES {
                 let mut v = 0f32;
@@ -3123,7 +3328,7 @@ impl PreflopSolver {
                 unsafe {
                     for (a, va) in vals.iter().enumerate() {
                         if skipped[a] {
-                            continue; // pruned: no counterfactual values this pass
+                            continue;
                         }
                         for h in 0..NUM_CLASSES {
                             self.regrets
@@ -3136,15 +3341,15 @@ impl PreflopSolver {
                     }
                 }
             }
-            Some(out)
+            true
         } else {
-            let mut out = vec![0f32; NUM_CLASSES];
-            for v in &vals {
+            out.fill(0.0);
+            for v in vals.iter() {
                 for h in 0..NUM_CLASSES {
                     out[h] += v[h];
                 }
             }
-            Some(out)
+            true
         }
     }
 
@@ -3165,7 +3370,7 @@ impl PreflopSolver {
         focus_prune: bool,
     ) -> Option<Vec<Vec<f32>>> {
         let next_depth = (depth + 1) as u16;
-        if depth < PAR_DEPTH && na > 1 {
+        if depth < par_depth_limit() && na > 1 {
             let base: &[Vec<f32>] = reaches;
             let base_keys = *keys;
             (0..na)
@@ -3481,6 +3686,7 @@ impl PreflopSolver {
         } else {
             u32::MAX
         };
+        let mut seat_passes = multiway::ReachKeys::next_seat_passes(self.n);
         for p in 0..self.n {
             if self.seat_static(p) || (focus_seats & (1u32 << p)) == 0 {
                 continue;
@@ -3489,13 +3695,18 @@ impl PreflopSolver {
                 return false;
             }
             let mut reaches = self.root_reaches();
-            let mut keys = multiway::ReachKeys::new_pass(self.n);
+            let mut keys = multiway::ReachKeys::from_seat_passes(self.n, &seat_passes);
+            if let Some((samples, seed, true)) = self.sample_rotation {
+                keys.sample_window =
+                    multiway::SampleWindow::from_rotation(seed, self.iteration, p, samples);
+            }
             if self
                 .traverse_inner(0, p, &mut reaches, &mut keys, 0, 0, true, focus_prune)
                 .is_none()
             {
                 return false;
             }
+            multiway::ReachKeys::bump_seat_pass(&mut seat_passes, p);
         }
         if self.stop_requested() {
             return false;
@@ -6097,7 +6308,7 @@ impl PreflopSolver {
         next_fixed: bool,
     ) -> Option<Vec<CheckpointValues>> {
         let next_depth = (depth + 1) as u16;
-        if depth < PAR_DEPTH && na > 1 {
+        if depth < par_depth_limit() && na > 1 {
             let base: &[Vec<f32>] = reaches;
             let base_keys = *keys;
             (0..na)
@@ -6782,5 +6993,63 @@ mod sequential_norm_key_tests {
                 "sequential traverse_checkpoint_inner ({label}) node AVG diff {diff_ckpt_node:.3e} vs uncached ref"
             );
         }
+    }
+
+    #[test]
+    fn cpu_sample_rotation_api_validation_determinism_and_full_eval() {
+        let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+            "positions": ["CO", "BTN", "SB", "BB"],
+            "stack": 12.0,
+            "posts": [0.0, 0.0, 0.5, 1.0],
+            "ante": 0.0,
+            "limp": true,
+            "open_raises": [2.0],
+            "raise_mults": [],
+            "max_raises": 1,
+            "add_allin": true,
+            "allin_threshold": 0.85,
+            "rake_pct": 0.0,
+            "rake_cap": 0.0,
+            "card_removal": true,
+            "realization": "raw"
+        }))
+        .unwrap();
+        let eq = Arc::new(EquityTable::build(256));
+        let mut s1 = PreflopSolver::new(cfg.clone(), Arc::clone(&eq)).unwrap();
+        let mut s2 = PreflopSolver::new(cfg, eq).unwrap();
+
+        assert_eq!(s1.learning_samples(), multiway::SAMPLES as u32);
+        for bad in [0u32, 16, 33, 99, multiway::SAMPLES as u32] {
+            assert!(
+                s1.learn_on_samples(bad, 90211).is_err(),
+                "expected invalid sample count {bad} to be rejected"
+            );
+        }
+        assert_eq!(s1.learning_samples(), multiway::SAMPLES as u32);
+
+        s1.learn_on_samples(64, 90211).unwrap();
+        s2.learn_on_samples(64, 90211).unwrap();
+        assert_eq!(s1.learning_samples(), 64);
+
+        for _ in 0..4 {
+            s1.iterate();
+            s2.iterate();
+        }
+        assert_eq!(
+            s1.arena_snapshot(),
+            s2.arena_snapshot(),
+            "CPU sample rotation must be bit-deterministic for the same (samples, seed)"
+        );
+
+        // Evaluation APIs (`evs`, `gaps_and_evs`, `action_values`) must always
+        // read all 1,024 deals regardless of whether rotation is active.
+        let evs_on = s1.evs();
+        let av_on = s1.action_values(&[]).unwrap();
+        s1.set_rotating(false);
+        assert_eq!(s1.learning_samples(), multiway::SAMPLES as u32);
+        let evs_off = s1.evs();
+        let av_off = s1.action_values(&[]).unwrap();
+        assert_eq!(evs_on, evs_off);
+        assert_eq!(av_on, av_off);
     }
 }
