@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.8 - 2026-12-31
+
+- Preflop Lab: fixed a bug where one preflop action could reuse another action's cached hand range when a line was played at an equal frequency across all hands, preventing skewed equity, EV and strategy results during solving and accuracy checks.
+
 ## 1.71.7 - 2026-12-26
 
 - Preflop Lab: if a local copy of a leaf net or realization fit file in `cache/` is damaged or unreadable, loading now falls back to the fallback `cache/` copy instead of failing early.
