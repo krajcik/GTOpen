@@ -1571,10 +1571,32 @@ fn accelerated_preflop_icm_and_payout_net_match_reference_and_isolate_all_keys()
     let mut s_cw_repeat = PreflopSolver::new(c_cw.clone(), exact_table()).unwrap();
     s_cw_repeat.install_payout_net(Arc::clone(&pnet_a)).unwrap();
     let mut s_cw_ref = build_unaccelerated_solver(c_cw, exact_table(), Some(Arc::clone(&pnet_a)));
-    for _ in 0..8 {
+    let t = s_cw.icm.as_ref().unwrap();
+    let reference = s_cw_ref.icm.as_ref().unwrap();
+    assert!(t.terms.len() < t.terminal_count());
+    assert_eq!(t.terminal_count(), reference.terms.len());
+    assert_eq!(t.outcomes(), reference.outcomes());
+    assert_eq!(t.flat(&s_cw).unwrap().nodes.len(), t.terminal_count());
+    for step in 1..=8 {
         s_cw.iterate();
         s_cw_repeat.iterate();
         s_cw_ref.iterate();
+        if matches!(step, 1 | 4) {
+            let label = format!("4max_cw_{step}iter");
+            assert_strategies_match_reference(
+                &s_cw,
+                &s_cw_ref,
+                &[],
+                REFERENCE_CFR_FREQ_TOL,
+                &label,
+            );
+            for (v, expected) in s_cw.evs().iter().zip(s_cw_ref.evs()) {
+                assert!(
+                    (v - expected).abs() <= REFERENCE_CFR_FREQ_TOL,
+                    "{label}: {v} vs {expected}"
+                );
+            }
+        }
     }
     assert_eq!(s_cw.arena_snapshot(), s_cw_repeat.arena_snapshot());
     let (_, evs1) = s_cw.gaps_and_evs();

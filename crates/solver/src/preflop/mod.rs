@@ -1341,34 +1341,15 @@ impl PreflopSolver {
             None
         };
         let n = validate(&cfg)?;
-        // size pre-check with full numbers (build() re-guards as a backstop)
-        let est = estimate_tree(&cfg)?;
-        let mb = est.arena_len as f64 * 8.0 / 1e6;
+        // The build needs counts, not the GPU's per-seat range bitsets.
+        let est = count_tree(&cfg, n, false);
         let (lim_n, lim_mb) = (limit_nodes(), limit_arena_mb());
-        if est.truncated || est.nodes > lim_n || mb > lim_mb {
-            // name the limit that was actually hit and how to raise it
-            let which = if est.truncated || est.nodes > lim_n {
-                format!(
-                    "{}{} nodes exceeds the {lim_n}-node limit (env PREFLOP_MAX_NODES raises it)",
-                    if est.truncated { ">" } else { "~" },
-                    est.nodes
-                )
-            } else {
-                format!(
-                    "its solver tables need {mb:.0} MB of RAM and this computer can take \
-                     {lim_mb:.0} MB right now (env PREFLOP_MAX_ARENA_MB raises it)"
-                )
-            };
-            return Err(format!(
-                "preflop tree too large: {which}. Trim open sizes, raise \
-                 multipliers, the raise cap, or limps."
-            ));
-        }
+        let (nodes, children) = est.reserve_tree(lim_n, lim_mb)?;
         let mut s = PreflopSolver {
             cfg,
             eq,
-            nodes: Vec::new(),
-            children: Vec::new(),
+            nodes,
+            children,
             n,
             regrets: Arena::new(0),
             strat_sum: Arena::new(0),
@@ -5616,6 +5597,47 @@ pub struct TreeEstimate {
     pub gpu: GpuCounts,
 }
 
+impl TreeEstimate {
+    /// Reject even a partial count before reserving either buffer. Every non-root
+    /// node has one incoming edge. Growing geometrically instead can nearly
+    /// double the node storage and keeps both buffers live during a reallocation.
+    fn reserve_tree(&self, lim_n: u64, lim_mb: f64) -> Result<(Vec<PNode>, Vec<u32>), String> {
+        let mb = self.arena_len as f64 * 8.0 / 1e6;
+        if self.truncated || self.nodes > lim_n || mb > lim_mb {
+            // name the limit that was actually hit and how to raise it
+            let which = if self.truncated || self.nodes > lim_n {
+                format!(
+                    "{}{} nodes exceeds the {lim_n}-node limit (env PREFLOP_MAX_NODES raises it)",
+                    if self.truncated { ">" } else { "~" },
+                    self.nodes
+                )
+            } else {
+                format!(
+                    "its solver tables need {mb:.0} MB of RAM and this computer can take \
+                     {lim_mb:.0} MB right now (env PREFLOP_MAX_ARENA_MB raises it)"
+                )
+            };
+            return Err(format!(
+                "preflop tree too large: {which}. Trim open sizes, raise \
+                 multipliers, the raise cap, or limps."
+            ));
+        }
+        if self.nodes == 0 || self.nodes > u32::MAX as u64 || self.arena_len > isize::MAX as u64 / 4
+        {
+            return Err("preflop tree too large for node indices or solver tables".into());
+        }
+        let mut nodes = Vec::new();
+        let mut children = Vec::new();
+        nodes
+            .try_reserve_exact(self.nodes as usize)
+            .map_err(|e| format!("cannot reserve preflop nodes: {e}"))?;
+        children
+            .try_reserve_exact(self.nodes as usize - 1)
+            .map_err(|e| format!("cannot reserve preflop edges: {e}"))?;
+        Ok((nodes, children))
+    }
+}
+
 /// Counts from the estimate walk that size the GPU engine's tables, so the
 /// lab can say before a build whether a game fits the graphics card
 /// (`gpu::minimum_need_of`). They assume the default multiway model.
@@ -5651,7 +5673,10 @@ pub struct GpuCounts {
 /// included), so `truncated` always means "over the real limit" — absurd
 /// configs still return quickly because counting stops there.
 pub fn estimate_tree(cfg: &PreflopConfig) -> Result<TreeEstimate, String> {
-    let n = validate(cfg)?;
+    Ok(count_tree(cfg, validate(cfg)?, true))
+}
+
+fn count_tree(cfg: &PreflopConfig, n: usize, gpu_counts: bool) -> TreeEstimate {
     let cap = limit_nodes()
         .saturating_add(limit_nodes() / 10)
         .max(3_000_000);
@@ -5667,7 +5692,11 @@ pub fn estimate_tree(cfg: &PreflopConfig) -> Result<TreeEstimate, String> {
             gpu: GpuCounts::default(),
         },
         levels: Vec::new(),
-        tables: vec![Vec::new(); n],
+        tables: if gpu_counts {
+            vec![Vec::new(); n]
+        } else {
+            Vec::new()
+        },
     };
     // Each seat starts on its own root range table (0..n); an action writes
     // the actor a new one, numbered after the node it leads to.
@@ -5694,7 +5723,7 @@ pub fn estimate_tree(cfg: &PreflopConfig) -> Result<TreeEstimate, String> {
         est.gpu.multiway_seat_tables += count;
         est.gpu.multiway_max_seat_tables = est.gpu.multiway_max_seat_tables.max(count);
     }
-    Ok(est)
+    est
 }
 
 /// validate() allows 2..9 seats.
@@ -5708,7 +5737,7 @@ struct CountWalk<'a> {
     /// Action nodes per depth.
     levels: Vec<u64>,
     /// Per seat, the range tables of its opponents at multiway terminals
-    /// (one bit per table).
+    /// (one bit per table). Empty for the CPU build preflight.
     tables: Vec<Vec<u64>>,
 }
 
@@ -5728,7 +5757,9 @@ impl CountWalk<'_> {
             return; // fold-win terminal
         }
         let Some(actor) = next_actor_of(self.cfg, n, &st) else {
-            self.pot_share(&st, live, &sources);
+            if !self.tables.is_empty() {
+                self.pot_share(&st, live, &sources);
+            }
             return;
         };
         let acts = legal_actions_of(self.cfg, &st, actor);

@@ -360,6 +360,25 @@ fn enumerate(pots: &[(f64, u32)], k: usize, cur: &mut Vec<u8>, out: &mut Vec<Vec
     }
 }
 
+/// Different betting histories can settle to the same pots and contributions.
+/// Only the immutable payout data is shared: ranges, action nodes and the two
+/// learning tables remain separate. Compare all inputs to the terminal pricing
+/// below, including folded seats and the order of the side pots.
+fn same_settlement(a: &PNode, b: &PNode) -> bool {
+    a.kind == b.kind
+        && a.live == b.live
+        && a.winner == b.winner
+        && a.pot.to_bits() == b.pot.to_bits()
+        && a.invested
+            .iter()
+            .map(|x| x.to_bits())
+            .eq(b.invested.iter().map(|x| x.to_bits()))
+        && a.side_pots
+            .iter()
+            .map(|(x, mask)| (x.to_bits(), mask))
+            .eq(b.side_pots.iter().map(|(x, mask)| (x.to_bits(), mask)))
+}
+
 impl IcmTables {
     pub(super) fn build(s: &PreflopSolver, icm: &IcmConfig) -> IcmTables {
         let n = s.n;
@@ -387,6 +406,9 @@ impl IcmTables {
 
         let mut index = vec![u32::MAX; s.nodes.len()];
         let mut terms = Vec::new();
+        // Bounded direct-mapped cache of representative nodes (at most 4 MiB),
+        // not another copy of all the contributions. Collisions only cost a miss.
+        let mut representatives = vec![u32::MAX; s.nodes.len().min(1 << 20)];
         let mut endings = Endings {
             start: &start,
             chips,
@@ -407,6 +429,21 @@ impl IcmTables {
             if nd.kind != KIND_FOLD_WIN && nd.kind != KIND_POT_SHARE {
                 continue;
             }
+            let slot = {
+                use std::hash::{DefaultHasher, Hasher};
+                let mut h = DefaultHasher::new();
+                h.write_u32(nd.live);
+                for x in &nd.invested {
+                    h.write_u64(x.to_bits());
+                }
+                h.finish() as usize % representatives.len()
+            };
+            let prev = representatives[slot];
+            if prev != u32::MAX && same_settlement(&s.nodes[prev as usize], nd) {
+                index[node] = index[prev as usize];
+                continue;
+            }
+            representatives[slot] = node as u32;
             let pots = pots_of(nd);
             let (winners, term_refs) = endings.outcomes(&pots, &nd.invested);
             let mut stack_off = None;
@@ -486,6 +523,11 @@ impl IcmTables {
             split_refs.push(split);
         }
 
+        // The large construction-only indices are not needed while pricing.
+        drop(representatives);
+        drop(endings.keys);
+        drop(endings.bounty_keys);
+
         // Deduplicate final stacks by sorted alive-stack multiset: Malmuth–Harville
         // is symmetric under seat permutation, while busted-seat ordering is applied
         // afterward in O(n log n) using exact starting stacks and clockwise_bust_order.
@@ -516,6 +558,7 @@ impl IcmTables {
             });
             fin_to_alive.push(uid);
         }
+        drop(alive_map);
         let alive_slices: Vec<&[f64]> = unique_alive.iter().map(|(vals, k)| &vals[..*k]).collect();
         let alive_evs = malmuth_harville_cached_batch(&alive_slices, &groups, &icm.payouts);
 
@@ -548,6 +591,11 @@ impl IcmTables {
             }
             equities.push(eq);
         }
+
+        drop(alive_slices);
+        drop(alive_evs);
+        drop(unique_alive);
+        drop(fin_to_alive);
 
         let has_bounties = icm.bounties.is_some();
         let change = |end: &Ending, i: usize| -> f64 {
@@ -669,12 +717,15 @@ impl IcmTables {
 
     #[cfg_attr(not(feature = "gpu"), allow(dead_code))]
     pub(crate) fn terminal_count(&self) -> usize {
-        self.terms.len()
+        self.index.iter().filter(|&&id| id != u32::MAX).count()
     }
 
     fn outcomes(&self) -> usize {
-        self.terms
+        // The public summary, like the flat GPU layout, counts every path.
+        self.index
             .iter()
+            .filter(|&&id| id != u32::MAX)
+            .map(|&id| &self.terms[id as usize])
             .map(|t| t.outcomes.len() + t.stack_off.as_ref().map_or(0, |a| a.outcomes.len()))
             .sum()
     }

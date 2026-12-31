@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.10 - 2026-12-31
+
+- Preflop Lab uses less memory to build large games, especially when different bets lead to the same tournament payouts.
+
 ## 1.71.9 - 2026-12-31
 
 - Preflop Lab: when the same ranges meet in several pots, the CPU solver can reuse their winning chances instead of dealing the same boards again.

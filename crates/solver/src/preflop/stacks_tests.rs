@@ -320,6 +320,22 @@ fn estimate_matches_the_built_tree() {
     let est = estimate_tree(&c).unwrap();
     let s = PreflopSolver::new(c, table()).unwrap();
     assert_eq!(est.nodes as usize, s.nodes.len());
+    assert_eq!(est.arena_len as usize, s.arena_len);
+    assert_eq!(s.nodes.capacity(), s.nodes.len());
+    assert_eq!(s.children.capacity(), s.nodes.len() - 1);
+}
+
+#[test]
+fn preflight_refuses_before_reserving_the_tree() {
+    let mut est = estimate_tree(&three([30.0, 10.0, 30.0], &[2.5])).unwrap();
+    let error = |e: &TreeEstimate, nodes, mb| e.reserve_tree(nodes, mb).err().unwrap();
+    assert!(error(&est, est.nodes - 1, 2000.0).contains("node limit"));
+    assert!(error(&est, est.nodes, 0.0).contains("solver tables"));
+    est.truncated = true;
+    assert!(error(&est, u64::MAX, 2000.0).contains("node limit"));
+    est.truncated = false;
+    est.arena_len = u64::MAX;
+    assert!(error(&est, u64::MAX, f64::MAX).contains("too large"));
 }
 
 #[test]
