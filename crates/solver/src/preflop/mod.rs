@@ -1070,6 +1070,9 @@ pub(super) fn is_uniform_pow2_positive(slice: &[f32]) -> bool {
 const PRUNE_REFRESH: u32 = 8;
 const PRUNE_WARMUP: u32 = 32;
 
+// Like update mode 0, but no ancestor needs this pass's return value yet.
+const SEEK_UPDATE: u8 = 4;
+
 /// The hero's pre-hero arena blocks (regrets + strategy sums) and the table's
 /// iteration count, taken on hero entry so that leaving hero mode — or
 /// switching to another hero — puts the seat back on its SOLVED table
@@ -3073,6 +3076,13 @@ impl PreflopSolver {
         focus_prune: bool,
         out: &mut [f32; NUM_CLASSES],
     ) -> bool {
+        // The iteration discards the root CFV. Until p first acts, a branch
+        // without p cannot write either arena. After p acts even a branch
+        // where p folds can affect its regret (including ICM ladder value).
+        if mode == SEEK_UPDATE && self.subtree_actors[node] & (1 << p) == 0 {
+            out.fill(0.0);
+            return true;
+        }
         let kind = self.nodes[node].kind;
         if kind != KIND_ACTION {
             self.terminal_value_cached(node, p, reaches, keys, out);
@@ -3096,6 +3106,11 @@ impl PreflopSolver {
             None
         };
         let frozen = self.seat_frozen[actor];
+        let mode = if mode == SEEK_UPDATE && actor == p {
+            0
+        } else {
+            mode
+        };
         let mut sigma_stack = [0f32; 8 * NUM_CLASSES];
         let mut sigma_heap = Vec::new();
         let sigma: &mut [f32] = if na <= 8 {
@@ -3106,7 +3121,9 @@ impl PreflopSolver {
         };
         match &forced {
             Some(f) => sigma.copy_from_slice(f),
-            None if mode == 0 && !frozen => self.current_strategy(node, sigma),
+            None if matches!(mode, 0 | SEEK_UPDATE) && !frozen => {
+                self.current_strategy(node, sigma)
+            }
             _ => sigma.copy_from_slice(&self.average_strategy(node)),
         }
 
@@ -3686,6 +3703,8 @@ impl PreflopSolver {
         } else {
             u32::MAX
         };
+        // Alternating CFR: later players must see earlier players' new regrets.
+        // Share terminal work only for identical ordered opponent ranges.
         let mut seat_passes = multiway::ReachKeys::next_seat_passes(self.n);
         for p in 0..self.n {
             if self.seat_static(p) || (focus_seats & (1u32 << p)) == 0 {
@@ -3701,7 +3720,16 @@ impl PreflopSolver {
                     multiway::SampleWindow::from_rotation(seed, self.iteration, p, samples);
             }
             if self
-                .traverse_inner(0, p, &mut reaches, &mut keys, 0, 0, true, focus_prune)
+                .traverse_inner(
+                    0,
+                    p,
+                    &mut reaches,
+                    &mut keys,
+                    SEEK_UPDATE,
+                    0,
+                    true,
+                    focus_prune,
+                )
                 .is_none()
             {
                 return false;

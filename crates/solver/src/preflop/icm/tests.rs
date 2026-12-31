@@ -1948,6 +1948,27 @@ fn pko_8max_facing_3bet_cfg(stacks_chips: [u64; 8]) -> PreflopConfig {
     c
 }
 
+#[test]
+fn facing_3bet_alternating_sweep_matches_full_passes() {
+    let c = pko_8max_facing_3bet_cfg([10000; 8]);
+    let mut fast = PreflopSolver::new(c.clone(), exact_table()).unwrap();
+    let mut reference = PreflopSolver::new(c, exact_table()).unwrap();
+    assert_eq!(fast.subtree_actors[0], 0xff);
+    assert!(fast.try_iterate_inner());
+    reference.iterate_uncached_f64_reference();
+    let (regrets, sums) = fast.arena_snapshot();
+    let (expected_regrets, expected_sums) = reference.arena_snapshot();
+    for (name, actual, expected) in [
+        ("regrets", regrets, expected_regrets),
+        ("strategy sums", sums, expected_sums),
+    ] {
+        assert_eq!(actual.len(), expected.len());
+        for (i, (a, b)) in actual.iter().zip(expected).enumerate() {
+            assert_eq!(*a, b, "{name} at {i}");
+        }
+    }
+}
+
 const PKO_BENCH_PHASE_ENV: &str = "GTOPEN_PKO_BENCH_PHASE";
 const PKO_BENCH_PREFIX: &str = "PKO_BENCH_RESULT|";
 

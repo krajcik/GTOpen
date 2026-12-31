@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.9 - 2026-12-31
+
+- Preflop Lab: when the same ranges meet in several pots, the CPU solver can reuse their winning chances instead of dealing the same boards again.
+
 ## 1.71.8 - 2026-12-31
 
 - Preflop Lab: fixed a bug where one preflop action could reuse another action's cached hand range when a line was played at an equal frequency across all hands, preventing skewed equity, EV and strategy results during solving and accuracy checks.

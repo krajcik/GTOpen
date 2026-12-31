@@ -145,6 +145,7 @@ struct Vec4(pub [f64; 4]);
 /// particles are sorted by distinct rank-group count and packed four at a time
 /// so each [`Vec4`] holds four particles simultaneously with <0.5% padding.
 pub(crate) struct PackedDeck {
+    id: u64,
     block_groups: [u16; SAMPLE_BLOCKS],
     block_off: [u32; SAMPLE_BLOCKS + 1],
     pub(crate) total_vecs: usize,
@@ -486,8 +487,10 @@ impl<const Q: usize> PrefixPool<Q> {
 /// Per-thread scratch & lazy DFS cache borrowed ONLY inside `terminal_value_cached`
 /// (never across recursive calls or Rayon fan-outs).
 pub(crate) struct TraverseScratch {
-    deck_ptr: usize,
-    total_vecs: usize,
+    deck_id: u64,
+    // One result per opponent count and reduction path. Different traversers
+    // can have the same ordered distributions despite different seat keys.
+    equities: [Option<Box<EquityMemo>>; 16],
     active_window: SampleWindow,
     sum_key: [ReachKey; MAX_SEATS],
     seat_sum: [f64; MAX_SEATS],
@@ -498,6 +501,7 @@ pub(crate) struct TraverseScratch {
     seat_cond: Box<[[[f64; NUM_CLASSES]; SEAT_CDF_SLOTS]; MAX_SEATS]>,
     bal_keys: [[ReachKey; SEAT_CDF_SLOTS]; MAX_SEATS],
     bal_next: [u8; MAX_SEATS],
+    pair_odds: [[PairOdds; MAX_SEATS]; MAX_SEATS],
     seat_bal: Box<[[[f32; NUM_CLASSES]; SEAT_CDF_SLOTS]; MAX_SEATS]>,
     /// 2-way per-seat `SeatCdf` cache so deeper re-raise subtrees do not evict
     /// the ancestor reach of an earlier-acting seat.
@@ -510,11 +514,22 @@ pub(crate) struct TraverseScratch {
     prefix_q5: PrefixPool<5>,
 }
 
+#[derive(Default)]
+struct PairOdds {
+    keys: [ReachKey; 2],
+    value: f64,
+}
+
+struct EquityMemo {
+    ranges: Vec<[f32; NUM_CLASSES]>,
+    value: [f64; NUM_CLASSES],
+}
+
 impl TraverseScratch {
     fn new() -> Self {
         Self {
-            deck_ptr: 0,
-            total_vecs: 0,
+            deck_id: 0,
+            equities: Default::default(),
             active_window: SampleWindow::FULL,
             sum_key: [ReachKey::default(); MAX_SEATS],
             seat_sum: [0.0; MAX_SEATS],
@@ -525,6 +540,7 @@ impl TraverseScratch {
             seat_cond: Box::new([[[0.0; NUM_CLASSES]; SEAT_CDF_SLOTS]; MAX_SEATS]),
             bal_keys: [[ReachKey::default(); SEAT_CDF_SLOTS]; MAX_SEATS],
             bal_next: [0; MAX_SEATS],
+            pair_odds: Default::default(),
             seat_bal: Box::new([[[0.0; NUM_CLASSES]; SEAT_CDF_SLOTS]; MAX_SEATS]),
             cdf_keys: [[ReachKey::default(); SEAT_CDF_SLOTS]; MAX_SEATS],
             cdf_next: [0; MAX_SEATS],
@@ -537,10 +553,12 @@ impl TraverseScratch {
     }
 
     fn bind_deck(&mut self, packed: &PackedDeck, window: SampleWindow) {
-        let ptr = packed as *const PackedDeck as usize;
-        if self.deck_ptr != ptr || self.total_vecs != packed.total_vecs {
-            self.deck_ptr = ptr;
-            self.total_vecs = packed.total_vecs;
+        // A newly allocated deck can reuse the previous deck's address.
+        if self.deck_id != packed.id || self.active_window != window {
+            self.equities = Default::default();
+        }
+        if self.deck_id != packed.id {
+            self.deck_id = packed.id;
             self.cdf_keys = [[ReachKey::default(); SEAT_CDF_SLOTS]; MAX_SEATS];
             self.cdf_next = [0; MAX_SEATS];
             self.seat_cdfs.clear();
@@ -606,14 +624,7 @@ impl TraverseScratch {
     }
 
     #[inline]
-    fn ensure_seat_cdf(
-        &mut self,
-        packed: &PackedDeck,
-        q: usize,
-        reach: &[f32],
-        keys: &ReachKeys,
-    ) -> usize {
-        self.ensure_norm(q, reach, keys);
+    fn ensure_seat_cdf(&mut self, packed: &PackedDeck, q: usize, keys: &ReachKeys) -> usize {
         let key = keys.norm_key[q];
         let base = q * SEAT_CDF_SLOTS;
         if let Some(sub) = self.cdf_keys[q].iter().position(|&k| k == key) {
@@ -677,6 +688,13 @@ impl TraverseScratch {
         keys: &ReachKeys,
         reaches: &[Vec<f32>],
     ) -> f64 {
+        // Cache directed pairs only: reversing the dot product need not
+        // round like 1 - r. Pass IDs also isolate different ICM tables.
+        let pair = [keys.norm_key[w], keys.norm_key[x]];
+        let hit = &self.pair_odds[w][x];
+        if hit.keys == pair {
+            return hit.value;
+        }
         self.ensure_norm(w, &reaches[w], keys);
         self.ensure_norm(x, &reaches[x], keys);
         let kw = keys.norm_key[w];
@@ -704,7 +722,9 @@ impl TraverseScratch {
             }
             total += db * u[j];
         }
-        total as f64
+        let value = total as f64;
+        self.pair_odds[w][x] = PairOdds { keys: pair, value };
+        value
     }
 
     /// Cached exact `f64` multiway equities for the given live opponent seats.
@@ -731,10 +751,10 @@ impl TraverseScratch {
 
         // Order opponents by (depth_last_modified, seat) so the longest prefix
         // matches adjacent DFS siblings.
-        let mut ordered = [(0usize, ReachKey::default(), 0u16, 0usize); 8];
+        let mut ordered = [(0usize, ReachKey::default(), 0u16); 8];
         for (i, &q) in opp_seats.iter().enumerate() {
-            let slot = self.ensure_seat_cdf(packed, q, &reaches[q], keys);
-            ordered[i] = (q, keys.norm_key[q], keys.depth[q], slot);
+            self.ensure_norm(q, &reaches[q], keys);
+            ordered[i] = (q, keys.norm_key[q], keys.depth[q]);
         }
         for i in 1..m {
             let mut j = i;
@@ -743,16 +763,26 @@ impl TraverseScratch {
                 j -= 1;
             }
         }
+        // Keep the linear prefix reduction separate from the direct tail:
+        // even equivalent products need the same floating-point order.
+        let linear = m >= 3 && ordered[m - 2].2 <= SHALLOW_PREFIX_DEPTH;
+        let index = 2 * (m - 1) + usize::from(linear);
+        let ranges = || ordered[..m].iter().map(|&(q, _, _)| &self.seat_norm[q]);
+        if let Some(hit) = &self.equities[index] {
+            if hit.ranges.iter().eq(ranges()) {
+                return hit.value;
+            }
+        }
         let mut key_list = [(0usize, ReachKey::default()); 8];
         let mut depth_list = [0u16; 8];
         let mut slot_list = [0usize; 8];
         for i in 0..m {
             key_list[i] = (ordered[i].0, ordered[i].1);
             depth_list[i] = ordered[i].2;
-            slot_list[i] = ordered[i].3;
+            slot_list[i] = self.ensure_seat_cdf(packed, ordered[i].0, keys);
         }
 
-        match m {
+        let value = match m {
             1 => packed.equities_1(&self.seat_cdfs[slot_list[0]], window),
             2 => packed.equities_2(
                 &self.seat_cdfs[slot_list[0]],
@@ -799,7 +829,18 @@ impl TraverseScratch {
                 QUAD_W,
                 window,
             ),
-        }
+        };
+        let memo = self.equities[index].get_or_insert_with(|| {
+            Box::new(EquityMemo {
+                ranges: Vec::with_capacity(m),
+                value,
+            })
+        });
+        memo.ranges.clear();
+        memo.ranges
+            .extend(ordered[..m].iter().map(|&(q, _, _)| self.seat_norm[q]));
+        memo.value = value;
+        value
     }
 }
 
@@ -891,7 +932,9 @@ impl PackedDeck {
         }
         block_off[SAMPLE_BLOCKS] = cursor;
 
+        static NEXT_DECK: AtomicU64 = AtomicU64::new(1);
         Self {
+            id: NEXT_DECK.fetch_add(1, Ordering::Relaxed),
             block_groups,
             block_off,
             total_vecs: cursor as usize,
@@ -2626,6 +2669,18 @@ mod tests {
             k0.norm_key[2], k1.norm_key[2],
             "unaffected seat must reuse norm_key"
         );
+
+        // Different traversers, identical normalized opponents: reuse the
+        // complete result without even building CDFs for the new seats.
+        let mut sc = TraverseScratch::new();
+        let mut equal = vec![quadrature_test_range(0, false); 4];
+        let first = sc.multiway_equities(packed, &[0, 1], &equal, &k0);
+        let before = sc.cdf_keys;
+        assert_eq!(first, sc.multiway_equities(packed, &[2, 3], &equal, &k1));
+        assert_eq!(before, sc.cdf_keys);
+        equal[3] = quadrature_test_range(3, true);
+        k1.set_child(3, 30, 3, false);
+        assert_ne!(first, sc.multiway_equities(packed, &[2, 3], &equal, &k1));
 
         // 2) Fused deep-tail / shallow-prefix evaluation matches exact CoupledDeck::equities
         // across m = 1..=8 with mixed shallow (<=5) and deep (>5) opponent depths.
