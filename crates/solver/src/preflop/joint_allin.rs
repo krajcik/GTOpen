@@ -1882,9 +1882,9 @@ fn build_spot_from_solver(
         .map(|i| s.cfg.stack_of(i) + s.cfg.ante_of(i))
         .collect();
     let antes: Vec<f64> = (0..n).map(|i| s.cfg.ante_of(i)).collect();
-    let mut call_invested = nd.invested.clone();
+    let mut call_invested = nd.invested.to_vec();
     call_invested[info.actor] = nd.actions[info.call_idx].to + s.cfg.ante_of(info.actor);
-    let fold_invested = nd.invested.clone();
+    let fold_invested = nd.invested.to_vec();
     let mut opponent_ranges = Vec::new();
     for (q, reach) in reaches.iter().enumerate().take(n) {
         if q != info.actor && cnd.live & (1 << q) != 0 {

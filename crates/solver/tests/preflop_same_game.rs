@@ -125,7 +125,7 @@ fn tree_print(s: &PreflopSolver) -> u64 {
         for a in &nd.actions {
             h.bytes(a.kind.as_bytes());
             h.f(a.to);
-            h.bytes(a.label.as_bytes());
+            h.bytes(a.label().as_bytes());
         }
     }
     h.0

@@ -86,7 +86,7 @@ fn collect(
         "pot":n.pot,"invested":invested,"original_invested":n.invested,
         "original_live":n.live,"winner":winner,"original_winner":n.winner,
         "r":[n.r.get(seats[0]),n.r.get(seats[1])],"leaf":leaf,
-        "actions":n.actions.iter().map(|a|json!({"kind":a.kind,"to":a.to,"label":a.label})).collect::<Vec<_>>()});
+        "actions":n.actions.iter().map(|a|json!({"kind":a.kind,"to":a.to,"label":a.label()})).collect::<Vec<_>>()});
     local
 }
 

@@ -26,7 +26,7 @@ fn collect(s: &PreflopSolver, i: usize, path: Vec<usize>, nodes: &mut Vec<Value>
         "original_invested":n.invested,"original_live":n.live,
         "winner":if n.winner==1 {0} else {1},"original_winner":n.winner,
         "r":[n.r.get(1),n.r.get(2)],
-        "actions":n.actions.iter().map(|a|json!({"kind":a.kind,"to":a.to,"label":a.label})).collect::<Vec<_>>()});
+        "actions":n.actions.iter().map(|a|json!({"kind":a.kind,"to":a.to,"label":a.label()})).collect::<Vec<_>>()});
     local
 }
 

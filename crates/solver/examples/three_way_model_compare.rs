@@ -121,7 +121,7 @@ fn main() {
                 let mut node = 0;
                 path.iter()
                     .map(|&a| {
-                        let l = coupled.nodes[node].actions[a].label.clone();
+                        let l = coupled.nodes[node].actions[a].label();
                         node = coupled.child(node, a);
                         l
                     })
@@ -149,7 +149,7 @@ fn main() {
                                 "[{}] {who} {} {}: {:.0}%→{:.0}%",
                                 line.join(" · "),
                                 class_label(h),
-                                act.label,
+                                act.label(),
                                 100.0 * sc[a * NUM_CLASSES + h],
                                 100.0 * st[a * NUM_CLASSES + h]
                             ),

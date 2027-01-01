@@ -32,6 +32,7 @@ pub mod leafnet;
 pub mod leafnet_catalog;
 pub mod reference;
 pub use leaf_model::{FlopLeaf, FlopLeaf3, LeafRefresh, LeafTerminalSums};
+pub(crate) mod compact_arena;
 mod continuation;
 mod pairwise;
 pub mod removal;
@@ -589,33 +590,281 @@ pub struct LimpContextPolicy {
     pub policy: BucketPolicy,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// Compact 1-byte representation of a preflop action kind (`"fold"`, `"check"`,
+/// `"call"`, `"raise"`, `"jam"`). Eliminates per-edge heap `String` allocations while
+/// remaining API-compatible with `&str` comparisons, `.as_str()`, `Deref<Target = str>`,
+/// and JSON serialization.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ActionKind {
+    Fold = 0,
+    Check = 1,
+    Call = 2,
+    Raise = 3,
+    Jam = 4,
+}
+
+impl ActionKind {
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fold => "fold",
+            Self::Check => "check",
+            Self::Call => "call",
+            Self::Raise => "raise",
+            Self::Jam => "jam",
+        }
+    }
+}
+
+impl std::ops::Deref for ActionKind {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for ActionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::fmt::Debug for ActionKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl PartialEq<str> for ActionKind {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<&str> for ActionKind {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<String> for ActionKind {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl PartialEq<ActionKind> for &str {
+    #[inline]
+    fn eq(&self, other: &ActionKind) -> bool {
+        *self == other.as_str()
+    }
+}
+
+impl PartialEq<ActionKind> for String {
+    #[inline]
+    fn eq(&self, other: &ActionKind) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Serialize for ActionKind {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct PAction {
     /// "fold" | "check" | "call" | "raise" | "jam"
-    pub kind: String,
+    pub kind: ActionKind,
+    /// Compact label discriminator (0 = default; for Call: 1 = Limp, 2 = Call all-in;
+    /// for Raise: prior `raises` count, 0 => "Raise", r >= 1 => "{r+2}-bet").
+    label_meta: u8,
     /// TO-amount in bb (raises/jams; call amount for calls).
     pub to: f64,
-    pub label: String,
+}
+
+impl PAction {
+    #[inline]
+    pub fn label(&self) -> String {
+        match self.kind {
+            ActionKind::Fold => "Fold".into(),
+            ActionKind::Check => "Check".into(),
+            ActionKind::Call => match self.label_meta {
+                2 => format!("Call all-in {}", trim(self.to)),
+                1 => format!("Limp {}", trim(self.to)),
+                _ => format!("Call {}", trim(self.to)),
+            },
+            ActionKind::Raise => {
+                if self.label_meta == 0 {
+                    format!("Raise {}", trim(self.to))
+                } else {
+                    format!("{}-bet {}", self.label_meta + 2, trim(self.to))
+                }
+            }
+            ActionKind::Jam => format!("All-in {}", trim(self.to)),
+        }
+    }
+}
+
+impl Serialize for PAction {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut st = serializer.serialize_struct("PAction", 3)?;
+        st.serialize_field("kind", &self.kind)?;
+        st.serialize_field("to", &self.to)?;
+        st.serialize_field("label", &self.label())?;
+        st.end()
+    }
+}
+
+/// Thin 8-byte `Arc`-backed slice for per-seat values (`len <= MAX_SEATS = 9`),
+/// halving the in-node pointer size vs `Arc<[T]>` with zero `unsafe`.
+#[derive(Debug)]
+pub struct ThinSeats<T>(Arc<ThinSeatsInner<T>>);
+
+#[derive(Debug)]
+struct ThinSeatsInner<T> {
+    len: u8,
+    data: [T; MAX_SEATS],
+}
+
+impl<T: Copy + Default> ThinSeats<T> {
+    #[inline]
+    pub(crate) fn from_slice(src: &[T]) -> Self {
+        debug_assert!(src.len() <= MAX_SEATS);
+        let mut data = [T::default(); MAX_SEATS];
+        data[..src.len()].copy_from_slice(src);
+        Self(Arc::new(ThinSeatsInner {
+            len: src.len() as u8,
+            data,
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self::from_slice(&[])
+    }
+}
+
+impl<T> Clone for ThinSeats<T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<T> std::ops::Deref for ThinSeats<T> {
+    type Target = [T];
+    #[inline]
+    fn deref(&self) -> &[T] {
+        &self.0.data[..self.0.len as usize]
+    }
+}
+
+impl<T> AsRef<[T]> for ThinSeats<T> {
+    #[inline]
+    fn as_ref(&self) -> &[T] {
+        self
+    }
+}
+
+impl<T: PartialEq> PartialEq for ThinSeats<T> {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a ThinSeats<T> {
+    type Item = &'a T;
+    type IntoIter = std::slice::Iter<'a, T>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl<T: Serialize> Serialize for ThinSeats<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.as_ref().serialize(s)
+    }
+}
+
+/// Thin 8-byte side-pot slice: `None` (zero heap bytes) in single-pot terminals,
+/// `Some(Box<Vec<_>>)` only when side pots actually exist.
+// Intentional Box<Vec<..>> so Option<Box<..>> stays an 8-byte thin pointer inside PNode (vs 24 B Vec).
+#[derive(Debug, Default, Clone)]
+#[allow(clippy::box_collection)]
+pub struct ThinSidePots(Option<Box<Vec<(f64, u32)>>>);
+
+impl ThinSidePots {
+    #[inline]
+    pub(crate) fn from_vec(v: Vec<(f64, u32)>) -> Self {
+        if v.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Box::new(v)))
+        }
+    }
+}
+
+impl std::ops::Deref for ThinSidePots {
+    type Target = [(f64, u32)];
+    #[inline]
+    fn deref(&self) -> &[(f64, u32)] {
+        match &self.0 {
+            Some(v) => v.as_slice(),
+            None => &[],
+        }
+    }
+}
+
+impl AsRef<[(f64, u32)]> for ThinSidePots {
+    #[inline]
+    fn as_ref(&self) -> &[(f64, u32)] {
+        self
+    }
+}
+
+impl<'a> IntoIterator for &'a ThinSidePots {
+    type Item = &'a (f64, u32);
+    type IntoIter = std::slice::Iter<'a, (f64, u32)>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl Serialize for ThinSidePots {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.as_ref().serialize(s)
+    }
 }
 
 pub struct PNode {
     pub kind: u8,
     pub actor: u8,
-    pub actions: Vec<PAction>,
+    pub actions: Box<[PAction]>,
     pub child_start: u32,
     pub pot: f64,
-    pub invested: Vec<f64>,
+    pub invested: ThinSeats<f64>,
     pub live: u32,
     pub winner: u8,
     /// pot_share: per-seat realization weight (1.0 under "raw").
-    pub r: Vec<f32>,
-    /// action nodes: offset into the regret/strategy arenas.
+    pub r: ThinSeats<f32>,
+    /// action nodes: offset into the regret/strategy arenas (or compact slot tag).
     pub data_off: usize,
     /// Preflop aggressor when this node is reached (255 = limped/unopened).
     pub aggressor: u8,
     /// POT_SHARE terminals: postflop acting order per seat in [-0.5, +0.5]
     /// (empty elsewhere). Feeds the calibrated realization model.
-    pub posf: Vec<f32>,
+    pub posf: ThinSeats<f32>,
     /// Situation bucket (action nodes; see BUCKET_*).
     pub bucket: u8,
     /// Exact prior raise depth and ever-raised seats, rebuilt from the action history.
@@ -624,7 +873,7 @@ pub struct PNode {
     /// POT_SHARE terminals with side pots: (amount in bb, eligible live-seat
     /// mask) per pot, main pot first, summing to `pot`. Empty when the
     /// terminal has a single pot (always the case with equal stacks).
-    pub side_pots: Vec<(f64, u32)>,
+    pub side_pots: ThinSidePots,
 }
 
 struct BuildState {
@@ -648,6 +897,101 @@ struct BuildState {
     /// An all-in for less than a full raise does not reopen raising for a
     /// seat that already acted, unless the raises since add up to a full one.
     acted: Vec<f64>,
+}
+
+/// Temporary deduplication cache used only during `PreflopSolver::build`, then dropped.
+/// Shares identical `invested`, `r`, and `posf` slices across nodes via `Arc<[T]>`.
+struct BuildCache {
+    empty_f32: ThinSeats<f32>,
+    inv_cache: Vec<Option<ThinSeats<f64>>>,
+    posf_cache: Vec<Option<ThinSeats<f32>>>,
+    r_cache: Vec<Option<ThinSeats<f32>>>,
+}
+
+impl BuildCache {
+    fn new(seats: usize, est_nodes: u64) -> Self {
+        let inv_slots = (est_nodes as usize)
+            .clamp(256, 1 << 20)
+            .next_power_of_two()
+            .min(1 << 20);
+        let r_slots = (est_nodes as usize / 4)
+            .clamp(64, 1 << 14)
+            .next_power_of_two()
+            .min(1 << 14);
+        Self {
+            empty_f32: ThinSeats::empty(),
+            inv_cache: vec![None; inv_slots],
+            posf_cache: vec![None; 1usize << seats],
+            r_cache: vec![None; r_slots],
+        }
+    }
+
+    #[inline]
+    fn hash_f64s(xs: &[f64]) -> usize {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for &x in xs {
+            h ^= x.to_bits();
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    #[inline]
+    fn hash_f32s(xs: &[f32]) -> usize {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for &x in xs {
+            h ^= x.to_bits() as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        (h ^ (h >> 32)) as usize
+    }
+
+    fn intern_invested(&mut self, inv: &[f64]) -> ThinSeats<f64> {
+        let mask = self.inv_cache.len() - 1;
+        let slot = Self::hash_f64s(inv) & mask;
+        if let Some(existing) = &self.inv_cache[slot] {
+            if existing.len() == inv.len()
+                && existing
+                    .iter()
+                    .zip(inv)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                return existing.clone();
+            }
+        }
+        let arc = ThinSeats::from_slice(inv);
+        self.inv_cache[slot] = Some(arc.clone());
+        arc
+    }
+
+    fn intern_r(&mut self, r: &[f32]) -> ThinSeats<f32> {
+        let mask = self.r_cache.len() - 1;
+        let slot = Self::hash_f32s(r) & mask;
+        if let Some(existing) = &self.r_cache[slot] {
+            if existing.len() == r.len()
+                && existing
+                    .iter()
+                    .zip(r)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            {
+                return existing.clone();
+            }
+        }
+        let arc = ThinSeats::from_slice(r);
+        self.r_cache[slot] = Some(arc.clone());
+        arc
+    }
+
+    fn posf(&mut self, live: u32, build_fn: impl FnOnce() -> Vec<f32>) -> ThinSeats<f32> {
+        let idx = live as usize;
+        if let Some(existing) = &self.posf_cache[idx] {
+            return existing.clone();
+        }
+        let v = build_fn();
+        let arc = ThinSeats::from_slice(&v);
+        self.posf_cache[idx] = Some(arc.clone());
+        arc
+    }
 }
 
 /// Situation buckets for player profiles (stored per action node).
@@ -1143,6 +1487,7 @@ pub struct PreflopSolver {
     pub n: usize,
     regrets: Arena,
     strat_sum: Arena,
+    compact: Option<compact_arena::CompactTables>,
     arena_len: usize,
     pub iteration: u32,
     /// Regret-based pruning of zero-mass learned action subtrees (`PREFLOP_PRUNE=0`
@@ -1304,24 +1649,24 @@ impl PreflopSolver {
         let order = self.postflop_order();
         let (oop, ip) = (order[0], order[1]);
         let live = 0b11u32;
-        let invested = vec![pot / 2.0; 2];
+        let invested = ThinSeats::from_slice(&[pot / 2.0; 2]);
         let node = PNode {
             kind: KIND_POT_SHARE,
             actor: 0,
-            actions: Vec::new(),
+            actions: Box::default(),
             child_start: 0,
             pot,
-            r: self.realization_weights(live, &invested, pot),
+            r: ThinSeats::from_slice(&self.realization_weights(live, &invested, pot)),
             invested,
             live,
             winner: 0,
             data_off: 0,
             aggressor: 255,
-            posf: self.pos_fracs(live),
+            posf: ThinSeats::from_slice(&self.pos_fracs(live)),
             bucket: 0,
             raises: 0,
             raised: 0,
-            side_pots: Vec::new(),
+            side_pots: ThinSidePots::default(),
         };
         let mut reaches = vec![Vec::new(), Vec::new()];
         for (seat, range) in [(oop, ranges[0]), (ip, ranges[1])] {
@@ -1375,9 +1720,15 @@ impl PreflopSolver {
     /// temporary volume. Admission accounts for tree memory, ICM, resident
     /// file pages, other required allocations, and temporary disk space.
     pub fn new(cfg: PreflopConfig, eq: Arc<EquityTable>) -> Result<Self, String> {
-        Self::with_storage(cfg, eq, TreeEstimate::file_tables)
+        let policy = AdmissionPolicy::from_host();
+        let n = validate(&cfg)?;
+        let profile = MemoryProfile::for_config(&cfg, n);
+        let est = count_tree(&cfg, n, false, policy.walk_cap(profile));
+        let storage = est.select_storage(profile, &policy);
+        Self::with_exact_storage_policy_from_est(cfg, eq, n, profile, est, storage, &policy)
     }
 
+    #[cfg(test)]
     fn with_storage(
         cfg: PreflopConfig,
         eq: Arc<EquityTable>,
@@ -1387,10 +1738,63 @@ impl PreflopSolver {
         Self::with_storage_policy(cfg, eq, use_disk, &policy)
     }
 
+    #[cfg(test)]
+    pub(crate) fn new_compact_for_test(
+        cfg: PreflopConfig,
+        eq: Arc<EquityTable>,
+        on_disk: bool,
+    ) -> Result<Self, String> {
+        let policy = AdmissionPolicy::from_host();
+        Self::with_exact_storage_policy(
+            cfg,
+            eq,
+            if on_disk {
+                TableStorage::CompactFile
+            } else {
+                TableStorage::CompactHeap
+            },
+            &policy,
+        )
+    }
+
+    #[cfg(test)]
     fn with_storage_policy(
         cfg: PreflopConfig,
         eq: Arc<EquityTable>,
         use_disk: impl FnOnce(&TreeEstimate) -> bool,
+        policy: &AdmissionPolicy,
+    ) -> Result<Self, String> {
+        let n = validate(&cfg)?;
+        let profile = MemoryProfile::for_config(&cfg, n);
+        let est = count_tree(&cfg, n, false, policy.walk_cap(profile));
+        let storage = if use_disk(&est) {
+            TableStorage::File
+        } else {
+            TableStorage::Heap
+        };
+        Self::with_exact_storage_policy_from_est(cfg, eq, n, profile, est, storage, policy)
+    }
+
+    #[cfg(test)]
+    fn with_exact_storage_policy(
+        cfg: PreflopConfig,
+        eq: Arc<EquityTable>,
+        storage: TableStorage,
+        policy: &AdmissionPolicy,
+    ) -> Result<Self, String> {
+        let n = validate(&cfg)?;
+        let profile = MemoryProfile::for_config(&cfg, n);
+        let est = count_tree(&cfg, n, false, policy.walk_cap(profile));
+        Self::with_exact_storage_policy_from_est(cfg, eq, n, profile, est, storage, policy)
+    }
+
+    fn with_exact_storage_policy_from_est(
+        cfg: PreflopConfig,
+        eq: Arc<EquityTable>,
+        n: usize,
+        profile: MemoryProfile,
+        est: TreeEstimate,
+        storage: TableStorage,
         policy: &AdmissionPolicy,
     ) -> Result<Self, String> {
         let mut realization_note = String::new();
@@ -1407,16 +1811,6 @@ impl PreflopSolver {
         } else {
             None
         };
-        let n = validate(&cfg)?;
-        let profile = MemoryProfile::for_config(&cfg, n);
-        // The build needs counts, not the GPU's per-seat range bitsets.
-        let est = count_tree(&cfg, n, false, policy.walk_cap(profile));
-        // Select the storage model BEFORE admission checks.
-        let storage = if use_disk(&est) {
-            TableStorage::File
-        } else {
-            TableStorage::Heap
-        };
         let (nodes, children, plan) = est.reserve_tree_with(storage, profile, policy)?;
         let mut s = PreflopSolver {
             cfg,
@@ -1426,6 +1820,7 @@ impl PreflopSolver {
             n,
             regrets: Arena::new(0),
             strat_sum: Arena::new(0),
+            compact: None,
             arena_len: 0,
             iteration: 0,
             prune: std::env::var("PREFLOP_PRUNE")
@@ -1457,9 +1852,18 @@ impl PreflopSolver {
             sample_rotation: None,
         };
         let init = root_state(&s.cfg, n);
+        let mut cache = BuildCache::new(n, est.nodes);
+        let root_inv = cache.intern_invested(&init.invested);
         // limits sampled once — reading /proc/meminfo per action node costs
         // seconds on large builds
-        s.build(init, plan.node_limit, plan.heap_arena_limit_mb)?;
+        s.build(
+            init,
+            root_inv,
+            &mut cache,
+            plan.node_limit,
+            plan.heap_arena_limit_mb,
+        )?;
+        drop(cache);
         s.subtree_actors = compute_subtree_actors(&s.nodes, &s.children);
         if let Some(icm) = s.cfg.icm.clone() {
             s.icm = Some(Arc::new(icm::IcmTables::build(&s, &icm)));
@@ -1475,9 +1879,22 @@ impl PreflopSolver {
             debug_assert_eq!(est.gpu.leaf3_terminals as usize, leaf3.nodes.len());
         }
         debug_assert_eq!(est.arena_len, s.arena_len as u64);
-        let on_disk = plan.storage == TableStorage::File;
-        s.regrets = Arena::training(s.arena_len, on_disk)?;
-        s.strat_sum = Arena::training(s.arena_len, on_disk)?;
+        match plan.storage {
+            TableStorage::Heap => {
+                s.regrets = Arena::training(s.arena_len, false)?;
+                s.strat_sum = Arena::training(s.arena_len, false)?;
+            }
+            TableStorage::File => {
+                s.regrets = Arena::training(s.arena_len, true)?;
+                s.strat_sum = Arena::training(s.arena_len, true)?;
+            }
+            TableStorage::CompactHeap => {
+                s.compact = Some(compact_arena::CompactTables::new(&mut s.nodes, false)?);
+            }
+            TableStorage::CompactFile => {
+                s.compact = Some(compact_arena::CompactTables::new(&mut s.nodes, true)?);
+            }
+        }
         Ok(s)
     }
 
@@ -1689,6 +2106,8 @@ impl PreflopSolver {
     fn build(
         &mut self,
         st: BuildState,
+        invested_arc: ThinSeats<f64>,
+        cache: &mut BuildCache,
         lim_nodes: u64,
         heap_lim_mb: Option<f64>,
     ) -> Result<u32, String> {
@@ -1702,20 +2121,20 @@ impl PreflopSolver {
             self.nodes.push(PNode {
                 kind: KIND_FOLD_WIN,
                 actor: winner,
-                actions: Vec::new(),
+                actions: Box::default(),
                 child_start: 0,
                 pot,
-                invested: st.invested.clone(),
+                invested: invested_arc,
                 live,
                 winner,
-                r: Vec::new(),
+                r: cache.empty_f32.clone(),
                 data_off: 0,
                 aggressor: st.aggressor,
-                posf: Vec::new(),
+                posf: cache.empty_f32.clone(),
                 bucket: 0,
                 raises: st.raises,
                 raised: st.raised,
-                side_pots: Vec::new(),
+                side_pots: ThinSidePots::default(),
             });
             return Ok(idx);
         }
@@ -1724,17 +2143,23 @@ impl PreflopSolver {
         let Some(actor) = self.next_actor(&st) else {
             let idx = self.nodes.len() as u32;
             let (invested, pot, side_pots) = match settle_pots(&self.cfg, &st.invested, live) {
-                Some((invested, side_pots)) => {
-                    let pot = pot_of(&self.cfg, &invested);
-                    (invested, pot, side_pots)
+                Some((inv, side_pots)) => {
+                    let pot = pot_of(&self.cfg, &inv);
+                    (
+                        cache.intern_invested(&inv),
+                        pot,
+                        ThinSidePots::from_vec(side_pots),
+                    )
                 }
-                None => (st.invested.clone(), pot, Vec::new()),
+                None => (invested_arc, pot, ThinSidePots::default()),
             };
-            let r = self.realization_weights(live, &invested, pot);
+            let r_vec = self.realization_weights(live, &invested, pot);
+            let r = cache.intern_r(&r_vec);
+            let posf = cache.posf(live, || self.pos_fracs(live));
             self.nodes.push(PNode {
                 kind: KIND_POT_SHARE,
                 actor: 0,
-                actions: Vec::new(),
+                actions: Box::default(),
                 child_start: 0,
                 pot,
                 invested,
@@ -1743,7 +2168,7 @@ impl PreflopSolver {
                 r,
                 data_off: 0,
                 aggressor: st.aggressor,
-                posf: self.pos_fracs(live),
+                posf,
                 bucket: 0,
                 raises: st.raises,
                 raised: st.raised,
@@ -1752,12 +2177,7 @@ impl PreflopSolver {
             return Ok(idx);
         };
 
-        // Transfer action ownership rather than cloning both Strings per
-        // action. Trim Vec spare capacity to the old clone's exact length.
-        let acts = legal_actions_of(&self.cfg, &st, actor)
-            .into_boxed_slice()
-            .into_vec();
-
+        let acts = legal_actions_of(&self.cfg, &st, actor).into_boxed_slice();
         let idx = self.nodes.len() as u32;
         let na = acts.len();
         self.nodes.push(PNode {
@@ -1766,17 +2186,17 @@ impl PreflopSolver {
             actions: acts,
             child_start: 0,
             pot,
-            invested: st.invested.clone(),
+            invested: invested_arc.clone(),
             live,
             winner: 0,
-            r: Vec::new(),
+            r: cache.empty_f32.clone(),
             data_off: self.arena_len,
             aggressor: st.aggressor,
-            posf: Vec::new(),
+            posf: cache.empty_f32.clone(),
             bucket: bucket_of(&st),
             raises: st.raises,
             raised: st.raised,
-            side_pots: Vec::new(),
+            side_pots: ThinSidePots::default(),
         });
         self.arena_len += na * NUM_CLASSES;
         if self.nodes.len() as u64 > lim_nodes
@@ -1787,15 +2207,17 @@ impl PreflopSolver {
 
         let mut kids: Vec<u32> = Vec::with_capacity(na);
         for a in 0..na {
-            // This borrow ends before recursive build can reallocate nodes.
-            let ns = next_state_of(
-                &self.cfg,
-                self.n,
-                &st,
-                actor,
-                &self.nodes[idx as usize].actions[a],
-            );
-            kids.push(self.build(ns, lim_nodes, heap_lim_mb)?);
+            let act = self.nodes[idx as usize].actions[a];
+            let ns = next_state_of(&self.cfg, self.n, &st, actor, &act);
+            let child_inv = if act.kind == ActionKind::Fold
+                || (act.kind == ActionKind::Check
+                    && ns.invested[actor].to_bits() == st.invested[actor].to_bits())
+            {
+                invested_arc.clone()
+            } else {
+                cache.intern_invested(&ns.invested)
+            };
+            kids.push(self.build(ns, child_inv, cache, lim_nodes, heap_lim_mb)?);
         }
         let cs = self.children.len() as u32;
         self.children.extend(kids);
@@ -1808,6 +2230,11 @@ impl PreflopSolver {
     fn current_strategy(&self, node: usize, sigma: &mut [f32]) {
         let nd = &self.nodes[node];
         let na = nd.actions.len();
+        if let Some(c) = &self.compact {
+            // SAFETY: read-only view; concurrent writers only touch other subtrees
+            unsafe { c.current_strategy(nd.data_off, na, sigma) };
+            return;
+        }
         // SAFETY: read-only view; concurrent writers only touch other subtrees
         let regrets = unsafe { self.regrets.block(nd.data_off, na * NUM_CLASSES) };
         for h in 0..NUM_CLASSES {
@@ -2406,6 +2833,11 @@ impl PreflopSolver {
     /// Wipe the learning state so a changed table converges fresh. Frozen
     /// seats keep their strategy sums — that average IS their play.
     fn reset_learning(&mut self) {
+        if let Some(c) = &mut self.compact {
+            c.reset_learning(&self.nodes, &self.seat_frozen);
+            self.iteration = 0;
+            return;
+        }
         // SAFETY: &mut self — no traversal is running
         unsafe {
             for r in self.regrets.slice_mut().iter_mut() {
@@ -2518,6 +2950,13 @@ impl PreflopSolver {
     /// as a live seat at some node. All-zero sums mean average_strategy would
     /// fall back to uniform everywhere.
     fn seat_has_average(&self, seat: usize) -> bool {
+        if let Some(c) = &self.compact {
+            return self.nodes.iter().any(|nd| {
+                nd.kind == KIND_ACTION
+                    && nd.actor as usize == seat
+                    && unsafe { c.node_has_strat(nd.data_off) }
+            });
+        }
         // SAFETY: &self with no traversal running (callers hold the solver)
         unsafe {
             let ss = self.strat_sum.slice();
@@ -2546,11 +2985,15 @@ impl PreflopSolver {
             if sig.len() != len {
                 continue;
             }
-            // SAFETY: &mut self — no traversal is running
-            unsafe {
-                let ss = self.strat_sum.slice_mut();
-                if ss[off..off + len].iter().all(|v| *v <= 0.0) {
-                    ss[off..off + len].copy_from_slice(&sig);
+            if let Some(c) = &self.compact {
+                unsafe { c.pin_forced_strat(off, self.nodes[node].actions.len(), &sig) };
+            } else {
+                // SAFETY: &mut self — no traversal is running
+                unsafe {
+                    let ss = self.strat_sum.slice_mut();
+                    if ss[off..off + len].iter().all(|v| *v <= 0.0) {
+                        ss[off..off + len].copy_from_slice(&sig);
+                    }
                 }
             }
         }
@@ -2613,6 +3056,10 @@ impl PreflopSolver {
     }
 
     fn zero_seat_blocks(&mut self, seat: usize) {
+        if let Some(c) = &mut self.compact {
+            c.reset_seat(&self.nodes, seat);
+            return;
+        }
         let blocks = self.seat_blocks(seat);
         // SAFETY: &mut self — no traversal is running
         unsafe {
@@ -2683,6 +3130,11 @@ impl PreflopSolver {
         let nd = &self.nodes[node];
         let na = nd.actions.len();
         let mut out = vec![0f32; na * NUM_CLASSES];
+        if let Some(c) = &self.compact {
+            // SAFETY: read-only view; concurrent writers only touch other subtrees
+            unsafe { c.average_strategy(nd.data_off, na, &mut out) };
+            return out;
+        }
         // SAFETY: read-only view; concurrent writers only touch other subtrees
         let strat_sum = unsafe { self.strat_sum.slice() };
         for h in 0..NUM_CLASSES {
@@ -3401,7 +3853,7 @@ impl PreflopSolver {
                 for h in 0..NUM_CLASSES {
                     out[h] += sig[h] * va[h];
                 }
-                if write {
+                if write && self.compact.is_none() {
                     // SAFETY: this node belongs to one disjoint subtree (Arena).
                     unsafe {
                         for h in 0..NUM_CLASSES {
@@ -3412,15 +3864,24 @@ impl PreflopSolver {
                 }
             }
             if write {
-                // SAFETY: same exclusive node as for the strategy sums.
-                unsafe {
-                    for (a, va) in vals.iter().enumerate() {
-                        if skipped[a] {
-                            continue;
-                        }
-                        for h in 0..NUM_CLASSES {
-                            self.regrets
-                                .add(data_off + a * NUM_CLASSES + h, va[h] - out[h]);
+                if let Some(c) = &self.compact {
+                    // SAFETY: this node belongs to one disjoint subtree (CompactTables).
+                    unsafe {
+                        let iter_seed = self.iteration as u64 + 1;
+                        c.add_strat_sum(data_off, na, &reaches[p], sigma, iter_seed);
+                        c.add_regrets(data_off, na, skipped, vals, out, iter_seed);
+                    }
+                } else {
+                    // SAFETY: same exclusive node as for the strategy sums.
+                    unsafe {
+                        for (a, va) in vals.iter().enumerate() {
+                            if skipped[a] {
+                                continue;
+                            }
+                            for h in 0..NUM_CLASSES {
+                                self.regrets
+                                    .add(data_off + a * NUM_CLASSES + h, va[h] - out[h]);
+                            }
                         }
                     }
                 }
@@ -3930,6 +4391,18 @@ impl PreflopSolver {
         let pos = (t.powf(DCFR_ALPHA) / (t.powf(DCFR_ALPHA) + 1.0)) as f32;
         let neg = 0.5f32; // beta = 0
         let sd = ((t / (t + 1.0)).powf(DCFR_GAMMA)) as f32;
+        if self.compact.is_some() {
+            let focus_nodes =
+                focus_prune.then(|| self.subtree_action_nodes(self.closing_focus.unwrap().0));
+            if let Some(c) = self.compact.as_mut() {
+                if let Some(focus_nodes) = focus_nodes {
+                    c.discount_nodes(pos, neg, sd, &focus_nodes, &self.nodes, &self.seat_frozen);
+                } else {
+                    c.discount_all(pos, neg, sd, &self.nodes, &self.seat_frozen);
+                }
+            }
+            return true;
+        }
         // SAFETY: no traversal is running; &mut self guarantees exclusivity
         unsafe {
             if focus_prune {
@@ -4224,8 +4697,8 @@ impl PreflopSolver {
             .iter()
             .enumerate()
             .map(|(a, act)| PActionFreq {
-                label: act.label.clone(),
-                kind: act.kind.clone(),
+                label: act.label(),
+                kind: act.kind.as_str().to_string(),
                 to: act.to,
                 freq: if tot > 1e-12 {
                     (freqs[a] / tot) as f32
@@ -4253,12 +4726,16 @@ impl PreflopSolver {
         if nd.kind != KIND_ACTION || self.forced_sigma(node).is_some() {
             return None;
         }
-        // SAFETY: read-only query while the server holds the solver lock.
-        let sums = unsafe { self.strat_sum.slice() };
-        if sums[nd.data_off..nd.data_off + nd.actions.len() * NUM_CLASSES]
-            .iter()
-            .all(|v| *v <= 0.0)
-        {
+        let empty = if let Some(c) = &self.compact {
+            unsafe { !c.node_has_strat(nd.data_off) }
+        } else {
+            // SAFETY: read-only query while the server holds the solver lock.
+            let sums = unsafe { self.strat_sum.slice() };
+            sums[nd.data_off..nd.data_off + nd.actions.len() * NUM_CLASSES]
+                .iter()
+                .all(|v| *v <= 0.0)
+        };
+        if empty {
             Some(format!("Not solved — {} has no accumulated strategy at this point. Re-solve after applying the player models.", self.cfg.positions[nd.actor as usize]))
         } else {
             None
@@ -4290,7 +4767,7 @@ impl PreflopSolver {
                 reaches[actor][h] *= sigma[a * NUM_CLASSES + h];
             }
             if unreachable.is_none() && reaches[actor].iter().all(|w| *w == 0.0) {
-                unreachable = Some(format!("Unreachable branch — {} never takes {} with the range arriving here under the current model/strategy. Choose a used action, or change the model and re-solve.", self.cfg.positions[actor], nd.actions[a].label));
+                unreachable = Some(format!("Unreachable branch — {} never takes {} with the range arriving here under the current model/strategy. Choose a used action, or change the model and re-solve.", self.cfg.positions[actor], nd.actions[a].label()));
             }
             node = self.child(node, a);
         }
@@ -4393,7 +4870,7 @@ impl PreflopSolver {
             actor_pos,
             positions: self.cfg.positions.clone(),
             pot: nd.pot,
-            invested: nd.invested.clone(),
+            invested: nd.invested.to_vec(),
             live,
             actions,
             reach,
@@ -5525,33 +6002,33 @@ fn legal_actions_of(cfg: &PreflopConfig, st: &BuildState, actor: usize) -> Vec<P
     let mut acts: Vec<PAction> = Vec::new();
     if owed > 1e-9 {
         acts.push(PAction {
-            kind: "fold".into(),
+            kind: ActionKind::Fold,
+            label_meta: 0,
             to: 0.0,
-            label: "Fold".into(),
         });
         // call (limp when no raise yet). A seat too short to cover the
         // blind can always call all-in: it has no raise to make instead.
         let short = own < st.to_call - 1e-9;
         if st.raises > 0 || cfg.limp || short {
             let to = st.to_call.min(own);
-            let label = if short {
-                format!("Call all-in {}", trim(to))
+            let label_meta = if short {
+                2
             } else if st.raises == 0 {
-                format!("Limp {}", trim(to))
+                1
             } else {
-                format!("Call {}", trim(to))
+                0
             };
             acts.push(PAction {
-                kind: "call".into(),
+                kind: ActionKind::Call,
+                label_meta,
                 to,
-                label,
             });
         }
     } else {
         acts.push(PAction {
-            kind: "check".into(),
+            kind: ActionKind::Check,
+            label_meta: 0,
             to: st.to_call,
-            label: "Check".into(),
         });
     }
     // The most any other live seat could still match.
@@ -5600,15 +6077,13 @@ fn legal_actions_of(cfg: &PreflopConfig, st: &BuildState, actor: usize) -> Vec<P
             seen.push(to);
             let jam = (to - cap).abs() < 1e-9;
             acts.push(PAction {
-                kind: if jam { "jam" } else { "raise" }.into(),
-                to,
-                label: if jam {
-                    format!("All-in {}", trim(to))
-                } else if st.raises == 0 {
-                    format!("Raise {}", trim(to))
+                kind: if jam {
+                    ActionKind::Jam
                 } else {
-                    format!("{}-bet {}", st.raises + 2, trim(to))
+                    ActionKind::Raise
                 },
+                label_meta: if jam { 0 } else { st.raises },
+                to,
             });
         }
     }
@@ -5819,6 +6294,14 @@ const fn align16(bytes: u64) -> u64 {
 enum TableStorage {
     Heap,
     File,
+    CompactHeap,
+    CompactFile,
+}
+
+impl TableStorage {
+    fn is_file(self) -> bool {
+        matches!(self, Self::File | Self::CompactFile)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -5868,19 +6351,27 @@ impl MemoryProfile {
         if !self.has_icm {
             return 0;
         }
-        // `representatives` cache (capped at 1M u32s = 4 MiB) + symmetrized `bal` (169^2 f32s).
-        let reps = nodes.min(1 << 20) * size_of::<u32>() as u64;
+        // `representatives` cache (capped at 2M u32s = 8 MiB) + symmetrized `bal` (169^2 f32s).
+        let reps = nodes.min(1 << 21) * size_of::<u32>() as u64;
         let bal = (NUM_CLASSES * NUM_CLASSES * size_of::<f32>()) as u64;
         reps + bal
     }
 
+    /// Bytes per deduplicated flat `Term` in `IcmTables` (24 B Term + 16 B pot + ~4 flat outcomes +
+    /// amortized flat `StackOff` + optional bounty split, zero per-term heap allocs).
     fn icm_bytes_per_terminal(&self) -> u64 {
         if !self.has_icm {
             return 0;
         }
-        // Deduplicated `Term` header (~80 B) + nested pots/outcomes/StackOff + build scratch.
-        let seat_prizes = align16(self.seats as u64 * size_of::<f32>() as u64);
-        80 + seat_prizes * 3 + if self.has_bounties { 32 } else { 0 }
+        let outcome_vals = (self.seats as u64 * size_of::<f32>() as u64) + 1;
+        24 + 16
+            + outcome_vals * 4
+            + 80
+            + if self.has_bounties {
+                self.seats as u64 * 4
+            } else {
+                0
+            }
     }
 
     /// Fixed leafnet model weights (LeafNet ~36 MiB + optional LeafNet3 ~9 MiB + PayoutNet ~0.2 MiB).
@@ -5985,8 +6476,9 @@ impl MemoryProfile {
             leaf_terminals.checked_mul(self.leafnet_persistent_bytes_per_hu_terminal())?;
         let p3_persist =
             leaf3_terminals.checked_mul(self.leafnet_persistent_bytes_per_3p_terminal())?;
-        let hu_peak =
-            leaf_terminals.checked_mul(self.leafnet_refresh_peak_bytes_per_hu_terminal())?;
+        let hu_peak = leaf_terminals
+            .min(leaf_model::LEAF_PRED_CHUNK as u64)
+            .checked_mul(self.leafnet_refresh_peak_bytes_per_hu_terminal())?;
         let p3_peak =
             leaf3_terminals.checked_mul(self.leafnet_refresh_peak_bytes_per_3p_terminal())?;
         fixed
@@ -5996,17 +6488,20 @@ impl MemoryProfile {
             .checked_add(hu_peak.max(p3_peak))
     }
 
-    /// Lower bound on per-node resident RAM in file-backed mode (tree + ICM + leafnet slot).
-    /// Every action node has >= 2 children, so terminals T >= N / 2.
+    /// Lower bound on per-node resident RAM in file-backed mode (compact `PNode`, `Box<[PAction]>`,
+    /// deduplicated `invested` / `IcmTables`, and leafnet slot). Used to bound `file_node_limit`
+    /// and `walk_cap`; full exact admission is still enforced by `TreeEstimate::admit`.
     fn min_bytes_per_node_file(&self) -> u64 {
         let top = (size_of::<PNode>() + size_of::<u32>() + size_of::<u32>()) as u64;
-        let invested = align16(self.seats as u64 * size_of::<f64>() as u64);
-        let action_edge = size_of::<PAction>() as u64 + 32; // kind + label short Strings
-        let term_vecs_per_node = align16(self.seats as u64 * size_of::<f32>() as u64); // 0.5 * 2 * align16(n*4)
-        let nested = invested + action_edge + term_vecs_per_node;
-        let nested_with_alloc = nested + nested / 12; // ~8.3% allocator overhead (measured 7.1% mimalloc)
+        // 16 B compact PAction per edge + ~8 B amortized Box<[PAction]> allocator overhead.
+        let action_edge = size_of::<PAction>() as u64 + 8;
+        // Lower bound for deduplicated ThinSeats<f64> invested (at least 1/8 of nodes allocate a new slice).
+        let invested_arc = align16(16 + size_of::<ThinSeatsInner<f64>>() as u64) / 8;
+        let nested = invested_arc + action_edge;
+        let nested_with_alloc = nested + nested / 12;
         let icm = if self.has_icm {
-            size_of::<u32>() as u64 + self.icm_bytes_per_terminal() / 2
+            // 4 B per-node index + deduplicated flat Term share (at least 1/12 of nodes).
+            size_of::<u32>() as u64 + self.icm_bytes_per_terminal() / 12
         } else {
             0
         };
@@ -6136,7 +6631,7 @@ impl AdmissionPolicy {
         let fixed = profile
             .other_bytes()
             .saturating_add(profile.leafnet_fixed_bytes())
-            .saturating_add(profile.icm_fixed_bytes(1 << 20));
+            .saturating_add(profile.icm_fixed_bytes(1 << 21));
         let usable = budget.saturating_sub(fixed);
         (usable / profile.min_bytes_per_node_file()).min(u32::MAX as u64)
     }
@@ -6144,7 +6639,9 @@ impl AdmissionPolicy {
     fn node_limit(&self, storage: TableStorage, profile: MemoryProfile) -> u64 {
         match storage {
             TableStorage::Heap => self.heap_node_limit(),
-            TableStorage::File => self.file_node_limit(profile),
+            TableStorage::File | TableStorage::CompactHeap | TableStorage::CompactFile => {
+                self.file_node_limit(profile)
+            }
         }
     }
 
@@ -6170,7 +6667,21 @@ impl TreeEstimate {
         self.arena_len > u32::MAX as u64
     }
 
-    /// Total temporary file length for both CPU training tables, if admitted.
+    /// Effective `na == 2` action-node count: exact from `count_tree`, or the mathematically
+    /// tight lower bound `3 * action_nodes - edges` when a synthetic `TreeEstimate` omits it.
+    fn effective_na2(&self) -> u64 {
+        if self.gpu.action_nodes_na2 > 0 {
+            self.gpu.action_nodes_na2.min(self.action_nodes)
+        } else {
+            let edges = self.nodes.saturating_sub(1);
+            self.action_nodes
+                .saturating_mul(3)
+                .saturating_sub(edges)
+                .min(self.action_nodes)
+        }
+    }
+
+    /// Total temporary file length for f32 CPU training tables when `file_tables()` is true.
     /// Zero means heap storage. This is not a bound on resident memory.
     pub fn temporary_table_bytes(&self) -> Option<u64> {
         if self.truncated {
@@ -6179,6 +6690,67 @@ impl TreeEstimate {
             self.arena_len.checked_mul(8)
         } else {
             Some(0)
+        }
+    }
+
+    /// Total compact quantized table data bytes (regrets + strategy sums).
+    pub fn compact_table_bytes(&self) -> Option<u64> {
+        if self.truncated {
+            None
+        } else {
+            compact_arena::compact_table_sizes(
+                self.action_nodes,
+                self.effective_na2(),
+                self.arena_len,
+            )?
+            .total_data_bytes()
+        }
+    }
+
+    /// Choose the best storage backend that safely fits this host's RAM and temporary disk:
+    /// 1. `Heap` (f32 in RAM) — bit-exact default for all small/medium games.
+    /// 2. `File` (f32 on disk) — bit-exact when RAM and temp disk both hold f32 tables.
+    /// 3. `CompactHeap` (quantized in RAM) — fits large trees in RAM without disk I/O.
+    /// 4. `CompactFile` (quantized on disk) — fits 34M-node trees like seed 9001 in <=10 GiB disk.
+    fn select_storage(&self, profile: MemoryProfile, policy: &AdmissionPolicy) -> TableStorage {
+        let force_compact = std::env::var("PREFLOP_COMPACT_ARENA")
+            .ok()
+            .is_some_and(|v| v == "1");
+        if force_compact {
+            if self
+                .admit(TableStorage::CompactHeap, profile, policy)
+                .is_ok()
+            {
+                return TableStorage::CompactHeap;
+            }
+            return TableStorage::CompactFile;
+        }
+        if !self.file_tables() && self.admit(TableStorage::Heap, profile, policy).is_ok() {
+            return TableStorage::Heap;
+        }
+        if self.file_tables() && self.admit(TableStorage::File, profile, policy).is_ok() {
+            return TableStorage::File;
+        }
+        let compact_worthwhile =
+            self.file_tables() || self.arena_len.saturating_mul(8) >= 256 * MIB;
+        if compact_worthwhile {
+            if self
+                .admit(TableStorage::CompactHeap, profile, policy)
+                .is_ok()
+            {
+                return TableStorage::CompactHeap;
+            }
+            if self
+                .admit(TableStorage::CompactFile, profile, policy)
+                .is_ok()
+            {
+                return TableStorage::CompactFile;
+            }
+        }
+        if self.file_tables() {
+            TableStorage::CompactFile
+        } else {
+            TableStorage::Heap
         }
     }
 
@@ -6200,14 +6772,28 @@ impl TreeEstimate {
                     .ok_or_else(overflow)?,
             )
             .ok_or_else(overflow)?;
-        let invested = n
-            .checked_mul(align16(profile.seats as u64 * size_of::<f64>() as u64))
+        // Deduplicated Arc<[f64]> invested slices (exact from CountWalk, or conservative `n`).
+        let unique_inv = if self.gpu.unique_invested > 0 {
+            self.gpu.unique_invested.min(n)
+        } else {
+            n
+        };
+        let invested = unique_inv
+            .checked_mul(align16(16 + size_of::<ThinSeatsInner<f64>>() as u64))
             .ok_or_else(overflow)?;
+        // Compact 16 B PAction per edge (zero heap Strings) + 16 B Box<[PAction]> allocator header per action node.
         let actions = edges
-            .checked_mul(size_of::<PAction>() as u64 + 32)
+            .checked_mul(size_of::<PAction>() as u64)
+            .ok_or_else(overflow)?
+            .checked_add(self.action_nodes.checked_mul(16).ok_or_else(overflow)?)
             .ok_or_else(overflow)?;
-        let term_vecs = terminals
-            .checked_mul(2 * align16(profile.seats as u64 * size_of::<f32>() as u64))
+        // `posf` has at most 2^seats unique masks; `r` is deduplicated via BuildCache (at most min(terminals, 65536)).
+        let r_entries = terminals.min(65_536);
+        let posf_entries = (1u64 << profile.seats.min(10)).min(terminals);
+        let term_vecs = r_entries
+            .checked_add(posf_entries)
+            .ok_or_else(overflow)?
+            .checked_mul(align16(16 + size_of::<ThinSeatsInner<f32>>() as u64))
             .ok_or_else(overflow)?;
         let nested = invested
             .checked_add(actions)
@@ -6223,7 +6809,12 @@ impl TreeEstimate {
             let index = n
                 .checked_mul(size_of::<u32>() as u64)
                 .ok_or_else(overflow)?;
-            let terms = terminals
+            let unique_icm = if self.gpu.unique_icm_terms > 0 {
+                self.gpu.unique_icm_terms.min(terminals)
+            } else {
+                terminals
+            };
+            let terms = unique_icm
                 .checked_mul(profile.icm_bytes_per_terminal())
                 .ok_or_else(overflow)?;
             index
@@ -6239,10 +6830,40 @@ impl TreeEstimate {
             .leafnet_bytes(n, self.gpu.leaf_terminals, self.gpu.leaf3_terminals)
             .ok_or_else(overflow)?;
 
-        let table_total = self.arena_len.checked_mul(8).ok_or_else(overflow)?;
         let (table_resident_bytes, table_disk_bytes) = match storage {
-            TableStorage::Heap => (table_total, 0),
-            TableStorage::File => (profile.resident_file_pages_bytes(table_total), table_total),
+            TableStorage::Heap => {
+                let table_total = self.arena_len.checked_mul(8).ok_or_else(overflow)?;
+                (table_total, 0)
+            }
+            TableStorage::File => {
+                let table_total = self.arena_len.checked_mul(8).ok_or_else(overflow)?;
+                (profile.resident_file_pages_bytes(table_total), table_total)
+            }
+            TableStorage::CompactHeap => {
+                let sz = compact_arena::compact_table_sizes(
+                    self.action_nodes,
+                    self.effective_na2(),
+                    self.arena_len,
+                )
+                .ok_or_else(overflow)?;
+                let data = sz.total_data_bytes().ok_or_else(overflow)?;
+                let res = data.checked_add(sz.meta_ram_bytes).ok_or_else(overflow)?;
+                (res, 0)
+            }
+            TableStorage::CompactFile => {
+                let sz = compact_arena::compact_table_sizes(
+                    self.action_nodes,
+                    self.effective_na2(),
+                    self.arena_len,
+                )
+                .ok_or_else(overflow)?;
+                let data = sz.total_data_bytes().ok_or_else(overflow)?;
+                let res = profile
+                    .resident_file_pages_bytes(data)
+                    .checked_add(sz.meta_ram_bytes)
+                    .ok_or_else(overflow)?;
+                (res, data)
+            }
         };
         let other_bytes = profile.other_bytes();
 
@@ -6267,7 +6888,7 @@ impl TreeEstimate {
         if self.truncated {
             let reported_lim = match storage {
                 TableStorage::Heap => lim_n.max(policy.file_node_limit(profile)),
-                TableStorage::File => lim_n,
+                TableStorage::File | TableStorage::CompactHeap | TableStorage::CompactFile => lim_n,
             };
             return Err(format!(
                 "preflop tree too large: >{} nodes exceeds the {reported_lim}-node limit \
@@ -6295,15 +6916,17 @@ impl TreeEstimate {
         let resident_budget = policy.resident_budget_bytes(storage);
 
         match storage {
-            TableStorage::Heap => {
-                let mb = self.arena_len as f64 * 8.0 / 1e6;
-                if mb > policy.heap_arena_limit_mb {
-                    return Err(format!(
-                        "preflop tree too large: its solver tables need {mb:.0} MB of RAM and \
-                         this computer can take {:.0} MB right now (env PREFLOP_MAX_ARENA_MB \
-                         raises it). Trim open sizes, raise multipliers, the raise cap, or limps.",
-                        policy.heap_arena_limit_mb
-                    ));
+            TableStorage::Heap | TableStorage::CompactHeap => {
+                if storage == TableStorage::Heap {
+                    let mb = self.arena_len as f64 * 8.0 / 1e6;
+                    if mb > policy.heap_arena_limit_mb {
+                        return Err(format!(
+                            "preflop tree too large: its solver tables need {mb:.0} MB of RAM and \
+                             this computer can take {:.0} MB right now (env PREFLOP_MAX_ARENA_MB \
+                             raises it). Trim open sizes, raise multipliers, the raise cap, or limps.",
+                            policy.heap_arena_limit_mb
+                        ));
+                    }
                 }
                 if total_resident > resident_budget {
                     return Err(format!(
@@ -6321,7 +6944,7 @@ impl TreeEstimate {
                     ));
                 }
             }
-            TableStorage::File => {
+            TableStorage::File | TableStorage::CompactFile => {
                 if total_resident > resident_budget {
                     return Err(format!(
                         "preflop tree too large: file-backed solve needs {:.0} MB of resident RAM \
@@ -6370,11 +6993,7 @@ impl TreeEstimate {
         profile: MemoryProfile,
         policy: &AdmissionPolicy,
     ) -> TreeAdmission {
-        let storage = if self.file_tables() {
-            TableStorage::File
-        } else {
-            TableStorage::Heap
-        };
+        let storage = self.select_storage(profile, policy);
         let lim_n = policy.node_limit(storage, profile);
         let limit_nodes = match (self.truncated, storage) {
             (true, TableStorage::Heap) => lim_n.max(policy.file_node_limit(profile)),
@@ -6387,7 +7006,7 @@ impl TreeEstimate {
         };
         TreeAdmission {
             ok,
-            file_backed: storage == TableStorage::File,
+            file_backed: storage.is_file(),
             limit_nodes,
             limit_arena_mb: policy.heap_arena_limit_mb,
             resident_bytes: req.and_then(|r| r.total_resident_bytes()),
@@ -6473,6 +7092,15 @@ pub struct GpuCounts {
     pub multiway_tables: u64,
     pub multiway_seat_tables: u64,
     pub multiway_max_seat_tables: u64,
+    /// Action nodes with exactly 2 legal actions (exact compact table sizing).
+    #[serde(skip)]
+    pub(crate) action_nodes_na2: u64,
+    /// Deduplicated `invested: Arc<[f64]>` allocations expected by `BuildCache`.
+    #[serde(skip)]
+    pub(crate) unique_invested: u64,
+    /// Deduplicated ICM terminal entries expected by `IcmTables::build`.
+    #[serde(skip)]
+    pub(crate) unique_icm_terms: u64,
 }
 
 /// Count the tree a config would build — same enumeration logic as the
@@ -6518,12 +7146,25 @@ fn count_tree(cfg: &PreflopConfig, n: usize, gpu_counts: bool, cap: u64) -> Tree
                 || std::env::var("LEAF_NET_3P")
                     .ok()
                     .is_some_and(|p| !p.trim().is_empty())));
+    let inv_slots = (cap as usize)
+        .clamp(256, 1 << 20)
+        .next_power_of_two()
+        .min(1 << 20);
+    let icm_slots = if cfg.icm.is_some() {
+        (cap as usize)
+            .clamp(256, 1 << 21)
+            .next_power_of_two()
+            .min(1 << 21)
+    } else {
+        0
+    };
     let mut walk = CountWalk {
         cfg,
         n,
         cap,
         count_leaf,
         count_leaf3,
+        count_icm: cfg.icm.is_some(),
         est: TreeEstimate {
             nodes: 0,
             action_nodes: 0,
@@ -6537,6 +7178,8 @@ fn count_tree(cfg: &PreflopConfig, n: usize, gpu_counts: bool, cap: u64) -> Tree
         } else {
             Vec::new()
         },
+        inv_hashes: vec![u64::MAX; inv_slots],
+        icm_hashes: vec![u64::MAX; icm_slots],
     };
     // Each seat starts on its own root range table (0..n); an action writes
     // the actor a new one, numbered after the node it leads to.
@@ -6544,7 +7187,9 @@ fn count_tree(cfg: &PreflopConfig, n: usize, gpu_counts: bool, cap: u64) -> Tree
     for (q, source) in sources.iter_mut().enumerate().take(n) {
         *source = q as u32;
     }
-    walk.visit(root_state(cfg, n), 0, sources);
+    let root = root_state(cfg, n);
+    walk.note_invested(&root.invested);
+    walk.visit(root, 0, sources);
     let mut est = walk.est;
     for (depth, &count) in walk.levels.iter().enumerate().skip(1) {
         let width = &mut est.gpu.level_widths[depth % 2];
@@ -6575,15 +7220,54 @@ struct CountWalk<'a> {
     cap: u64,
     count_leaf: bool,
     count_leaf3: bool,
+    count_icm: bool,
     est: TreeEstimate,
     /// Action nodes per depth.
     levels: Vec<u64>,
     /// Per seat, the range tables of its opponents at multiway terminals
     /// (one bit per table). Empty for the CPU build preflight.
     tables: Vec<Vec<u64>>,
+    /// Direct-mapped hash table mirroring `BuildCache::inv_cache` to count unique `invested` arcs.
+    inv_hashes: Vec<u64>,
+    /// Direct-mapped hash table mirroring `IcmTables::build` `representatives` to count unique ICM terms.
+    icm_hashes: Vec<u64>,
 }
 
 impl CountWalk<'_> {
+    #[inline]
+    fn note_invested(&mut self, inv: &[f64]) {
+        let mut h = 0xCBF2_9CE4_8422_2325u64;
+        for &x in inv {
+            h ^= x.to_bits();
+            h = h.wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        let tag = if h == u64::MAX { 0 } else { h };
+        let mask = self.inv_hashes.len() - 1;
+        let slot = ((h ^ (h >> 32)) as usize) & mask;
+        if self.inv_hashes[slot] != tag {
+            self.inv_hashes[slot] = tag;
+            self.est.gpu.unique_invested += 1;
+        }
+    }
+
+    #[inline]
+    fn note_icm_term(&mut self, kind: u8, live: u32, winner: u8, inv: &[f64]) {
+        let mut h = 0xCBF2_9CE4_8422_2325u64
+            ^ ((kind as u64) << 56)
+            ^ ((winner as u64) << 48)
+            ^ (live as u64);
+        for &x in inv {
+            h = h.wrapping_mul(0x0000_0100_0000_01B3) ^ x.to_bits();
+        }
+        let tag = if h == u64::MAX { 0 } else { h };
+        let mask = self.icm_hashes.len() - 1;
+        let slot = ((h ^ (h >> 32)) as usize) & mask;
+        if self.icm_hashes[slot] != tag {
+            self.icm_hashes[slot] = tag;
+            self.est.gpu.unique_icm_terms += 1;
+        }
+    }
+
     fn visit(&mut self, st: BuildState, depth: usize, sources: [u32; MAX_SEATS]) {
         if self.est.truncated {
             return;
@@ -6596,9 +7280,29 @@ impl CountWalk<'_> {
         let n = self.n;
         let live = ((1u32 << n) - 1) & !st.folded;
         if live.count_ones() == 1 {
+            if self.count_icm {
+                self.note_icm_term(
+                    KIND_FOLD_WIN,
+                    live,
+                    live.trailing_zeros() as u8,
+                    &st.invested,
+                );
+            }
             return; // fold-win terminal
         }
         let Some(actor) = next_actor_of(self.cfg, n, &st) else {
+            if self.count_icm {
+                if self.cfg.unequal_stacks() {
+                    if let Some((settled_inv, _)) = settle_pots(self.cfg, &st.invested, live) {
+                        self.note_invested(&settled_inv);
+                        self.note_icm_term(KIND_POT_SHARE, live, 0, &settled_inv);
+                    } else {
+                        self.note_icm_term(KIND_POT_SHARE, live, 0, &st.invested);
+                    }
+                } else {
+                    self.note_icm_term(KIND_POT_SHARE, live, 0, &st.invested);
+                }
+            }
             if !self.tables.is_empty() {
                 self.pot_share(&st, live, &sources);
             } else if self.count_leaf {
@@ -6608,6 +7312,9 @@ impl CountWalk<'_> {
         };
         let acts = legal_actions_of(self.cfg, &st, actor);
         self.est.action_nodes += 1;
+        if acts.len() == 2 {
+            self.est.gpu.action_nodes_na2 += 1;
+        }
         self.est.arena_len += (acts.len() * NUM_CLASSES) as u64;
         if self.levels.len() <= depth {
             self.levels.resize(depth + 1, 0);
@@ -6617,7 +7324,14 @@ impl CountWalk<'_> {
             let mut child = sources;
             // the child is the next node counted
             child[actor] = (n as u64 + self.est.nodes - 1) as u32;
-            self.visit(next_state_of(self.cfg, n, &st, actor, a), depth + 1, child);
+            let ns = next_state_of(self.cfg, n, &st, actor, a);
+            if a.kind != ActionKind::Fold
+                && !(a.kind == ActionKind::Check
+                    && ns.invested[actor].to_bits() == st.invested[actor].to_bits())
+            {
+                self.note_invested(&ns.invested);
+            }
+            self.visit(ns, depth + 1, child);
         }
     }
 

@@ -39,7 +39,7 @@ fn main() -> Result<(), String> {
         nodes.push(json!({"id":i,"path":paths[i],"kind":n.kind,"actor":n.actor,
             "children":children,"pot":n.pot,"invested":n.invested,"live":n.live,
             "winner":n.winner,"r":n.r,"reaches":reaches,
-            "actions":n.actions.iter().map(|a|json!({"label":a.label,"to":a.to})).collect::<Vec<_>>(),
+            "actions":n.actions.iter().map(|a|json!({"label":a.label(),"to":a.to})).collect::<Vec<_>>(),
             "sigma":if n.kind == 0 {s.average_strategy(i)} else {Vec::new()}}));
     }
     if before != s.arena_snapshot() {

@@ -31,11 +31,11 @@ fn step(s: &PreflopSolver, node: usize, label: &str) -> usize {
     let a = nd
         .actions
         .iter()
-        .position(|a| a.label.starts_with(label))
+        .position(|a| a.label().starts_with(label))
         .unwrap_or_else(|| {
             panic!(
                 "no {label:?} among {:?}",
-                nd.actions.iter().map(|a| &a.label).collect::<Vec<_>>()
+                nd.actions.iter().map(|a| a.label()).collect::<Vec<_>>()
             )
         });
     s.child(node, a)
@@ -70,7 +70,7 @@ fn the_three_bet_rule_rakes_only_lines_with_a_three_bet() {
     let threebet = &s.nodes[walk(&s, &["Raise 2.5", "3-bet 7.5", "Fold", "Fold"])];
     assert_eq!(threebet.raises, 2);
     assert_eq!(
-        (threebet.pot, threebet.invested.clone()),
+        (threebet.pot, threebet.invested.to_vec()),
         (11.0, vec![2.5, 7.5, 1.0])
     );
     assert!((s.fold_win_rake(threebet) - 0.3).abs() < 1e-12);

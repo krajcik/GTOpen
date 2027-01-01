@@ -185,6 +185,10 @@ pub struct LeafTerminalSums {
 
 /// Size of one slot in `Vec<Option<LeafPred>>` allocated by `leaf_predictions`.
 pub(super) const LEAF_PRED_OPTION_BYTES: usize = std::mem::size_of::<Option<LeafPred>>();
+/// Maximum number of reached HU flop terminals buffered concurrently during a
+/// leafnet refresh/measurement pass, bounding transient memory to ~16 MiB
+/// even on trees with hundreds of thousands of HU flop leaves.
+pub(super) const LEAF_PRED_CHUNK: usize = 2048;
 
 /// The net's output for one learned terminal.
 struct LeafPred {
@@ -567,7 +571,7 @@ impl PreflopSolver {
                 let labels = || -> Vec<String> {
                     nd.actions
                         .iter()
-                        .map(|x| format!("{} {}", self.cfg.positions[nd.actor as usize], x.label))
+                        .map(|x| format!("{} {}", self.cfg.positions[nd.actor as usize], x.label()))
                         .collect()
                 };
                 let a = (nd.kind == KIND_ACTION)
@@ -651,24 +655,18 @@ impl PreflopSolver {
     /// prices with are left as they are. None without a learned model.
     pub fn leaf_sums(&mut self) -> Option<Vec<LeafTerminalSums>> {
         let st = self.leaf.take()?;
-        let rows = self
-            .leaf_predictions(&st, true)
-            .0
-            .into_iter()
-            .enumerate()
-            .filter_map(|(k, pred)| {
-                let pred = pred?;
-                let nd = &self.nodes[st.nodes[k] as usize];
-                Some(LeafTerminalSums {
-                    node: st.nodes[k] as usize,
-                    pot_type: pot_type_for_raises(nd.raises),
-                    pot_bb: nd.pot,
-                    weight: pred.joint,
-                    known: pred.known,
-                    sums: pred.sums,
-                })
-            })
-            .collect();
+        let mut rows = Vec::new();
+        self.for_each_leaf_prediction(&st, true, |k, pred| {
+            let nd = &self.nodes[st.nodes[k] as usize];
+            rows.push(LeafTerminalSums {
+                node: st.nodes[k] as usize,
+                pot_type: pot_type_for_raises(nd.raises),
+                pot_bb: nd.pot,
+                weight: pred.joint,
+                known: pred.known,
+                sums: pred.sums,
+            });
+        });
         self.leaf = Some(st);
         Some(rows)
     }
@@ -728,16 +726,13 @@ impl PreflopSolver {
         let mut table = vec![0f32; st.nodes.len() * 2 * NUM_CLASSES];
         let stored = st.aside.as_ref().unwrap_or(&st.corr);
         let (mut diff, mut weight) = (0f64, 0f64);
-        for (k, pred) in self.leaf_predictions(st, false).0.into_iter().enumerate() {
-            let Some(LeafPred {
+        self.for_each_leaf_prediction(st, false, |k, pred| {
+            let LeafPred {
                 corr: new,
                 reach,
                 joint,
                 ..
-            }) = pred
-            else {
-                continue;
-            };
+            } = pred;
             let at = k * 2 * NUM_CLASSES;
             for (side, reach_side) in reach.iter().enumerate() {
                 for (h, &rw) in reach_side.iter().enumerate() {
@@ -748,7 +743,7 @@ impl PreflopSolver {
                 }
             }
             table[at..at + 2 * NUM_CLASSES].copy_from_slice(&new);
-        }
+        });
         (table, if weight > 0.0 { diff / weight } else { 0.0 })
     }
 
@@ -976,8 +971,6 @@ impl PreflopSolver {
     pub fn refresh_leaf_values(&mut self) -> Option<LeafRefresh> {
         self.leaf_measure_end();
         let mut st = self.leaf.take()?;
-        let (fresh, mut seconds) = self.leaf_predictions(&st, false);
-        let blending = Instant::now();
         let n = st.nodes.len() * 2 * NUM_CLASSES;
         let first = st.corr.is_empty();
         let mut stats = LeafRefresh {
@@ -986,27 +979,30 @@ impl PreflopSolver {
         };
         let w = st.weight.unwrap_or(2.0 / (st.refreshes as f32 + 2.0));
         let replace = first || w >= 1.0;
+        let mut corr = std::mem::take(&mut st.corr);
         if replace {
             // The corrections then depend on the current average strategies
             // alone; a terminal that a player does not reach is plain balanced.
-            st.corr = vec![0f32; n];
+            corr.resize(n, 0.0);
+            corr.fill(0.0);
         }
-        let mut latest = vec![0f32; n];
+        let mut latest = std::mem::take(&mut st.latest);
+        latest.resize(n, 0.0);
+        latest.fill(0.0);
         let (mut weighted, mut weight) = (0f64, 0f64);
         let (mut excess, mut excess_w) = (0f64, 0f64);
         let (mut surplus, mut surplus_w) = (0f64, 0f64);
-        for (k, pred) in fresh.into_iter().enumerate() {
-            let Some(LeafPred {
+        let mut blend_secs = 0.0f64;
+        let mut seconds = self.for_each_leaf_prediction(&st, false, |k, pred| {
+            let blending = Instant::now();
+            let LeafPred {
                 corr: new,
                 reach,
                 joint,
                 sums,
                 fixed,
                 ..
-            }) = pred
-            else {
-                continue;
-            };
+            } = pred;
             stats.priced += 1;
             stats.fixed += fixed as usize;
             stats.pinned += sums.pinned as usize;
@@ -1016,7 +1012,7 @@ impl PreflopSolver {
                 surplus_w += joint;
             }
             latest[k * 2 * NUM_CLASSES..(k + 1) * 2 * NUM_CLASSES].copy_from_slice(&new);
-            let block = &mut st.corr[k * 2 * NUM_CLASSES..(k + 1) * 2 * NUM_CLASSES];
+            let block = &mut corr[k * 2 * NUM_CLASSES..(k + 1) * 2 * NUM_CLASSES];
             for (c, n) in block.iter_mut().zip(&new) {
                 *c = if replace { *n } else { (1.0 - w) * *c + w * n };
                 stats.max_abs = stats.max_abs.max(c.abs() as f64);
@@ -1032,7 +1028,8 @@ impl PreflopSolver {
             }
             excess += joint * added;
             excess_w += joint;
-        }
+            blend_secs += blending.elapsed().as_secs_f64();
+        });
         stats.mean_abs = if weight > 0.0 { weighted / weight } else { 0.0 };
         stats.mean_excess = if excess_w > 0.0 {
             excess / excess_w
@@ -1044,41 +1041,113 @@ impl PreflopSolver {
         } else {
             0.0
         };
-        seconds.blend = blending.elapsed().as_secs_f64();
+        seconds.blend = blend_secs;
         st.seconds = seconds;
         st.refreshes += 1;
         st.version += 1;
+        st.corr = corr;
         st.latest = latest;
         st.fresh_at = Some(self.iteration);
         self.leaf = Some(st);
         Some(stats)
     }
 
-    /// Net corrections per learned terminal (None where a player never gets
-    /// there), with both seats' normalized reaches and the product of their
-    /// reach masses, for weighting. `measure` asks for the dealt sums of
-    /// every terminal (leaf_total.rs), needed or not. Runs with
-    /// `self.leaf` taken, so terminal_value prices plain balanced.
-    fn leaf_predictions(
+    /// Stream net corrections for every reached learned terminal in bounded chunks of
+    /// `LEAF_PRED_CHUNK`, invoking `on_pred(k, pred)` in terminal-walk order.
+    /// Keeps transient working set to O(LEAF_PRED_CHUNK) instead of O(leaf_terminals).
+    /// Runs with `self.leaf` taken, so `terminal_value` prices plain balanced.
+    fn for_each_leaf_prediction(
         &self,
         st: &LeafState,
         measure: bool,
-    ) -> (Vec<Option<LeafPred>>, LeafSeconds) {
+        mut on_pred: impl FnMut(usize, LeafPred),
+    ) -> LeafSeconds {
         let mut seconds = LeafSeconds::default();
-        let mut clock = Instant::now();
-        // the seconds since the last call, for one step of the work
-        let mut lap = move || {
-            let now = Instant::now();
-            let took = (now - clock).as_secs_f64();
-            clock = now;
-            took
-        };
-        // reaches of both seats at every learned terminal, under the average strategies
-        let mut at: Vec<Option<[Vec<f32>; 2]>> = vec![None; st.nodes.len()];
         let mut reaches: Vec<Vec<f32>> = self.root_reaches();
-        self.leaf_walk(0, &mut reaches, st, &mut at);
-        seconds.walk = lap();
-        // inputs of every reached terminal
+        let mut chunk: Vec<(usize, [Vec<f32>; 2])> =
+            Vec::with_capacity(st.nodes.len().min(LEAF_PRED_CHUNK));
+        let mut walk_start = Instant::now();
+        self.leaf_walk_chunked(
+            0,
+            &mut reaches,
+            st,
+            &mut chunk,
+            measure,
+            &mut walk_start,
+            &mut seconds,
+            &mut on_pred,
+        );
+        seconds.walk += walk_start.elapsed().as_secs_f64();
+        if !chunk.is_empty() {
+            self.flush_leaf_chunk(st, measure, &mut chunk, &mut seconds, &mut on_pred);
+        }
+        seconds
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn leaf_walk_chunked(
+        &self,
+        node: usize,
+        reaches: &mut [Vec<f32>],
+        st: &LeafState,
+        chunk: &mut Vec<(usize, [Vec<f32>; 2])>,
+        measure: bool,
+        walk_start: &mut Instant,
+        seconds: &mut LeafSeconds,
+        on_pred: &mut impl FnMut(usize, LeafPred),
+    ) {
+        let nd = &self.nodes[node];
+        if nd.kind != KIND_ACTION {
+            let k = st.slot[node];
+            if k != NO_SLOT {
+                let s = st.seats[k as usize];
+                chunk.push((
+                    k as usize,
+                    [
+                        reaches[s[0] as usize].clone(),
+                        reaches[s[1] as usize].clone(),
+                    ],
+                ));
+                if chunk.len() >= LEAF_PRED_CHUNK {
+                    seconds.walk += walk_start.elapsed().as_secs_f64();
+                    self.flush_leaf_chunk(st, measure, chunk, seconds, on_pred);
+                    *walk_start = Instant::now();
+                }
+            }
+            return;
+        }
+        let actor = nd.actor as usize;
+        if reaches[actor].iter().all(|&v| v <= 0.0) {
+            return; // nothing below is reached
+        }
+        let sigma = self.average_strategy(node);
+        let saved = reaches[actor].clone();
+        for a in 0..nd.actions.len() {
+            for h in 0..NUM_CLASSES {
+                reaches[actor][h] = saved[h] * sigma[a * NUM_CLASSES + h];
+            }
+            self.leaf_walk_chunked(
+                self.child(node, a),
+                reaches,
+                st,
+                chunk,
+                measure,
+                walk_start,
+                seconds,
+                on_pred,
+            );
+        }
+        reaches[actor] = saved;
+    }
+
+    fn flush_leaf_chunk(
+        &self,
+        st: &LeafState,
+        measure: bool,
+        chunk: &mut Vec<(usize, [Vec<f32>; 2])>,
+        seconds: &mut LeafSeconds,
+        on_pred: &mut impl FnMut(usize, LeafPred),
+    ) {
         struct Leaf {
             k: usize,
             x: Vec<f32>,
@@ -1091,11 +1160,10 @@ impl PreflopSolver {
             known: LeafTotal,
             pot_type: usize,
         }
-        let leaves: Vec<Leaf> = at
-            .into_par_iter()
-            .enumerate()
+        let t0 = Instant::now();
+        let leaves: Vec<Leaf> = chunk
+            .par_drain(..)
             .filter_map(|(k, pair)| {
-                let pair = pair?;
                 let node = st.nodes[k] as usize;
                 let nd = &self.nodes[node];
                 let mass = [pair[0].iter().sum::<f32>(), pair[1].iter().sum::<f32>()];
@@ -1161,13 +1229,16 @@ impl PreflopSolver {
                 })
             })
             .collect();
-        seconds.inputs = lap();
-        // the net, in batches (each weight row is read once per batch)
+        seconds.inputs += t0.elapsed().as_secs_f64();
+        if leaves.is_empty() {
+            return;
+        }
+        let t1 = Instant::now();
         const BATCH: usize = 32;
         let corrs: Vec<Vec<f32>> = leaves
             .par_chunks(BATCH)
-            .flat_map_iter(|chunk| {
-                let xs: Vec<f32> = chunk.iter().flat_map(|l| l.x.iter().cloned()).collect();
+            .flat_map_iter(|batch| {
+                let xs: Vec<f32> = batch.iter().flat_map(|l| l.x.iter().cloned()).collect();
                 let out = st.net.residual_batch(&xs);
                 out.as_chunks::<{ 2 * NUM_CLASSES }>()
                     .0
@@ -1176,21 +1247,18 @@ impl PreflopSolver {
                     .collect::<Vec<_>>()
             })
             .collect();
-        seconds.net = lap();
-        let mut result: Vec<Option<LeafPred>> = (0..st.nodes.len()).map(|_| None).collect();
+        seconds.net += t1.elapsed().as_secs_f64();
+        let t2 = Instant::now();
         let booked: Vec<(usize, LeafPred)> = leaves
             .into_par_iter()
             .zip(corrs)
             .map(|(leaf, mut corr)| {
-                // corrections from a file, when there are any, on top of the net's output
                 let fixed = st.fix.as_ref().is_some_and(|f| {
                     let line = Some(f.line[leaf.k])
                         .filter(|&i| i != NO_SLOT)
                         .map(|i| i as usize);
                     f.fix.add(leaf.pot_type, line, &mut corr)
                 });
-                // A class can lose at most what is behind and win at most the pot
-                // plus what is behind: keep balanced + correction in that band.
                 for (c, &b) in corr.iter_mut().zip(&leaf.balanced) {
                     *c = if c.is_finite() {
                         c.clamp(-leaf.room - b, 1.0 + leaf.room - b)
@@ -1198,7 +1266,6 @@ impl PreflopSolver {
                         0.0
                     };
                 }
-                // the pin and the blocking, when they are on; the leaf's sums either way
                 let sums = book_leaf(
                     st.books,
                     measure,
@@ -1209,7 +1276,6 @@ impl PreflopSolver {
                     leaf.invested,
                     leaf.known,
                 );
-                // what the payouts change, as a share of the pot (leaf_icm.rs)
                 if let Some(p) = &st.payout {
                     let share: Vec<f32> = corr
                         .iter()
@@ -1225,7 +1291,6 @@ impl PreflopSolver {
                         *c += d;
                     }
                 }
-                // with blockers on, count the correction from the plain share (leaf_blocker_shift)
                 if let Some(shift) = &leaf.shift {
                     for (c, d) in corr.iter_mut().zip(shift) {
                         *c += d;
@@ -1244,11 +1309,10 @@ impl PreflopSolver {
                 )
             })
             .collect();
+        seconds.book += t2.elapsed().as_secs_f64();
         for (k, pred) in booked {
-            result[k] = Some(pred);
+            on_pred(k, pred);
         }
-        seconds.book = lap();
-        (result, seconds)
     }
 
     /// The net's balanced input at a learned terminal: each class's share of
@@ -1316,6 +1380,7 @@ impl PreflopSolver {
         Some(shift)
     }
 
+    #[cfg(test)]
     fn leaf_walk(
         &self,
         node: usize,
@@ -1447,7 +1512,8 @@ impl PreflopSolver {
             }
             path.push(format!(
                 "{} {}",
-                self.cfg.positions[actor], nd.actions[a].label
+                self.cfg.positions[actor],
+                nd.actions[a].label()
             ));
             self.flop_leaf_walk(self.child(node, a), reaches, path, order, out);
             path.pop();
@@ -1549,7 +1615,8 @@ impl PreflopSolver {
             }
             path.push(format!(
                 "{} {}",
-                self.cfg.positions[actor], nd.actions[a].label
+                self.cfg.positions[actor],
+                nd.actions[a].label()
             ));
             self.flop_leaf_walk3(self.child(node, a), reaches, path, order, out);
             path.pop();
@@ -2240,7 +2307,7 @@ mod tests {
                 let a = nd
                     .actions
                     .iter()
-                    .position(|x| format!("{} {}", s.cfg.positions[actor], x.label) == *step)
+                    .position(|x| format!("{} {}", s.cfg.positions[actor], x.label()) == *step)
                     .expect("path step is an action");
                 let sigma = s.average_strategy(node);
                 for h in 0..NUM_CLASSES {

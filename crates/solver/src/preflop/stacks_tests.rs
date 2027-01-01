@@ -32,22 +32,18 @@ fn step(s: &PreflopSolver, node: usize, label: &str) -> usize {
     let a = nd
         .actions
         .iter()
-        .position(|a| a.label.starts_with(label))
+        .position(|a| a.label().starts_with(label))
         .unwrap_or_else(|| {
             panic!(
                 "no {label:?} among {:?}",
-                nd.actions.iter().map(|a| &a.label).collect::<Vec<_>>()
+                nd.actions.iter().map(|a| a.label()).collect::<Vec<_>>()
             )
         });
     s.child(node, a)
 }
 
 fn labels(s: &PreflopSolver, node: usize) -> Vec<String> {
-    s.nodes[node]
-        .actions
-        .iter()
-        .map(|a| a.label.clone())
-        .collect()
+    s.nodes[node].actions.iter().map(|a| a.label()).collect()
 }
 
 fn walk(s: &PreflopSolver, path: &[&str]) -> usize {
@@ -147,11 +143,14 @@ fn uncalled_chips_return_and_side_pots_layer_by_all_in_level() {
     let nd = &s.nodes[t];
     assert_eq!(nd.kind, KIND_POT_SHARE);
     assert_eq!(nd.pot, 70.0);
-    assert_eq!(nd.side_pots, vec![(30.0, 0b111), (40.0, 0b101)]);
+    assert_eq!(nd.side_pots.as_ref(), &[(30.0, 0b111), (40.0, 0b101)]);
     // BB folds: BTN's 20 bb nobody can call comes back; one pot of 21.
     let t = walk(&s, &["All-in 30", "Call all-in 10", "Fold"]);
     let nd = &s.nodes[t];
-    assert_eq!((nd.invested.clone(), nd.pot), (vec![10.0, 10.0, 1.0], 21.0));
+    assert_eq!(
+        (nd.invested.to_vec(), nd.pot),
+        (vec![10.0, 10.0, 1.0], 21.0)
+    );
     assert!(nd.side_pots.is_empty());
 
     // Dead money above the short stack: BTN opens 20, SB calls all-in 10,
@@ -160,8 +159,8 @@ fn uncalled_chips_return_and_side_pots_layer_by_all_in_level() {
     let s = PreflopSolver::new(three([50.0, 10.0, 50.0], &[20.0]), table()).unwrap();
     let t = walk(&s, &["Raise 20", "Call all-in 10", "All-in 50", "Fold"]);
     let nd = &s.nodes[t];
-    assert_eq!(nd.invested, vec![20.0, 10.0, 20.0]);
-    assert_eq!(nd.side_pots, vec![(30.0, 0b110), (20.0, 0b100)]);
+    assert_eq!(nd.invested.as_ref(), &[20.0, 10.0, 20.0]);
+    assert_eq!(nd.side_pots.as_ref(), &[(30.0, 0b110), (20.0, 0b100)]);
 }
 
 #[test]
@@ -180,12 +179,12 @@ fn antes_and_heads_up_exports_use_effective_stacks() {
     let raise = s.nodes[0]
         .actions
         .iter()
-        .position(|a| a.label == "Raise 2.5")
+        .position(|a| a.label() == "Raise 2.5")
         .unwrap();
     let call = s.nodes[s.child(0, raise)]
         .actions
         .iter()
-        .position(|a| a.label == "Call 2.5")
+        .position(|a| a.label() == "Call 2.5")
         .unwrap();
     let ex = s.export_spot(&[raise, call]).unwrap();
     assert_eq!(ex.eff_stack_bb, 22.5);
@@ -327,15 +326,20 @@ fn estimate_matches_the_built_tree() {
 
 fn seed_9001_estimate_and_profile() -> (TreeEstimate, MemoryProfile) {
     // Recorded complete count for seed 9001 (holdout_bounty_aggro / extended / base, hand 1):
-    // 34,118,032 nodes (16,216,726 action nodes, 17,901,306 terminals), 46,127,577,912 B tables.
+    // 34,118,032 nodes (16,216,726 action nodes, 14,741,191 na==2, 17,901,306 terminals),
+    // 639,317 HU leafnet terminals, 5,582,514 unique invested arcs, 4,982,917 unique ICM terms,
+    // 46,127,577,912 B f32 tables -> 9,670,796,177 B (9.01 GiB) compact tables.
     let mut est = estimate_tree(&three([30.0, 10.0, 30.0], &[2.5])).unwrap();
     assert_eq!(est.temporary_table_bytes(), Some(0));
     est.nodes = 34_118_032;
     est.action_nodes = 16_216_726;
     est.arena_len = (est.nodes - 1) * NUM_CLASSES as u64;
     est.truncated = false;
-    est.gpu.leaf_terminals = 50_000;
+    est.gpu.leaf_terminals = 639_317;
     est.gpu.leaf3_terminals = 0;
+    est.gpu.action_nodes_na2 = 14_741_191;
+    est.gpu.unique_invested = 5_582_514;
+    est.gpu.unique_icm_terms = 4_982_917;
     let profile = MemoryProfile {
         seats: 8,
         has_icm: true,
@@ -353,9 +357,13 @@ fn seed_9001_storage_and_admission_budgets() {
     let (mut est, profile) = seed_9001_estimate_and_profile();
     assert_eq!(est.temporary_table_bytes(), Some(46_127_577_912));
     assert!(est.file_tables());
+    let compact_bytes = est.compact_table_bytes().unwrap();
+    assert!(
+        compact_bytes <= 10 * GIB,
+        "compact tables ({compact_bytes} B) must fit <= 10 GiB"
+    );
 
-    // 1. Sufficient resident RAM and temporary disk: file-backed storage is reachable
-    //    with standard settings (no PREFLOP_MAX_* overrides).
+    // 1. High-resource host (32 GiB RAM, 64 GiB temp disk): bit-exact f32 File storage is reachable.
     let sufficient = AdmissionPolicy::for_test(34_254_135_296, Some(64 * GIB));
     assert!(
         sufficient.walk_cap(profile) > est.nodes,
@@ -363,24 +371,22 @@ fn seed_9001_storage_and_admission_budgets() {
         sufficient.walk_cap(profile),
         est.nodes
     );
-    let storage = if est.file_tables() {
-        TableStorage::File
-    } else {
-        TableStorage::Heap
-    };
-    assert_eq!(storage, TableStorage::File);
-    let plan = est.admit(storage, profile, &sufficient).unwrap();
+    assert_eq!(est.select_storage(profile, &sufficient), TableStorage::File);
+    let plan = est.admit(TableStorage::File, profile, &sufficient).unwrap();
     assert_eq!(plan.storage, TableStorage::File);
     assert!(plan.heap_arena_limit_mb.is_none());
     assert!(plan.node_limit >= est.nodes);
     assert_eq!(plan.requirements.table_disk_bytes, 46_127_577_912);
     assert!(plan.requirements.table_resident_bytes > 0);
     assert!(plan.requirements.table_resident_bytes < plan.requirements.table_disk_bytes);
-    // Tree estimate covers the measured 11,670,543,580 B from #16 plus allocator margin.
-    assert!(plan.requirements.tree_bytes >= 11_670_543_580);
+    // Compact PNode + deduplicated ThinSeats<f64> cuts tree RAM from 11.73 GiB down to ~4.41 GiB.
+    assert!(
+        plan.requirements.tree_bytes < 5 * GIB && plan.requirements.tree_bytes > 3 * GIB,
+        "unexpected compact tree_bytes: {}",
+        plan.requirements.tree_bytes
+    );
     assert!(plan.requirements.icm_bytes > 0);
-    // Leafnet accounts for per-node slot (130.15 MiB for 34.1M nodes), terminal lists,
-    // corr + latest, payout flops, and refresh peak — far beyond the old fixed 64 MiB.
+    // Leafnet accounts for fixed weights + per-node slot + persistent corr/latest + bounded chunk peak.
     let min_leafnet = 64 * MIB
         + est.nodes * size_of::<u32>() as u64
         + est.gpu.leaf_terminals * (2 * 2 * NUM_CLASSES as u64 * size_of::<f32>() as u64);
@@ -392,62 +398,54 @@ fn seed_9001_storage_and_admission_budgets() {
     assert!(plan.requirements.other_bytes > 0);
     let total_res = plan.requirements.total_resident_bytes().unwrap();
     assert!(total_res <= sufficient.resident_budget_bytes(TableStorage::File));
-    // Preflight evaluate_admission agrees with constructor admit().
     let preflight = est.evaluate_admission(profile, &sufficient);
     assert!(preflight.ok);
     assert!(preflight.file_backed);
     assert_eq!(preflight.limit_nodes, plan.node_limit);
     assert_eq!(preflight.resident_bytes, Some(total_res));
-    // Borderline RAM that only covered tree+ICM+pages+runtime+64 MiB (old model) is rejected.
-    let old_total = total_res - plan.requirements.leafnet_bytes + 64 * MIB;
-    let borderline_avail = (((old_total + 32 * MIB) as f64) / RESIDENT_RAM_FRACTION) as u64;
-    let borderline = AdmissionPolicy::for_test(borderline_avail, Some(64 * GIB));
-    let err_leaf = est
-        .admit(TableStorage::File, profile, &borderline)
-        .unwrap_err();
-    assert!(
-        err_leaf.contains("resident RAM") && err_leaf.contains("leafnet"),
-        "{err_leaf}"
-    );
-    assert!(!est.evaluate_admission(profile, &borderline).ok);
-    // Heap storage on the same 32 GiB host is still rejected (existing heap limits kept).
-    assert!(est.admit(TableStorage::Heap, profile, &sufficient).is_err());
 
-    // 2. Insufficient resident RAM (e.g. 18 GiB available RAM, ample disk):
-    //    rejected by the derived safe file node budget before allocation.
-    let low_ram = AdmissionPolicy::for_test(18 * GIB, Some(100 * GIB));
-    let err_low = est
-        .admit(TableStorage::File, profile, &low_ram)
-        .unwrap_err();
-    assert!(err_low.contains("node limit"), "{err_low}");
-
-    // 3. Borderline resident RAM (28 GiB available, ample disk):
-    //    node budget alone passes, but full tree + ICM + resident file pages + runtime
-    //    exceeds the safe resident budget and is rejected before allocation.
-    let tight_ram = AdmissionPolicy::for_test(28 * GIB, Some(100 * GIB));
-    assert!(tight_ram.file_node_limit(profile) >= est.nodes);
-    let err_tight = est
-        .admit(TableStorage::File, profile, &tight_ram)
-        .unwrap_err();
-    assert!(err_tight.contains("resident RAM"), "{err_tight}");
-    let preflight_tight_ram = est.evaluate_admission(profile, &tight_ram);
-    assert!(!preflight_tight_ram.ok);
-    assert!(preflight_tight_ram.file_backed);
-    assert!(preflight_tight_ram.resident_bytes.unwrap() > preflight_tight_ram.resident_limit_bytes);
-    assert!(
-        preflight_tight_ram.disk_bytes.unwrap() <= preflight_tight_ram.disk_avail_bytes.unwrap()
-    );
-    assert_eq!(preflight_tight_ram.disk_avail_bytes, Some(100 * GIB));
+    // 2. poker-rtx profile (17.5 GiB free RAM, 18.3 GiB free C:): f32 file (43 GiB) cannot fit disk,
+    //    so select_storage automatically picks CompactFile (~9.01 GiB disk, ~8.83 GiB resident RAM).
+    let poker_rtx = AdmissionPolicy::for_test((17.5 * GIB as f64) as u64, Some(19_686_940_672));
     assert_eq!(
-        preflight_tight_ram.reason.as_deref(),
-        Some(err_tight.as_str())
+        est.select_storage(profile, &poker_rtx),
+        TableStorage::CompactFile
     );
+    let rtx_plan = est
+        .admit(TableStorage::CompactFile, profile, &poker_rtx)
+        .unwrap();
+    assert_eq!(rtx_plan.requirements.table_disk_bytes, compact_bytes);
+    let rtx_res = rtx_plan.requirements.total_resident_bytes().unwrap();
+    assert!(rtx_res <= poker_rtx.resident_budget_bytes(TableStorage::CompactFile));
+    let preflight_rtx = est.evaluate_admission(profile, &poker_rtx);
+    assert!(preflight_rtx.ok);
+    assert!(preflight_rtx.file_backed);
+    assert_eq!(preflight_rtx.resident_bytes, Some(rtx_res));
+    assert_eq!(
+        preflight_rtx.disk_bytes,
+        rtx_plan.requirements.required_disk_bytes()
+    );
+    assert!(preflight_rtx.disk_bytes.unwrap() <= 10 * GIB);
 
-    // 4. Sufficient RAM (48 GiB) but insufficient temporary disk (e.g. 18.33 GiB free):
-    //    rejected before reserving the tree or touching the disk.
-    let low_disk = AdmissionPolicy::for_test(48 * GIB, Some(19_686_940_672));
+    // 3. Insufficient resident RAM (8 GiB free -> 4.8 GiB budget): rejected before build.
+    let low_ram = AdmissionPolicy::for_test(8 * GIB, Some(64 * GIB));
+    let err_ram = est
+        .admit(TableStorage::CompactFile, profile, &low_ram)
+        .unwrap_err();
+    assert!(
+        err_ram.contains("resident RAM") || err_ram.contains("node limit"),
+        "{err_ram}"
+    );
+    let preflight_low_ram = est.evaluate_admission(profile, &low_ram);
+    assert!(!preflight_low_ram.ok);
+    assert!(preflight_low_ram.file_backed);
+    assert_eq!(preflight_low_ram.reason.as_deref(), Some(err_ram.as_str()));
+
+    // 4. Sufficient resident RAM (17.5 GiB free) but insufficient temp disk (6 GiB < 9.46 GiB):
+    //    rejected specifically for disk space, not RAM.
+    let low_disk = AdmissionPolicy::for_test((17.5 * GIB as f64) as u64, Some(6 * GIB));
     let err_disk = est
-        .admit(TableStorage::File, profile, &low_disk)
+        .admit(TableStorage::CompactFile, profile, &low_disk)
         .unwrap_err();
     assert!(err_disk.contains("temporary volume"), "{err_disk}");
     let preflight_low_disk = est.evaluate_admission(profile, &low_disk);
@@ -455,7 +453,7 @@ fn seed_9001_storage_and_admission_budgets() {
     assert!(preflight_low_disk.file_backed);
     assert!(preflight_low_disk.resident_bytes.unwrap() <= preflight_low_disk.resident_limit_bytes);
     assert!(preflight_low_disk.disk_bytes.unwrap() > preflight_low_disk.disk_avail_bytes.unwrap());
-    assert_eq!(preflight_low_disk.disk_avail_bytes, Some(19_686_940_672));
+    assert_eq!(preflight_low_disk.disk_avail_bytes, Some(6 * GIB));
     assert_eq!(
         preflight_low_disk.reason.as_deref(),
         Some(err_disk.as_str())
@@ -464,8 +462,9 @@ fn seed_9001_storage_and_admission_budgets() {
     // 5. Truncated count is never admitted and reports unknown temporary bytes.
     est.truncated = true;
     assert_eq!(est.temporary_table_bytes(), None);
+    assert_eq!(est.compact_table_bytes(), None);
     let err_trunc = est
-        .admit(TableStorage::File, profile, &sufficient)
+        .admit(TableStorage::CompactFile, profile, &sufficient)
         .unwrap_err();
     assert!(err_trunc.contains("node limit"), "{err_trunc}");
 }
@@ -653,4 +652,411 @@ fn unequal_stack_saves_use_v5_and_round_trip() {
         .unwrap()
         .contains("v5"));
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn compact_tables_accuracy_vs_f32_and_file_parity() {
+    use super::equity::NUM_CLASSES;
+    use serde_json::json;
+
+    // 1. 3-max unequal stacks (40 iterations)
+    let c3 = three([30.0, 10.0, 30.0], &[2.5]);
+    let mut f32_s = PreflopSolver::new(c3.clone(), table()).unwrap();
+    let mut cmp_heap = PreflopSolver::new_compact_for_test(c3.clone(), table(), false).unwrap();
+    let mut cmp_file = PreflopSolver::new_compact_for_test(c3, table(), true).unwrap();
+    assert!(cmp_heap.compact.is_some());
+    assert!(cmp_file.compact.as_ref().unwrap().on_disk());
+    for _ in 0..40 {
+        f32_s.iterate();
+        cmp_heap.iterate();
+        cmp_file.iterate();
+    }
+    let (g_f32, ev_f32) = f32_s.gaps_and_evs();
+    let (g_ch, ev_ch) = cmp_heap.gaps_and_evs();
+    let (g_cf, ev_cf) = cmp_file.gaps_and_evs();
+    // CompactHeap and CompactFile must match bit-for-bit.
+    assert_eq!(g_ch, g_cf);
+    assert_eq!(ev_ch, ev_cf);
+
+    let max_ev_diff_3 = ev_f32
+        .iter()
+        .zip(&ev_ch)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    let max_gap_diff_3 = g_f32
+        .iter()
+        .zip(&g_ch)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+
+    // Weighted action-frequency L1 distance at root and across all action nodes
+    let root_f32 = f32_s.average_strategy(0);
+    let root_cmp = cmp_heap.average_strategy(0);
+    let root_l1: f64 = root_f32
+        .iter()
+        .zip(&root_cmp)
+        .map(|(a, b)| (*a - *b).abs() as f64)
+        .sum::<f64>()
+        / (2.0 * NUM_CLASSES as f64);
+
+    eprintln!(
+        "3-max (40 it): gaps_f32={g_f32:.5?} gaps_cmp={g_ch:.5?} max_ev_diff={max_ev_diff_3:.6} max_gap_diff={max_gap_diff_3:.6} root_tv={root_l1:.5}"
+    );
+
+    // 2. 4-max PKO (ICM + bounties + limp + add_allin, 24 iterations — mirrors seed 9001 mechanics)
+    let c_pko: PreflopConfig = serde_json::from_value(json!({
+        "positions": ["CO", "BTN", "SB", "BB"],
+        "stack": 40.0,
+        "stacks": [40.0, 40.0, 40.0, 40.0],
+        "posts": [0.0, 0.0, 0.5, 1.0],
+        "ante": 0.15,
+        "limp": true,
+        "open_raises": [2.0],
+        "raise_mults": [3.0],
+        "max_raises": 3,
+        "add_allin": true,
+        "allin_threshold": 1.0,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "card_removal": true,
+        "realization": "raw",
+        "icm": {
+            "payouts": [100.0, 60.0, 40.0],
+            "field_groups": [{"count": 40, "stack": 40.0}],
+            "stack_off": 0.4,
+            "clockwise_bust_order": true,
+            "bounties": {"seats": [5000.0, 5000.0, 5000.0, 5000.0], "elsewhere": 200000.0, "paid": 0.5}
+        }
+    }))
+    .unwrap();
+
+    let mut f32_p = PreflopSolver::new(c_pko.clone(), table()).unwrap();
+    let mut cmp_p = PreflopSolver::new_compact_for_test(c_pko, table(), false).unwrap();
+    for _ in 0..24 {
+        f32_p.iterate();
+        cmp_p.iterate();
+    }
+    let (gp_f32, evp_f32) = f32_p.gaps_and_evs();
+    let (gp_cmp, evp_cmp) = cmp_p.gaps_and_evs();
+    let max_ev_diff_pko = evp_f32
+        .iter()
+        .zip(&evp_cmp)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+    let max_gap_diff_pko = gp_f32
+        .iter()
+        .zip(&gp_cmp)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+
+    let root_f32_p = f32_p.average_strategy(0);
+    let root_cmp_p = cmp_p.average_strategy(0);
+    let root_tv_p: f64 = root_f32_p
+        .iter()
+        .zip(&root_cmp_p)
+        .map(|(a, b)| (*a - *b).abs() as f64)
+        .sum::<f64>()
+        / (2.0 * NUM_CLASSES as f64);
+
+    // Also measure action-frequency agreement across top-level and 3-bet nodes
+    let mut freq_diff_max = 0.0f64;
+    let na0 = f32_p.nodes[0].actions.len();
+    for a in 0..na0 {
+        let f1: f64 = (0..NUM_CLASSES)
+            .map(|h| root_f32_p[a * NUM_CLASSES + h] as f64)
+            .sum::<f64>()
+            / NUM_CLASSES as f64;
+        let f2: f64 = (0..NUM_CLASSES)
+            .map(|h| root_cmp_p[a * NUM_CLASSES + h] as f64)
+            .sum::<f64>()
+            / NUM_CLASSES as f64;
+        freq_diff_max = freq_diff_max.max((f1 - f2).abs());
+    }
+
+    eprintln!(
+        "4-max PKO (24 it, {} nodes): gaps_f32={gp_f32:.5?} gaps_cmp={gp_cmp:.5?} max_ev_diff={max_ev_diff_pko:.6} max_gap_diff={max_gap_diff_pko:.6} root_tv={root_tv_p:.5} root_freq_diff={freq_diff_max:.5}",
+        f32_p.nodes.len()
+    );
+
+    assert!(
+        max_ev_diff_3 < 0.02,
+        "3-max EV diff too large: {max_ev_diff_3}"
+    );
+    assert!(
+        max_ev_diff_pko < 0.02,
+        "4-max PKO EV diff too large: {max_ev_diff_pko}"
+    );
+    assert!(root_tv_p < 0.03, "4-max PKO root TV too large: {root_tv_p}");
+}
+
+#[test]
+fn seed_9001_exact_count_and_poker_rtx_budget() {
+    use serde_json::json;
+
+    let n = 8usize;
+    let stacks = vec![99.85; n];
+    let posts = vec![0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0];
+    let mut opens = vec![vec![]; n];
+    opens[1].push(2.7);
+    let mut mults = vec![vec![]; n];
+    mults[3].push(945.0 / 270.0);
+    let mut later = vec![vec![]; n];
+    later[4].push(2268.0 / 945.0);
+    later[5].push(9985.0 / 2268.0);
+    let bounties_seats = vec![5000.0; n];
+
+    let cfg: PreflopConfig = serde_json::from_value(json!({
+        "positions": ["UTG","UTG1","LJ","HJ","CO","BTN","SB","BB"],
+        "stack": 99.85,
+        "stacks": stacks,
+        "posts": posts,
+        "ante": 0.15,
+        "limp": true,
+        "open_raises": [2.0],
+        "open_raises_by_seat": opens,
+        "raise_mults": [3.0],
+        "raise_mults_by_seat": mults,
+        "fourbet_mults": [3.0],
+        "fourbet_mults_by_seat": later,
+        "max_raises": 5,
+        "call_only_seats": [0, 2, 6],
+        "add_allin": true,
+        "allin_threshold": 1.0,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "card_removal": true,
+        "realization": "leafnet",
+        "leaf_net": "v4",
+        "leaf_net_icm": "v1",
+        "icm": {
+            "payouts": [100.0, 60.0, 40.0],
+            "field_groups": [{"count": 492, "stack": 100.0}],
+            "stack_off": 0.4,
+            "clockwise_bust_order": true,
+            "bounties": {"seats": bounties_seats, "elsewhere": 2460000.0, "paid": 0.5}
+        }
+    }))
+    .unwrap();
+
+    // poker-rtx resources: 31.9 GiB RAM (~17.5 GiB free), ~18.3 GiB free on disk C:
+    let poker_rtx =
+        AdmissionPolicy::for_test((17.5 * GIB as f64) as u64, Some((18.3 * GIB as f64) as u64));
+    let profile = MemoryProfile {
+        seats: 8,
+        has_icm: true,
+        has_bounties: true,
+        has_leafnet: true,
+        has_leaf_icm: true,
+        has_leaf3: false,
+        threads: 2,
+    };
+    let cap = poker_rtx.walk_cap(profile);
+    let est = count_tree(&cfg, 8, false, cap);
+    eprintln!(
+        "seed 9001 exact count: walk_cap={} nodes={} action={} na2={} arena_len={} truncated={} leaf_hu={} unique_inv={} unique_icm={}",
+        cap,
+        est.nodes,
+        est.action_nodes,
+        est.gpu.action_nodes_na2,
+        est.arena_len,
+        est.truncated,
+        est.gpu.leaf_terminals,
+        est.gpu.unique_invested,
+        est.gpu.unique_icm_terms,
+    );
+    assert!(
+        !est.truncated,
+        "walk_cap {cap} must reach full seed 9001 without truncating"
+    );
+    assert_eq!(est.nodes, 34_118_032);
+    assert_eq!(est.action_nodes, 16_216_726);
+    assert_eq!(est.arena_len, 5_765_947_239);
+
+    let storage = est.select_storage(profile, &poker_rtx);
+    let req = est.memory_requirements(storage, profile).unwrap();
+    let total_res = req.total_resident_bytes().unwrap();
+    let req_disk = req.required_disk_bytes().unwrap();
+    let adm = est.evaluate_admission(profile, &poker_rtx);
+    eprintln!(
+        "poker-rtx (2T): storage={storage:?} ok={} resident={:.2} GiB (limit {:.2} GiB) [tree={:.2} icm={:.2} leaf={:.2} tbl_res={:.2} other={:.2}] disk={:.2} GiB (req_disk={:.2} GiB / avail {:.2} GiB) reason={:?}",
+        adm.ok,
+        total_res as f64 / GIB as f64,
+        adm.resident_limit_bytes as f64 / GIB as f64,
+        req.tree_bytes as f64 / GIB as f64,
+        req.icm_bytes as f64 / GIB as f64,
+        req.leafnet_bytes as f64 / GIB as f64,
+        req.table_resident_bytes as f64 / GIB as f64,
+        req.other_bytes as f64 / GIB as f64,
+        req.table_disk_bytes as f64 / GIB as f64,
+        req_disk as f64 / GIB as f64,
+        18.3,
+        adm.reason,
+    );
+    assert_eq!(storage, TableStorage::CompactFile);
+    assert!(adm.ok, "seed 9001 must fit poker-rtx: {:?}", adm.reason);
+    assert!(total_res <= 14 * GIB, "resident RAM must be <= 14 GiB");
+    assert!(
+        req.table_disk_bytes <= 10 * GIB,
+        "table disk must be <= 10 GiB"
+    );
+    assert!(
+        req_disk <= 10 * GIB,
+        "required disk (with headroom) must be <= 10 GiB"
+    );
+
+    // Also verify with 16 threads (full i7-10700K utilization on poker-rtx)
+    let profile_16t = MemoryProfile {
+        threads: 16,
+        ..profile
+    };
+    let adm_16t = est.evaluate_admission(profile_16t, &poker_rtx);
+    eprintln!(
+        "poker-rtx (16T): ok={} resident={:.2} GiB / limit {:.2} GiB disk={:.2} GiB reason={:?}",
+        adm_16t.ok,
+        adm_16t.resident_bytes.unwrap() as f64 / GIB as f64,
+        adm_16t.resident_limit_bytes as f64 / GIB as f64,
+        adm_16t.disk_bytes.unwrap() as f64 / GIB as f64,
+        adm_16t.reason,
+    );
+    assert!(
+        adm_16t.ok,
+        "seed 9001 (16T) must fit poker-rtx: {:?}",
+        adm_16t.reason
+    );
+}
+
+#[test]
+fn compact_tables_pko_leafnet_accuracy_and_solver_api_paths() {
+    use super::equity::NUM_CLASSES;
+    use serde_json::json;
+
+    // 5-max PKO with ICM + bounties + limp + all-in + leafnet v4 + leaf_net_icm v1
+    // (mirrors seed 9001 continuation & bounty stack-off mechanics on a medium tree).
+    let cfg: PreflopConfig = serde_json::from_value(json!({
+        "positions": ["LJ", "HJ", "CO", "SB", "BB"],
+        "stack": 50.0,
+        "stacks": [50.0, 50.0, 50.0, 50.0, 50.0],
+        "posts": [0.0, 0.0, 0.0, 0.5, 1.0],
+        "ante": 0.15,
+        "limp": true,
+        "open_raises": [2.0],
+        "raise_mults": [3.0],
+        "max_raises": 2,
+        "call_only_seats": [0, 3],
+        "add_allin": true,
+        "allin_threshold": 1.0,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "card_removal": true,
+        "realization": "leafnet",
+        "leaf_net": "v4",
+        "leaf_net_icm": "v1",
+        "icm": {
+            "payouts": [100.0, 60.0, 40.0],
+            "field_groups": [{"count": 45, "stack": 50.0}],
+            "stack_off": 0.4,
+            "clockwise_bust_order": true,
+            "bounties": {"seats": [5000.0, 5000.0, 5000.0, 5000.0, 5000.0], "elsewhere": 225000.0, "paid": 0.5}
+        }
+    }))
+    .unwrap();
+
+    let mut f32_s = PreflopSolver::new(cfg.clone(), table()).unwrap();
+    let mut cmp_s = PreflopSolver::new_compact_for_test(cfg, table(), true).unwrap();
+    assert!(cmp_s.compact.as_ref().unwrap().on_disk());
+    assert!(cmp_s.leaf.is_some());
+    assert!(cmp_s.icm.is_some());
+
+    for _ in 0..24 {
+        assert!(f32_s.try_iterate());
+        assert!(cmp_s.try_iterate());
+    }
+
+    let (g_f32, ev_f32) = f32_s.gaps_and_evs();
+    let (g_cmp, ev_cmp) = cmp_s.gaps_and_evs();
+    let max_ev_diff = ev_f32
+        .iter()
+        .zip(&ev_cmp)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f64, f64::max);
+
+    // Compare root + deep line node_view / walk API paths (used by poker-bot)
+    let v_f32_root = f32_s.node_view(&[]).unwrap();
+    let v_cmp_root = cmp_s.node_view(&[]).unwrap();
+    assert_eq!(v_f32_root.actions.len(), v_cmp_root.actions.len());
+    let root_freq_diff = v_f32_root
+        .actions
+        .iter()
+        .zip(&v_cmp_root.actions)
+        .map(|(a, b)| (a.freq - b.freq).abs() as f64)
+        .fold(0.0f64, f64::max);
+
+    // Walk a deep line: LJ Limp -> HJ Raise 2 -> CO Fold -> SB Call -> BB acting
+    let mut path = Vec::new();
+    let mut cur = 0usize;
+    for want in ["call", "raise", "fold", "call"] {
+        let a = cmp_s.nodes[cur]
+            .actions
+            .iter()
+            .position(|x| x.kind == want)
+            .unwrap();
+        path.push(a);
+        cur = cmp_s.child(cur, a);
+    }
+    let (idx_f, r_f) = f32_s.walk(&path).unwrap();
+    let (idx_c, r_c) = cmp_s.walk(&path).unwrap();
+    assert_eq!(idx_f, idx_c);
+    assert_eq!(r_f.len(), r_c.len());
+
+    let v_f32_deep = f32_s.node_view(&path).unwrap();
+    let v_cmp_deep = cmp_s.node_view(&path).unwrap();
+    assert_eq!(v_f32_deep.invested, v_cmp_deep.invested);
+    assert!(v_cmp_deep.strategy.is_some());
+    let deep_freq_diff = v_f32_deep
+        .actions
+        .iter()
+        .zip(&v_cmp_deep.actions)
+        .map(|(a, b)| (a.freq - b.freq).abs() as f64)
+        .fold(0.0f64, f64::max);
+
+    // Check average_strategy sums to 1 for every class on both root and deep node
+    for &u in &[0usize, idx_c] {
+        let na = cmp_s.nodes[u].actions.len();
+        let avg = cmp_s.average_strategy(u);
+        for h in 0..NUM_CLASSES {
+            let s: f32 = (0..na).map(|a| avg[a * NUM_CLASSES + h]).sum();
+            assert!((s - 1.0).abs() < 1e-4, "node {u} class {h} strat sum={s}");
+        }
+    }
+
+    eprintln!(
+        "5-max PKO+LeafNet (24 it, {} nodes, {} HU leaf): gaps_f32={g_f32:.5?} gaps_cmp={g_cmp:.5?} max_ev_diff={max_ev_diff:.6} root_freq_diff={root_freq_diff:.5} deep_freq_diff={deep_freq_diff:.5}",
+        f32_s.nodes.len(),
+        f32_s.leaf.as_ref().unwrap().nodes.len(),
+    );
+
+    let max_gap_f32 = g_f32.iter().copied().fold(0.0f64, f64::max);
+    let sum_gap_f32: f64 = g_f32.iter().sum();
+    let sum_gap_cmp: f64 = g_cmp.iter().sum();
+    assert!(
+        max_ev_diff < 0.10 && max_ev_diff < max_gap_f32 * 0.5,
+        "5-max PKO+LeafNet EV diff too large: {max_ev_diff} (f32 max_gap={max_gap_f32})"
+    );
+    assert!(
+        (sum_gap_cmp - sum_gap_f32).abs() < 0.10,
+        "5-max PKO+LeafNet total gap diverged: cmp={sum_gap_cmp} vs f32={sum_gap_f32}"
+    );
+    assert!(
+        root_freq_diff < 0.02,
+        "root freq diff too large: {root_freq_diff}"
+    );
+    assert!(
+        deep_freq_diff < 0.05,
+        "deep freq diff too large: {deep_freq_diff}"
+    );
+
+    // Verify reset_learning cleanly zeroes compact tables and resets iteration
+    cmp_s.reset_learning();
+    assert_eq!(cmp_s.iteration, 0);
+    assert!(cmp_s.node_view(&[]).unwrap().strategy.is_none());
 }

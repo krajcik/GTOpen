@@ -276,6 +276,7 @@ impl PreflopSolver {
             n: self.n,
             regrets: Arena::new(arena_len),
             strat_sum: Arena::new(arena_len),
+            compact: None,
             arena_len,
             iteration: 0,
             prune: false,

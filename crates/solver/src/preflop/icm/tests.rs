@@ -102,9 +102,9 @@ fn winner_take_all_reproduces_chip_ev() {
         // A terminal without a continuation pays for three Vec headers
         // and at most one pointer, even in a mixed tree.
         assert!(size_of_val(&tables.terms[0]) <= 10 * size_of::<usize>());
-        assert!(tables.terms.iter().any(|t| t.stack_off.is_none()));
+        assert!(tables.terms.iter().any(|t| t.stack_off == u32::MAX));
         assert!(
-            tables.terms.iter().any(|t| t.stack_off.is_some()),
+            tables.terms.iter().any(|t| t.stack_off != u32::MAX),
             "expected flop pots with a stack-off"
         );
     }
@@ -147,8 +147,9 @@ fn heads_up_prizes_with_blockers_match_a_count_over_real_cards() {
         let term = &tables.terms[tables.index[node] as usize];
         for p in 0..2 {
             let q = 1 - p;
+            let outcomes = tables.term_outcomes(term);
             let prize = |winner: usize| -> f64 {
-                let won = term.outcomes.iter().find(|(w, _)| w[0] as usize == winner);
+                let won = outcomes.iter().find(|(w, _)| w[0] as usize == winner);
                 won.unwrap().1[p] as f64
             };
             s.terminal_value(node, p, &w, &mut out);
@@ -161,7 +162,7 @@ fn heads_up_prizes_with_blockers_match_a_count_over_real_cards() {
                 {
                     let reach = w[q][o.0] as f64 / class_prob(o.0) as f64 / 1225.0;
                     let value = if nd.kind == KIND_FOLD_WIN {
-                        term.outcomes[0].1[p] as f64
+                        outcomes[0].1[p] as f64
                     } else {
                         let e = s.eq.eq(h, o.0) as f64;
                         e * prize(p) + (1.0 - e) * prize(q)
@@ -707,15 +708,17 @@ fn bounties_follow_the_pot_with_the_last_chips() {
             continue;
         }
         let term = &tables.terms[tables.index[node] as usize];
+        let t_pots = tables.term_pots(term);
+        let t_outcomes = tables.term_outcomes(term);
         // CO, BTN and SB all in, BB folded
         if nd.live == 0b0111 {
             three_way += 1;
-            assert_eq!(term.pots.len(), 2);
-            for (won, value) in &term.outcomes {
+            assert_eq!(t_pots.len(), 2);
+            for &(won, value) in &t_outcomes {
                 let (main, side) = (won[0] as usize, won[1] as usize);
                 let mut fin: Vec<f64> = (0..4).map(|i| stacks[i] - nd.invested[i]).collect();
-                fin[main] += term.pots[0].0;
-                fin[side] += term.pots[1].0;
+                fin[main] += t_pots[0].0;
+                fin[side] += t_pots[1].0;
                 let mut cash = [0.0; 4];
                 let mut left = pool;
                 if main != 2 {
@@ -735,13 +738,13 @@ fn bounties_follow_the_pot_with_the_last_chips() {
                 }
             }
         }
-        for (won, value) in &term.outcomes {
+        for &(won, value) in &t_outcomes {
             let sum: f32 = value.iter().sum();
             assert!(sum.abs() < 1e-4, "{won:?}: {sum}");
         }
         // range against range: what every seat gets adds up to nothing
         if nd.live.count_ones() <= 2 {
-            splits += usize::from(term.split.is_some());
+            splits += usize::from(term.split != u32::MAX);
             let mut sum = 0f64;
             for p in 0..4 {
                 s.terminal_value(node, p, &w, &mut out);
@@ -786,10 +789,14 @@ fn a_bounty_lowers_the_price_of_a_call_that_can_win_it() {
         let tables = s.icm.as_ref().unwrap();
         let term = |node: usize| &tables.terms[tables.index[node] as usize];
         let end = |winner: usize| {
-            let won = |o: &&(Vec<u8>, Vec<f32>)| o.0[0] as usize == winner;
-            term(call).outcomes.iter().find(won).unwrap().1[1]
+            tables
+                .term_outcomes(term(call))
+                .into_iter()
+                .find(|(w, _)| w[0] as usize == winner)
+                .unwrap()
+                .1[1]
         };
-        let (fold, win, lose) = (term(fold).outcomes[0].1[1], end(1), end(0));
+        let (fold, win, lose) = (tables.term_outcomes(term(fold))[0].1[1], end(1), end(0));
         for _ in 0..400 {
             s.iterate();
         }
@@ -904,6 +911,7 @@ fn build_unaccelerated_icm_tables(s: &PreflopSolver, icm: &IcmConfig) -> super::
 
     use crate::icm::{reference_icm_after_hand_ordered, reference_mh_groups};
 
+    #[derive(Clone)]
     struct RefEnding {
         stacks: usize,
         bounty: Vec<f64>,
@@ -992,17 +1000,19 @@ fn build_unaccelerated_icm_tables(s: &PreflopSolver, icm: &IcmConfig) -> super::
         keys: HashMap::new(),
         stacks: Vec::new(),
     };
-    let mut refs: Vec<Vec<RefEnding>> = Vec::new();
-    let mut stack_off_refs: Vec<Option<Vec<RefEnding>>> = Vec::new();
-    let mut split_refs: Vec<Option<RefEnding>> = Vec::new();
+    let mut pots_pool: Vec<(f64, u32)> = Vec::new();
+    let mut outcome_winners: Vec<u8> = Vec::new();
+    let mut outcome_refs: Vec<RefEnding> = Vec::new();
+    let mut stack_offs: Vec<super::StackOff> = Vec::new();
+    let mut commit_wins: Vec<f64> = Vec::new();
+    let mut split_entries: Vec<(u32, RefEnding, RefEnding, RefEnding)> = Vec::new();
     for (node, nd) in s.nodes.iter().enumerate() {
         if nd.kind != KIND_FOLD_WIN && nd.kind != KIND_POT_SHARE {
             continue;
         }
         let pots = super::pots_of(nd);
         let (winners, term_refs) = endings.outcomes(&pots, &nd.invested);
-        let mut stack_off = None;
-        let mut off_refs = None;
+        let mut stack_off_idx = u32::MAX;
         let mut behind: Vec<f64> = (0..n)
             .filter(|&q| nd.live & (1 << q) != 0)
             .map(|q| s.cfg.left(q, nd.invested[q]).max(0.0))
@@ -1034,7 +1044,7 @@ fn build_unaccelerated_icm_tables(s: &PreflopSolver, icm: &IcmConfig) -> super::
                 .map(|(_, p)| p)
                 .filter(|p| !p.is_empty())
                 .unwrap_or_else(|| vec![(paid.iter().sum(), nd.live)]);
-            let wins = (0..n)
+            let wins: Vec<f64> = (0..n)
                 .map(|q| {
                     a_pots
                         .iter()
@@ -1044,26 +1054,55 @@ fn build_unaccelerated_icm_tables(s: &PreflopSolver, icm: &IcmConfig) -> super::
                 })
                 .collect();
             let (a_winners, a_ids) = endings.outcomes(&a_pots, &paid);
-            stack_off = Some(super::StackOff {
+            let a_pot_start = pots_pool.len() as u32;
+            let a_pot_len = a_pots.len() as u16;
+            let a_out_start = outcome_refs.len() as u32;
+            let a_out_len = a_winners.len() as u16;
+            let a_win_start = outcome_winners.len() as u32;
+            for w in &a_winners {
+                outcome_winners.extend_from_slice(w);
+            }
+            outcome_refs.extend(a_ids);
+            let cw_off = commit_wins.len() as u32;
+            commit_wins.extend_from_slice(&commit);
+            commit_wins.extend_from_slice(&wins);
+            pots_pool.extend_from_slice(&a_pots);
+            stack_off_idx = stack_offs.len() as u32;
+            stack_offs.push(super::StackOff {
                 weight: icm.stack_off / (icm.stack_off + cover / nd.pot),
                 pot: nd.pot,
-                pots: a_pots,
-                outcomes: a_winners.into_iter().map(|w| (w, Vec::new())).collect(),
-                commit,
-                wins,
+                pot_start: a_pot_start,
+                out_start: a_out_start,
+                win_start: a_win_start,
+                commit_wins_off: cw_off,
+                pot_len: a_pot_len,
+                out_len: a_out_len,
             });
-            off_refs = Some(a_ids);
         }
-        index[node] = terms.len() as u32;
+        let pot_start = pots_pool.len() as u32;
+        let pot_len = pots.len() as u16;
+        pots_pool.extend_from_slice(&pots);
+        let out_start = outcome_refs.len() as u32;
+        let out_len = winners.len() as u16;
+        let win_start = outcome_winners.len() as u32;
+        for w in &winners {
+            outcome_winners.extend_from_slice(w);
+        }
+        let term_idx = terms.len() as u32;
+        if let (Some(sp), [a, b]) = (split, &term_refs[..]) {
+            split_entries.push((term_idx, sp, a.clone(), b.clone()));
+        }
+        outcome_refs.extend(term_refs);
+        index[node] = term_idx;
         terms.push(super::Term {
-            pots,
-            outcomes: winners.into_iter().map(|w| (w, Vec::new())).collect(),
-            stack_off: stack_off.map(Box::new),
-            split: None,
+            pot_start,
+            out_start,
+            win_start,
+            pot_len,
+            out_len,
+            stack_off: stack_off_idx,
+            split: u32::MAX,
         });
-        refs.push(term_refs);
-        stack_off_refs.push(off_refs);
-        split_refs.push(split);
     }
 
     let equities: Vec<Vec<f64>> = endings
@@ -1084,19 +1123,18 @@ fn build_unaccelerated_icm_tables(s: &PreflopSolver, icm: &IcmConfig) -> super::
         let bounty = end.bounty.get(i).copied().unwrap_or(0.0);
         (equities[end.stacks][i] + bounty - start_equity[i]) * scale
     };
-    let price = |end: &RefEnding| -> Vec<f32> { (0..n).map(|i| change(end, i) as f32).collect() };
-    for (t, term) in terms.iter_mut().enumerate() {
-        for (outcome, end) in term.outcomes.iter_mut().zip(&refs[t]) {
-            outcome.1 = price(end);
+    let mut outcome_values = Vec::with_capacity(outcome_refs.len() * n);
+    for end in &outcome_refs {
+        for i in 0..n {
+            outcome_values.push(change(end, i) as f32);
         }
-        if let (Some(a), Some(ends)) = (term.stack_off.as_mut(), &stack_off_refs[t]) {
-            for (outcome, end) in a.outcomes.iter_mut().zip(ends) {
-                outcome.1 = price(end);
-            }
-        }
-        if let (Some(split), [a, b]) = (&split_refs[t], &refs[t][..]) {
-            let extra = |i| change(split, i) - 0.5 * (change(a, i) + change(b, i));
-            term.split = Some((0..n).map(|i| extra(i) as f32).collect());
+    }
+    let mut splits = Vec::with_capacity(split_entries.len() * n);
+    for (term_idx, sp, a, b) in split_entries {
+        terms[term_idx as usize].split = splits.len() as u32;
+        for i in 0..n {
+            let extra = change(&sp, i) - 0.5 * (change(&a, i) + change(&b, i));
+            splits.push(extra as f32);
         }
     }
     let mut bal = vec![0f32; NUM_CLASSES * NUM_CLASSES];
@@ -1106,8 +1144,15 @@ fn build_unaccelerated_icm_tables(s: &PreflopSolver, icm: &IcmConfig) -> super::
         }
     }
     super::IcmTables {
+        seats: n,
         index,
         terms,
+        pots: pots_pool,
+        outcome_winners,
+        outcome_values,
+        stack_offs,
+        commit_wins,
+        splits,
         scale,
         start_equity,
         groups,
@@ -1262,7 +1307,7 @@ fn assert_strategies_match_reference(
             let d = (a as f64 - b as f64).abs();
             if d > max_tree_class_diff {
                 max_tree_class_diff = d;
-                let act = &nd.actions[idx / NUM_CLASSES].label;
+                let act = &nd.actions[idx / NUM_CLASSES].label();
                 let cls = idx % NUM_CLASSES;
                 worst_tree_loc = format!(
                     "node={node} pos={} action={act} class={cls} ({a:.7} vs {b:.7})",
@@ -1406,9 +1451,11 @@ fn assert_matches_unaccelerated_reference(s: &PreflopSolver, label: &str) {
         if !nd.side_pots.is_empty() {
             checked_side_pots += 1;
         }
-        for (winners, got) in &term.outcomes {
+        let t_pots = tables.term_pots(term);
+        let t_outcomes = tables.term_outcomes(term);
+        for &(winners, got) in &t_outcomes {
             let won: Vec<u32> = winners.iter().map(|&w| 1u32 << w).collect();
-            let want = price_outcome(&term.pots, &nd.invested, &won);
+            let want = price_outcome(t_pots, &nd.invested, &won);
             for i in 0..n {
                 let tol = 1e-5 * want[i].abs().max(1.0);
                 assert!(
@@ -1419,11 +1466,11 @@ fn assert_matches_unaccelerated_reference(s: &PreflopSolver, label: &str) {
                 );
             }
         }
-        if let Some(a) = &term.stack_off {
-            let paid: Vec<f64> = (0..n).map(|q| nd.invested[q] + a.commit[q]).collect();
-            for (winners, got) in &a.outcomes {
+        if let Some((a_pots, a_outcomes, a_commit)) = tables.term_stack_off(term) {
+            let paid: Vec<f64> = (0..n).map(|q| nd.invested[q] + a_commit[q]).collect();
+            for &(winners, got) in &a_outcomes {
                 let won: Vec<u32> = winners.iter().map(|&w| 1u32 << w).collect();
-                let want = price_outcome(&a.pots, &paid, &won);
+                let want = price_outcome(a_pots, &paid, &won);
                 for i in 0..n {
                     let tol = 1e-5 * want[i].abs().max(1.0);
                     assert!(
@@ -1435,13 +1482,13 @@ fn assert_matches_unaccelerated_reference(s: &PreflopSolver, label: &str) {
                 }
             }
         }
-        if let Some(split_got) = &term.split {
-            let shared: Vec<u32> = term.pots.iter().map(|&(_, mask)| mask).collect();
-            let split_v = price_outcome(&term.pots, &nd.invested, &shared);
-            let w0: Vec<u32> = term.outcomes[0].0.iter().map(|&w| 1u32 << w).collect();
-            let w1: Vec<u32> = term.outcomes[1].0.iter().map(|&w| 1u32 << w).collect();
-            let v0 = price_outcome(&term.pots, &nd.invested, &w0);
-            let v1 = price_outcome(&term.pots, &nd.invested, &w1);
+        if let Some(split_got) = tables.term_split(term) {
+            let shared: Vec<u32> = t_pots.iter().map(|&(_, mask)| mask).collect();
+            let split_v = price_outcome(t_pots, &nd.invested, &shared);
+            let w0: Vec<u32> = t_outcomes[0].0.iter().map(|&w| 1u32 << w).collect();
+            let w1: Vec<u32> = t_outcomes[1].0.iter().map(|&w| 1u32 << w).collect();
+            let v0 = price_outcome(t_pots, &nd.invested, &w0);
+            let v1 = price_outcome(t_pots, &nd.invested, &w1);
             for i in 0..n {
                 let want = split_v[i] - 0.5 * (v0[i] + v1[i]);
                 let tol = 1e-5 * want.abs().max(1.0);

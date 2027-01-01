@@ -33,11 +33,11 @@ fn step(s: &PreflopSolver, node: usize, label: &str) -> usize {
     let a = nd
         .actions
         .iter()
-        .position(|a| a.label.starts_with(label))
+        .position(|a| a.label().starts_with(label))
         .unwrap_or_else(|| {
             panic!(
                 "no {label:?} among {:?}",
-                nd.actions.iter().map(|a| &a.label).collect::<Vec<_>>()
+                nd.actions.iter().map(|a| a.label()).collect::<Vec<_>>()
             )
         });
     s.child(node, a)
@@ -67,7 +67,7 @@ fn only_the_big_blind_pays_and_it_never_counts_as_a_bet() {
     let plain = PreflopSolver::new(four(0.0, 0.0), table()).unwrap();
     let s = PreflopSolver::new(c.clone(), table()).unwrap();
     // The ante is paid on top of the stack: everyone still plays 30 bb.
-    assert_eq!(s.nodes[0].invested, vec![0.0, 0.0, 0.5, 2.0]);
+    assert_eq!(s.nodes[0].invested.as_ref(), &[0.0, 0.0, 0.5, 2.0]);
     assert_eq!(c.left(3, 2.0), 29.0);
     assert_eq!(c.left(2, 0.5), 29.5);
     // The same tree as without it: every menu, every size.
@@ -76,8 +76,8 @@ fn only_the_big_blind_pays_and_it_never_counts_as_a_bet() {
     for (a, b) in s.nodes.iter().zip(&plain.nodes) {
         assert_eq!(a.kind, b.kind);
         assert_eq!(
-            a.actions.iter().map(|x| &x.label).collect::<Vec<_>>(),
-            b.actions.iter().map(|x| &x.label).collect::<Vec<_>>()
+            a.actions.iter().map(|x| x.label()).collect::<Vec<_>>(),
+            b.actions.iter().map(|x| x.label()).collect::<Vec<_>>()
         );
         assert!((a.pot - b.pot - 1.0).abs() < 1e-9);
         assert!(a.side_pots.is_empty(), "equal stacks never make side pots");
@@ -233,14 +233,14 @@ fn side_pots_put_the_ante_in_the_main_pot() {
     // between the two deep stacks.
     let s = PreflopSolver::new(three([30.0, 10.0, 30.0], &[2.5]), table()).unwrap();
     let nd = &s.nodes[walk(&s, &["All-in 30", "Call all-in 10", "Call 30"])];
-    assert_eq!(nd.invested, vec![30.0, 10.0, 31.0]);
-    assert_eq!(nd.side_pots, vec![(31.0, 0b111), (40.0, 0b101)]);
+    assert_eq!(nd.invested.as_ref(), &[30.0, 10.0, 31.0]);
+    assert_eq!(nd.side_pots.as_ref(), &[(31.0, 0b111), (40.0, 0b101)]);
     assert_eq!(nd.pot, 71.0);
     // BB's jam over a folded 20 and a 10 all-in: 30 comes back, the ante stays.
     let s = PreflopSolver::new(three([50.0, 10.0, 50.0], &[20.0]), table()).unwrap();
     let nd = &s.nodes[walk(&s, &["Raise 20", "Call all-in 10", "All-in 50", "Fold"])];
-    assert_eq!(nd.invested, vec![20.0, 10.0, 21.0]);
-    assert_eq!(nd.side_pots, vec![(31.0, 0b110), (20.0, 0b100)]);
+    assert_eq!(nd.invested.as_ref(), &[20.0, 10.0, 21.0]);
+    assert_eq!(nd.side_pots.as_ref(), &[(31.0, 0b110), (20.0, 0b100)]);
     // Heads-up with a short big blind: the button's extra chips come back.
     let c = cfg(serde_json::json!({
         "positions": ["SB", "BB"], "posts": [0.5, 1.0], "stack": 40.0, "stacks": [40.0, 25.0],
@@ -249,7 +249,7 @@ fn side_pots_put_the_ante_in_the_main_pot() {
     }));
     let s = PreflopSolver::new(c, table()).unwrap();
     let nd = &s.nodes[walk(&s, &["All-in 25", "Call"])];
-    assert_eq!((nd.invested.clone(), nd.pot), (vec![25.0, 26.0], 51.0));
+    assert_eq!((nd.invested.to_vec(), nd.pot), (vec![25.0, 26.0], 51.0));
     assert!(nd.side_pots.is_empty());
 }
 

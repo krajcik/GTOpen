@@ -97,7 +97,7 @@ impl PreflopGpu {
                     }
                     let constrained = s.seat_frozen[p] || s.forced_sigma(*node).is_some();
                     rows.push(json!({"path":path,"node":node,"actor":p,"position":s.cfg.positions[p],
-                    "actions":nd.actions.iter().map(|a|&a.label).collect::<Vec<_>>(),"forced_or_frozen":constrained,
+                    "actions":nd.actions.iter().map(|a|a.label()).collect::<Vec<_>>(),"forced_or_frozen":constrained,
                     "full_parent_one_step_gain_bb":if constrained {None} else {Some(gain)},"hands":hands}));
                 }
                 self.research_frontier_up_level(p as i32, li)?;

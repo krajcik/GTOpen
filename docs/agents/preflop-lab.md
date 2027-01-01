@@ -335,3 +335,44 @@ profiles learn responses from 25% of stack, so keep HERO off for joint solves.
 Adaptive-seat gaps respect their fixed actions; fully fixed/frozen gaps remain
 bleed. Historical fully fixed results and old saves keep their original model.
 See `docs/preflop_modeling_fix.md`; the Data sample is online, not live casino.
+
+## Large-tree memory model (`seed 9001` / 34M-node 8-max PKO)
+
+- `PreflopSolver::new` and `TreeEstimate::evaluate_admission` share
+  `TreeEstimate::select_storage(profile, policy)`, which picks the first
+  storage mode that fits the host's resident RAM ceiling (60% of available RAM)
+  and temporary volume headroom without loosening admission checks:
+  1. `Heap` (`f32` arenas in RAM) — bit-exact default for all small/medium
+     games (and any game with `< 256 MiB` of f32 arenas).
+  2. `File` (`f32` arenas on temporary mmap files) — bit-exact when both RAM
+     and temp disk hold f32 tables.
+  3. `CompactHeap` / `CompactFile` (`crates/solver/src/preflop/compact_arena.rs`,
+     test override `PREFLOP_COMPACT_ARENA=1`) — quantized regrets (7-bit
+     log-magnitude for `na == 2`, 8-bit log-magnitude for `na >= 3`, with
+     per-action-node `pos_scale`/`neg_scale` in RAM) and strategy sums (12-bit
+     log-weight + `p0` for `na == 2`, `na` bytes/hand for `na >= 3`, with
+     per-action-node `w_max` in RAM) using deterministic unbiased rounding.
+     DCFR discounting multiplies only the per-node scales in RAM (zero disk I/O
+     and zero repeated rounding).
+- Tree, ICM, and LeafNet resident RAM are reduced alongside the tables:
+  - `PAction` is 16 B (`ActionKind` 1 B + `label_meta` 1 B + `to: f64`, zero
+    heap `String`s; `PAction::label()` formats on demand).
+  - `PNode` is 88 B using 8-byte `ThinSeats<T>` (`Arc`-deduplicated `invested`,
+    `r`, `posf` via `BuildCache`) and 8-byte `ThinSidePots` (`None` when
+    single-pot).
+  - `IcmTables` stores `Term` / `StackOff` / `split` in flat pools (zero
+    per-term heap `Vec`s) and `CountWalk` mirrors the 2M-slot direct-mapped
+    deduplication cache.
+  - `refresh_leaf_values` streams reached HU flop terminals in chunks of
+    `LEAF_PRED_CHUNK = 2048` and reuses `st.corr` / `st.latest` in place.
+- Recorded `seed 9001` budget (34,118,032 nodes, 16,216,726 action nodes,
+  639,317 HU leafnet terminals, 8-max PKO) on `poker-rtx` (17.5 GiB free RAM,
+  10.50 GiB 60% limit, 18.30 GiB free C:):
+  - Before (`31fd7f8ab`): 25.10–25.70 GiB resident RAM, 42.96 GiB (43.46 GiB w/
+    headroom) disk — rejected.
+  - After: 8.83 GiB (2T) / 9.82 GiB (16T) resident RAM, 9.01 GiB (9.46 GiB w/
+    headroom) disk — admitted under `CompactFile`.
+- Relevant tests: `cargo test --release -p solver --lib preflop::stacks_tests`,
+  `cargo test --release -p solver --lib preflop::icm::tests`,
+  `cargo test --release -p solver --lib preflop::leaf_model`,
+  `cargo test --release -p server preflop_memory`.

@@ -75,7 +75,7 @@ impl PreflopSolver {
             word(&mut h, nd.actions.len() as u64);
             for a in &nd.actions {
                 bytes(&mut h, a.kind.as_bytes());
-                bytes(&mut h, a.label.as_bytes());
+                bytes(&mut h, a.label().as_bytes());
                 word(&mut h, a.to.to_bits());
             }
             for a in [&nd.invested] {

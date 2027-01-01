@@ -208,7 +208,7 @@ mod tests {
         path.iter()
             .map(|&a| {
                 let nd = &s.nodes[node];
-                let step = (nd.actor as usize, nd.actions[a].kind.clone());
+                let step = (nd.actor as usize, nd.actions[a].kind.as_str().to_string());
                 node = s.child(node, a);
                 step
             })

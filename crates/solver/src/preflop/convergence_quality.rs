@@ -161,7 +161,7 @@ impl PreflopSolver {
         Ok(
             json!({"path":path,"position":self.cfg.positions[actor],"actor":actor,
             "iteration":self.iteration,"forced":forced,"frozen":frozen,
-            "actions":nd.actions.iter().map(|a|a.label.clone()).collect::<Vec<_>>(),
+            "actions":nd.actions.iter().map(|a|a.label()).collect::<Vec<_>>(),
             "average_prefix_mass_by_seat":average_mass,"current_prefix_mass_by_seat":current_mass,
             "average_counterfactual_prefix_mass":average_mass.iter().enumerate().filter(|(p,_)|*p!=actor).map(|(_,v)|*v).product::<f64>(),
             "current_counterfactual_prefix_mass":current_mass.iter().enumerate().filter(|(p,_)|*p!=actor).map(|(_,v)|*v).product::<f64>(),
@@ -535,7 +535,7 @@ impl PreflopSolver {
             "scope":"One-action deviation followed by reference play, same reference arriving ranges; excludes physical-deal validation",
             "actor_mass":actor_mass,"opponent_mass":opponent_mass,"joint_reach_independent_model":actor_mass*opponent_mass,
             "conditioned_before_evaluation":conditioned,
-            "actions":nd.actions.iter().map(|a|json!({"label":a.label,"kind":a.kind,"to":a.to})).collect::<Vec<_>>(),
+            "actions":nd.actions.iter().map(|a|json!({"label":a.label(),"kind":a.kind,"to":a.to})).collect::<Vec<_>>(),
             "weighted_action_loss_bb":weighted_loss,"reference_weighted_action_loss_bb":reference_weighted_loss,
             "weighted_excess_action_loss_bb":weighted_loss-reference_weighted_loss,"forced_or_frozen":constrained,
             "worst_relevant_probability_on_strongly_inferior_actions":worst_relevant_bad_mass,

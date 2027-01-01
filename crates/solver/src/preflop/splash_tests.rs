@@ -33,11 +33,11 @@ fn step(s: &PreflopSolver, node: usize, label: &str) -> usize {
     let a = nd
         .actions
         .iter()
-        .position(|a| a.label.starts_with(label))
+        .position(|a| a.label().starts_with(label))
         .unwrap_or_else(|| {
             panic!(
                 "no {label:?} among {:?}",
-                nd.actions.iter().map(|a| &a.label).collect::<Vec<_>>()
+                nd.actions.iter().map(|a| a.label()).collect::<Vec<_>>()
             )
         });
     s.child(node, a)
@@ -62,7 +62,7 @@ fn nobody_pays_the_splash_and_the_tree_is_the_same() {
     let c = four(5.0, 0.0);
     let plain = PreflopSolver::new(four(0.0, 0.0), table()).unwrap();
     let s = PreflopSolver::new(c.clone(), table()).unwrap();
-    assert_eq!(s.nodes[0].invested, vec![0.0, 0.0, 0.5, 1.0]);
+    assert_eq!(s.nodes[0].invested.as_ref(), &[0.0, 0.0, 0.5, 1.0]);
     assert_eq!(s.nodes[0].pot, 6.5);
     assert_eq!(c.left(3, 1.0), 29.0);
     assert_eq!(s.nodes.len(), plain.nodes.len());
@@ -74,8 +74,8 @@ fn nobody_pays_the_splash_and_the_tree_is_the_same() {
     for (a, b) in s.nodes.iter().zip(&plain.nodes) {
         assert_eq!(a.kind, b.kind);
         assert_eq!(
-            a.actions.iter().map(|x| &x.label).collect::<Vec<_>>(),
-            b.actions.iter().map(|x| &x.label).collect::<Vec<_>>()
+            a.actions.iter().map(|x| x.label()).collect::<Vec<_>>(),
+            b.actions.iter().map(|x| x.label()).collect::<Vec<_>>()
         );
         assert!((a.pot - b.pot - 5.0).abs() < 1e-9);
         assert_eq!(a.invested, b.invested);
@@ -230,8 +230,8 @@ fn side_pots_put_the_splash_in_the_main_pot() {
     // rest between the two deep stacks.
     let s = PreflopSolver::new(three([30.0, 10.0, 30.0], &[2.5]), table()).unwrap();
     let nd = &s.nodes[walk(&s, &["All-in 30", "Call all-in 10", "Call 30"])];
-    assert_eq!(nd.invested, vec![30.0, 10.0, 30.0]);
-    assert_eq!(nd.side_pots, vec![(34.0, 0b111), (40.0, 0b101)]);
+    assert_eq!(nd.invested.as_ref(), &[30.0, 10.0, 30.0]);
+    assert_eq!(nd.side_pots.as_ref(), &[(34.0, 0b111), (40.0, 0b101)]);
     assert_eq!(nd.pot, 74.0);
     // Heads-up with a short big blind: the extra chips come back, the splash stays.
     let c = cfg(serde_json::json!({
@@ -241,7 +241,7 @@ fn side_pots_put_the_splash_in_the_main_pot() {
     }));
     let s = PreflopSolver::new(c, table()).unwrap();
     let nd = &s.nodes[walk(&s, &["All-in 25", "Call"])];
-    assert_eq!((nd.invested.clone(), nd.pot), (vec![25.0, 25.0], 54.0));
+    assert_eq!((nd.invested.to_vec(), nd.pot), (vec![25.0, 25.0], 54.0));
     assert!(nd.side_pots.is_empty());
 }
 
@@ -373,7 +373,7 @@ fn a_flop_sent_postflop_has_the_splash_in_its_pot() {
         let a = s.nodes[node]
             .actions
             .iter()
-            .position(|a| a.label.starts_with(label))
+            .position(|a| a.label().starts_with(label))
             .unwrap();
         path.push(a);
         node = s.child(node, a);

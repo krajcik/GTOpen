@@ -2038,10 +2038,7 @@ fn call_only_seat_never_raises() {
             assert!(
                 !has_raise,
                 "call-only seat offered a raise: {:?}",
-                nd.actions
-                    .iter()
-                    .map(|a| a.label.clone())
-                    .collect::<Vec<_>>()
+                nd.actions.iter().map(|a| a.label()).collect::<Vec<_>>()
             );
             assert!(
                 nd.actions
@@ -2118,7 +2115,7 @@ fn per_seat_size_menus() {
         }
         for a in &nd.actions {
             if a.kind == "raise" {
-                let owed_zero_open = a.label.starts_with("Raise");
+                let owed_zero_open = a.label().starts_with("Raise");
                 if owed_zero_open {
                     if nd.actor == 0 {
                         seen_btn_opens.push(a.to);

@@ -165,41 +165,45 @@ impl IcmConfig {
     }
 }
 
-/// One terminal's money: its pots and every way they can fall.
+/// One terminal's money: compact indices into `IcmTables`'s flat pools (zero per-term heap allocs).
 struct Term {
-    /// (amount, eligible live-seat mask) per pot, main pot first.
-    pots: Vec<(f64, u32)>,
-    /// Winner seat per pot, and each seat's prize change in bb equivalents.
-    outcomes: Vec<(Vec<u8>, Vec<f32>)>,
-    /// Flop pots with chips behind: the all-in the hand can turn into.
-    /// Folds and closed all-ins need only a nullable pointer in the dense
-    /// terminal table, not four Vec headers and two f64s.
-    stack_off: Option<Box<StackOff>>,
-    /// All-ins between two players in a game with bounties: what a split pot
-    /// is worth to each seat beyond half a win and half a loss.
-    split: Option<Vec<f32>>,
+    pot_start: u32,
+    out_start: u32,
+    win_start: u32,
+    pot_len: u16,
+    out_len: u16,
+    /// Index into `IcmTables::stack_offs`, or `u32::MAX` when none.
+    stack_off: u32,
+    /// Offset into `IcmTables::splits` (`seats` f32s), or `u32::MAX` when none.
+    split: u32,
 }
 
 /// The all-in a flop pot turns into with chance `weight`: every live seat
-/// puts in up to the second largest stack behind. A seat that wins its
-/// share of the flop pot wins every pot it is eligible for here with the
-/// chance that keeps its chip EV unchanged, (b * pot + commit) / wins, so
-/// the stack-off moves prize equity, never chips.
+/// puts in up to the second largest stack behind.
 struct StackOff {
     weight: f64,
     pot: f64,
-    pots: Vec<(f64, u32)>,
-    outcomes: Vec<(Vec<u8>, Vec<f32>)>,
-    /// Chips each seat adds, and the total of the pots it is eligible for.
-    commit: Vec<f64>,
-    wins: Vec<f64>,
+    pot_start: u32,
+    out_start: u32,
+    win_start: u32,
+    /// Offset into `IcmTables::commit_wins` (`commit[0..n]`, then `wins[0..n]`).
+    commit_wins_off: u32,
+    pot_len: u16,
+    out_len: u16,
 }
 
-/// Precomputed prize changes for every terminal of an ICM game.
+/// Precomputed prize changes for every terminal of an ICM game, stored in flat pools.
 pub(crate) struct IcmTables {
+    seats: usize,
     /// Node index -> term index (u32::MAX for action nodes).
     index: Vec<u32>,
     terms: Vec<Term>,
+    pots: Vec<(f64, u32)>,
+    outcome_winners: Vec<u8>,
+    outcome_values: Vec<f32>,
+    stack_offs: Vec<StackOff>,
+    commit_wins: Vec<f64>,
+    splits: Vec<f32>,
     /// Big blinds per unit of prize: total chips over total prizes, bounties
     /// included.
     pub scale: f64,
@@ -333,7 +337,7 @@ fn pots_of(nd: &PNode) -> Vec<(f64, u32)> {
     match nd.kind {
         KIND_FOLD_WIN => vec![(nd.pot, 1u32 << nd.winner)],
         _ if nd.side_pots.is_empty() => vec![(nd.pot, nd.live)],
-        _ => nd.side_pots.clone(),
+        _ => nd.side_pots.to_vec(),
     }
 }
 
@@ -410,7 +414,7 @@ impl IcmTables {
         let mut terms = Vec::new();
         // Bounded direct-mapped cache of representative nodes (at most 4 MiB),
         // not another copy of all the contributions. Collisions only cost a miss.
-        let mut representatives = vec![u32::MAX; s.nodes.len().min(1 << 20)];
+        let mut representatives = vec![u32::MAX; s.nodes.len().min(1 << 21)];
         let mut endings = Endings {
             start: &start,
             chips,
@@ -421,9 +425,12 @@ impl IcmTables {
             bounty_keys: HashMap::new(),
             bounty_vals: Vec::new(),
         };
-        let mut refs: Vec<Vec<Ending>> = Vec::new();
-        let mut stack_off_refs: Vec<Option<Vec<Ending>>> = Vec::new();
-        let mut split_refs: Vec<Option<Ending>> = Vec::new();
+        let mut pots_pool: Vec<(f64, u32)> = Vec::new();
+        let mut outcome_winners: Vec<u8> = Vec::new();
+        let mut outcome_refs: Vec<Ending> = Vec::new();
+        let mut stack_offs: Vec<StackOff> = Vec::new();
+        let mut commit_wins: Vec<f64> = Vec::new();
+        let mut split_entries: Vec<(u32, Ending, Ending, Ending)> = Vec::new();
         let mut behind = [0.0f64; 9];
         let mut commit_buf = [0.0f64; 9];
         let mut paid_buf = [0.0f64; 9];
@@ -435,7 +442,7 @@ impl IcmTables {
                 use std::hash::{DefaultHasher, Hasher};
                 let mut h = DefaultHasher::new();
                 h.write_u32(nd.live);
-                for x in &nd.invested {
+                for x in nd.invested.iter() {
                     h.write_u64(x.to_bits());
                 }
                 h.finish() as usize % representatives.len()
@@ -448,8 +455,7 @@ impl IcmTables {
             representatives[slot] = node as u32;
             let pots = pots_of(nd);
             let (winners, term_refs) = endings.outcomes(&pots, &nd.invested);
-            let mut stack_off = None;
-            let mut off_refs = None;
+            let mut stack_off_idx = u32::MAX;
             // what the live seats can still play for: the second largest stack behind
             let mut nb = 0usize;
             for q in 0..n {
@@ -493,36 +499,63 @@ impl IcmTables {
                     .map(|(_, p)| p)
                     .filter(|p| !p.is_empty())
                     .unwrap_or_else(|| vec![(paid.iter().sum(), nd.live)]);
-                let wins = (0..n)
-                    .map(|q| {
-                        a_pots
-                            .iter()
-                            .filter(|(_, m)| m & (1 << q) != 0)
-                            .map(|(a, _)| a)
-                            .sum()
-                    })
-                    .collect();
                 let (a_winners, a_ids) = endings.outcomes(&a_pots, paid);
-                stack_off = Some(StackOff {
+                let a_pot_start = pots_pool.len() as u32;
+                let a_pot_len = a_pots.len() as u16;
+                let a_out_start = outcome_refs.len() as u32;
+                let a_out_len = a_winners.len() as u16;
+                let a_win_start = outcome_winners.len() as u32;
+                for w in &a_winners {
+                    outcome_winners.extend_from_slice(w);
+                }
+                outcome_refs.extend_from_slice(&a_ids);
+                let cw_off = commit_wins.len() as u32;
+                commit_wins.extend_from_slice(&commit_buf[..n]);
+                for q in 0..n {
+                    let wsum: f64 = a_pots
+                        .iter()
+                        .filter(|(_, m)| m & (1 << q) != 0)
+                        .map(|(a, _)| a)
+                        .sum();
+                    commit_wins.push(wsum);
+                }
+                pots_pool.extend_from_slice(&a_pots);
+                stack_off_idx = stack_offs.len() as u32;
+                stack_offs.push(StackOff {
                     weight: icm.stack_off / (icm.stack_off + cover / nd.pot),
                     pot: nd.pot,
-                    pots: a_pots,
-                    outcomes: a_winners.into_iter().map(|w| (w, Vec::new())).collect(),
-                    commit: commit_buf[..n].to_vec(),
-                    wins,
+                    pot_start: a_pot_start,
+                    out_start: a_out_start,
+                    win_start: a_win_start,
+                    commit_wins_off: cw_off,
+                    pot_len: a_pot_len,
+                    out_len: a_out_len,
                 });
-                off_refs = Some(a_ids);
             }
-            index[node] = terms.len() as u32;
+            let pot_start = pots_pool.len() as u32;
+            let pot_len = pots.len() as u16;
+            pots_pool.extend_from_slice(&pots);
+            let out_start = outcome_refs.len() as u32;
+            let out_len = winners.len() as u16;
+            let win_start = outcome_winners.len() as u32;
+            for w in &winners {
+                outcome_winners.extend_from_slice(w);
+            }
+            let term_idx = terms.len() as u32;
+            if let (Some(sp), [a, b]) = (split, &term_refs[..]) {
+                split_entries.push((term_idx, sp, *a, *b));
+            }
+            outcome_refs.extend_from_slice(&term_refs);
+            index[node] = term_idx;
             terms.push(Term {
-                pots,
-                outcomes: winners.into_iter().map(|w| (w, Vec::new())).collect(),
-                stack_off: stack_off.map(Box::new),
-                split: None,
+                pot_start,
+                out_start,
+                win_start,
+                pot_len,
+                out_len,
+                stack_off: stack_off_idx,
+                split: u32::MAX,
             });
-            refs.push(term_refs);
-            stack_off_refs.push(off_refs);
-            split_refs.push(split);
         }
 
         // The large construction-only indices are not needed while pricing.
@@ -611,21 +644,28 @@ impl IcmTables {
             };
             (equities[s_idx][i] + bounty - start_equity[i]) * scale
         };
-        let price = |end: &Ending| -> Vec<f32> { (0..n).map(|i| change(end, i) as f32).collect() };
-        for (t, term) in terms.iter_mut().enumerate() {
-            for (outcome, end) in term.outcomes.iter_mut().zip(&refs[t]) {
-                outcome.1 = price(end);
-            }
-            if let (Some(a), Some(ends)) = (term.stack_off.as_mut(), &stack_off_refs[t]) {
-                for (outcome, end) in a.outcomes.iter_mut().zip(ends) {
-                    outcome.1 = price(end);
-                }
-            }
-            if let (Some(split), [a, b]) = (&split_refs[t], &refs[t][..]) {
-                let extra = |i| change(split, i) - 0.5 * (change(a, i) + change(b, i));
-                term.split = Some((0..n).map(|i| extra(i) as f32).collect());
+        let mut outcome_values = Vec::with_capacity(outcome_refs.len() * n);
+        for end in &outcome_refs {
+            for i in 0..n {
+                outcome_values.push(change(end, i) as f32);
             }
         }
+        drop(outcome_refs);
+        let mut splits = Vec::with_capacity(split_entries.len() * n);
+        for (term_idx, sp, a, b) in split_entries {
+            terms[term_idx as usize].split = splits.len() as u32;
+            for i in 0..n {
+                let extra = change(&sp, i) - 0.5 * (change(&a, i) + change(&b, i));
+                splits.push(extra as f32);
+            }
+        }
+        terms.shrink_to_fit();
+        pots_pool.shrink_to_fit();
+        outcome_winners.shrink_to_fit();
+        outcome_values.shrink_to_fit();
+        stack_offs.shrink_to_fit();
+        commit_wins.shrink_to_fit();
+        splits.shrink_to_fit();
         let mut bal = vec![0f32; NUM_CLASSES * NUM_CLASSES];
         for j in 0..NUM_CLASSES {
             for h in 0..NUM_CLASSES {
@@ -633,8 +673,15 @@ impl IcmTables {
             }
         }
         IcmTables {
+            seats: n,
             index,
             terms,
+            pots: pots_pool,
+            outcome_winners,
+            outcome_values,
+            stack_offs,
+            commit_wins,
+            splits,
             scale,
             start_equity,
             groups,
@@ -663,17 +710,19 @@ impl IcmTables {
                 continue;
             }
             let term = &self.terms[ti as usize];
-            if term.pots.len() > 8 || term.stack_off.as_ref().is_some_and(|a| a.pots.len() > 8) {
+            let a_opt =
+                (term.stack_off != u32::MAX).then(|| &self.stack_offs[term.stack_off as usize]);
+            if term.pot_len > 8 || a_opt.is_some_and(|a| a.pot_len > 8) {
                 return None;
             }
             let nd = &s.nodes[node];
             if s.cfg.has_bounties() {
-                if term.split.is_some() {
+                if term.split != u32::MAX {
                     f.split_terms.push(f.nodes.len() as u32);
-                }
-                match &term.split {
-                    Some(v) => f.split.extend_from_slice(v),
-                    None => f.split.extend(std::iter::repeat_n(0.0, s.n)),
+                    let sp = term.split as usize;
+                    f.split.extend_from_slice(&self.splits[sp..sp + s.n]);
+                } else {
+                    f.split.extend(std::iter::repeat_n(0.0, s.n));
                 }
             }
             f.nodes.push(node as u32);
@@ -684,16 +733,28 @@ impl IcmTables {
             } else {
                 2
             });
-            match &term.stack_off {
+            match a_opt {
                 Some(a) => {
                     f.weight.push(a.weight as f32);
                     f.pot.push(a.pot as f32);
-                    f.commit.extend(a.commit.iter().map(|&x| x as f32));
-                    f.wins.extend(a.wins.iter().map(|&x| x as f32));
-                    f.a_masks.extend(a.pots.iter().map(|&(_, m)| m));
-                    for (w, value) in &a.outcomes {
-                        f.a_winners.push(pack(w));
-                        f.a_values.extend_from_slice(value);
+                    let cw = a.commit_wins_off as usize;
+                    f.commit
+                        .extend(self.commit_wins[cw..cw + s.n].iter().map(|&x| x as f32));
+                    f.wins.extend(
+                        self.commit_wins[cw + s.n..cw + 2 * s.n]
+                            .iter()
+                            .map(|&x| x as f32),
+                    );
+                    let ps = a.pot_start as usize;
+                    let pl = a.pot_len as usize;
+                    f.a_masks
+                        .extend(self.pots[ps..ps + pl].iter().map(|&(_, m)| m));
+                    for oi in 0..a.out_len as usize {
+                        let ws = a.win_start as usize + oi * pl;
+                        let vs = (a.out_start as usize + oi) * self.seats;
+                        f.a_winners.push(pack(&self.outcome_winners[ws..ws + pl]));
+                        f.a_values
+                            .extend_from_slice(&self.outcome_values[vs..vs + self.seats]);
                     }
                 }
                 None => {
@@ -705,11 +766,17 @@ impl IcmTables {
             }
             f.a_pot_start.push(f.a_masks.len() as u32);
             f.a_out_start.push(f.a_winners.len() as u32);
-            f.masks.extend(term.pots.iter().map(|&(_, m)| m));
+            let ps = term.pot_start as usize;
+            let pl = term.pot_len as usize;
+            f.masks
+                .extend(self.pots[ps..ps + pl].iter().map(|&(_, m)| m));
             f.pot_start.push(f.masks.len() as u32);
-            for (w, value) in &term.outcomes {
-                f.winners.push(pack(w));
-                f.values.extend_from_slice(value);
+            for oi in 0..term.out_len as usize {
+                let ws = term.win_start as usize + oi * pl;
+                let vs = (term.out_start as usize + oi) * self.seats;
+                f.winners.push(pack(&self.outcome_winners[ws..ws + pl]));
+                f.values
+                    .extend_from_slice(&self.outcome_values[vs..vs + self.seats]);
             }
             f.out_start.push(f.winners.len() as u32);
         }
@@ -722,13 +789,70 @@ impl IcmTables {
         self.index.iter().filter(|&&id| id != u32::MAX).count()
     }
 
+    #[cfg(test)]
+    fn term_pots(&self, term: &Term) -> &[(f64, u32)] {
+        &self.pots[term.pot_start as usize..term.pot_start as usize + term.pot_len as usize]
+    }
+
+    #[cfg(test)]
+    fn term_outcomes(&self, term: &Term) -> Vec<(&[u8], &[f32])> {
+        let pl = term.pot_len as usize;
+        (0..term.out_len as usize)
+            .map(|oi| {
+                let ws = term.win_start as usize + oi * pl;
+                let vs = (term.out_start as usize + oi) * self.seats;
+                (
+                    &self.outcome_winners[ws..ws + pl],
+                    &self.outcome_values[vs..vs + self.seats],
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn term_split(&self, term: &Term) -> Option<&[f32]> {
+        (term.split != u32::MAX)
+            .then(|| &self.splits[term.split as usize..term.split as usize + self.seats])
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    fn term_stack_off(&self, term: &Term) -> Option<(&[(f64, u32)], Vec<(&[u8], &[f32])>, &[f64])> {
+        if term.stack_off == u32::MAX {
+            return None;
+        }
+        let a = &self.stack_offs[term.stack_off as usize];
+        let pots = &self.pots[a.pot_start as usize..a.pot_start as usize + a.pot_len as usize];
+        let pl = a.pot_len as usize;
+        let outs = (0..a.out_len as usize)
+            .map(|oi| {
+                let ws = a.win_start as usize + oi * pl;
+                let vs = (a.out_start as usize + oi) * self.seats;
+                (
+                    &self.outcome_winners[ws..ws + pl],
+                    &self.outcome_values[vs..vs + self.seats],
+                )
+            })
+            .collect();
+        let cw = a.commit_wins_off as usize;
+        let commit = &self.commit_wins[cw..cw + self.seats];
+        Some((pots, outs, commit))
+    }
+
     fn outcomes(&self) -> usize {
         // The public summary, like the flat GPU layout, counts every path.
         self.index
             .iter()
             .filter(|&&id| id != u32::MAX)
             .map(|&id| &self.terms[id as usize])
-            .map(|t| t.outcomes.len() + t.stack_off.as_ref().map_or(0, |a| a.outcomes.len()))
+            .map(|t| {
+                t.out_len as usize
+                    + if t.stack_off != u32::MAX {
+                        self.stack_offs[t.stack_off as usize].out_len as usize
+                    } else {
+                        0
+                    }
+            })
             .sum()
     }
 }
@@ -953,7 +1077,7 @@ impl PreflopSolver {
         let nd = &self.nodes[node];
         let term = &tables.terms[tables.index[node] as usize];
         if nd.kind == KIND_FOLD_WIN {
-            let v = term.outcomes[0].1[p] as f64;
+            let v = tables.outcome_values[term.out_start as usize * tables.seats + p] as f64;
             for (x, prob) in out.iter_mut().zip(prob) {
                 *x = (prob * v) as f32;
             }
@@ -964,7 +1088,8 @@ impl PreflopSolver {
                 scratch.ensure_norm(q, reach, keys);
             }
         }
-        let pots = &term.pots;
+        let pots =
+            &tables.pots[term.pot_start as usize..term.pot_start as usize + term.pot_len as usize];
         let j = pots
             .iter()
             .take_while(|(_, mask)| mask & (1 << p) != 0)
@@ -991,28 +1116,76 @@ impl PreflopSolver {
         let me = 1u32 << p;
         let mut v_t = [0.0f64; 10];
         for (t, slot) in v_t.iter_mut().enumerate().take(j + 1) {
-            *slot = icm_v(pots, &term.outcomes, p, t, j, &mut odds_of);
+            *slot = icm_v(
+                tables,
+                pots,
+                term.out_start,
+                term.out_len,
+                term.win_start,
+                p,
+                t,
+                j,
+                &mut odds_of,
+            );
         }
         let (mut base, mut c) = if j == 0 {
             (v_t[0], 0.0)
         } else {
             (v_t[1], v_t[0] - v_t[1])
         };
-        if let Some(a) = &term.stack_off {
-            let ja = a.pots.iter().take_while(|(_, mask)| mask & me != 0).count();
+        if term.stack_off != u32::MAX {
+            let a = &tables.stack_offs[term.stack_off as usize];
+            let a_pots =
+                &tables.pots[a.pot_start as usize..a.pot_start as usize + a.pot_len as usize];
+            let ja = a_pots.iter().take_while(|(_, mask)| mask & me != 0).count();
             let w = a.weight;
             if ja == 0 {
-                base = (1.0 - w) * base + w * icm_v(&a.pots, &a.outcomes, p, 0, 0, &mut odds_of);
+                base = (1.0 - w) * base
+                    + w * icm_v(
+                        tables,
+                        a_pots,
+                        a.out_start,
+                        a.out_len,
+                        a.win_start,
+                        p,
+                        0,
+                        0,
+                        &mut odds_of,
+                    );
             } else {
-                let win = icm_v(&a.pots, &a.outcomes, p, 0, ja, &mut odds_of);
-                let lose = icm_v(&a.pots, &a.outcomes, p, ja, ja, &mut odds_of);
-                base = (1.0 - w) * base + w * (lose + a.commit[p] / a.wins[p] * (win - lose));
-                c = (1.0 - w) * c + w * a.pot / a.wins[p] * (win - lose);
+                let win = icm_v(
+                    tables,
+                    a_pots,
+                    a.out_start,
+                    a.out_len,
+                    a.win_start,
+                    p,
+                    0,
+                    ja,
+                    &mut odds_of,
+                );
+                let lose = icm_v(
+                    tables,
+                    a_pots,
+                    a.out_start,
+                    a.out_len,
+                    a.win_start,
+                    p,
+                    ja,
+                    ja,
+                    &mut odds_of,
+                );
+                let cw = a.commit_wins_off as usize;
+                let commit_p = tables.commit_wins[cw + p];
+                let wins_p = tables.commit_wins[cw + tables.seats + p];
+                base = (1.0 - w) * base + w * (lose + commit_p / wins_p * (win - lose));
+                c = (1.0 - w) * c + w * a.pot / wins_p * (win - lose);
             }
         }
 
         if j == 0 {
-            if let Some(split) = &term.split {
+            if term.split != u32::MAX {
+                let split = &tables.splits[term.split as usize..term.split as usize + tables.seats];
                 let mut two = [0usize; 2];
                 let mut cnt = 0usize;
                 for q in 0..self.n {
@@ -1071,7 +1244,7 @@ impl PreflopSolver {
                         out[h] = (prob[h] * base + (chip as f64 + prob[h] * inv) * inv_pot) as f32;
                     }
                 }
-                self.icm_add_split(term, p, nd.live, reaches, prob, out);
+                self.icm_add_split(tables, term, p, nd.live, reaches, prob, out);
                 return;
             }
             let mut chip = [0f32; NUM_CLASSES];
@@ -1081,7 +1254,7 @@ impl PreflopSolver {
             for h in 0..NUM_CLASSES {
                 out[h] = (prob[h] * base + (chip[h] as f64 + prob[h] * inv) * c / nd.pot) as f32;
             }
-            self.icm_add_split(term, p, nd.live, reaches, prob, out);
+            self.icm_add_split(tables, term, p, nd.live, reaches, prob, out);
             return;
         }
         let mut value = [v_t[j]; NUM_CLASSES];
@@ -1111,7 +1284,7 @@ impl PreflopSolver {
         for h in 0..NUM_CLASSES {
             out[h] = (prob[h] * value[h]) as f32;
         }
-        self.icm_add_split(term, p, nd.live, reaches, prob, out);
+        self.icm_add_split(tables, term, p, nd.live, reaches, prob, out);
     }
 
     /// Terminal value for traverser `p` in an ICM game, times `prob` (per
@@ -1131,7 +1304,7 @@ impl PreflopSolver {
         let nd = &self.nodes[node];
         let term = &tables.terms[tables.index[node] as usize];
         if nd.kind == KIND_FOLD_WIN {
-            let v = term.outcomes[0].1[p] as f64;
+            let v = tables.outcome_values[term.out_start as usize * tables.seats + p] as f64;
             for (x, prob) in out.iter_mut().zip(prob) {
                 *x = (prob * v) as f32;
             }
@@ -1146,7 +1319,8 @@ impl PreflopSolver {
                 (s > 0.0).then(|| reaches[q].iter().map(|&x| x / s).collect())
             })
             .collect();
-        let pots = &term.pots;
+        let pots =
+            &tables.pots[term.pot_start as usize..term.pot_start as usize + term.pot_len as usize];
         let j = pots
             .iter()
             .take_while(|(_, mask)| mask & (1 << p) != 0)
@@ -1166,7 +1340,19 @@ impl PreflopSolver {
         };
         let me = 1u32 << p;
         let v_t: Vec<f64> = (0..=j)
-            .map(|t| icm_v(pots, &term.outcomes, p, t, j, &mut odds_of))
+            .map(|t| {
+                icm_v(
+                    tables,
+                    pots,
+                    term.out_start,
+                    term.out_len,
+                    term.win_start,
+                    p,
+                    t,
+                    j,
+                    &mut odds_of,
+                )
+            })
             .collect();
         // A flop pot that may end all-in: blend in the all-in's values.
         let (mut base, mut c) = if j == 0 {
@@ -1174,22 +1360,60 @@ impl PreflopSolver {
         } else {
             (v_t[1], v_t[0] - v_t[1])
         };
-        if let Some(a) = &term.stack_off {
-            let ja = a.pots.iter().take_while(|(_, mask)| mask & me != 0).count();
+        if term.stack_off != u32::MAX {
+            let a = &tables.stack_offs[term.stack_off as usize];
+            let a_pots =
+                &tables.pots[a.pot_start as usize..a.pot_start as usize + a.pot_len as usize];
+            let ja = a_pots.iter().take_while(|(_, mask)| mask & me != 0).count();
             let w = a.weight;
             if ja == 0 {
-                base = (1.0 - w) * base + w * icm_v(&a.pots, &a.outcomes, p, 0, 0, &mut odds_of);
+                base = (1.0 - w) * base
+                    + w * icm_v(
+                        tables,
+                        a_pots,
+                        a.out_start,
+                        a.out_len,
+                        a.win_start,
+                        p,
+                        0,
+                        0,
+                        &mut odds_of,
+                    );
             } else {
-                let win = icm_v(&a.pots, &a.outcomes, p, 0, ja, &mut odds_of);
-                let lose = icm_v(&a.pots, &a.outcomes, p, ja, ja, &mut odds_of);
-                base = (1.0 - w) * base + w * (lose + a.commit[p] / a.wins[p] * (win - lose));
-                c = (1.0 - w) * c + w * a.pot / a.wins[p] * (win - lose);
+                let win = icm_v(
+                    tables,
+                    a_pots,
+                    a.out_start,
+                    a.out_len,
+                    a.win_start,
+                    p,
+                    0,
+                    ja,
+                    &mut odds_of,
+                );
+                let lose = icm_v(
+                    tables,
+                    a_pots,
+                    a.out_start,
+                    a.out_len,
+                    a.win_start,
+                    p,
+                    ja,
+                    ja,
+                    &mut odds_of,
+                );
+                let cw = a.commit_wins_off as usize;
+                let commit_p = tables.commit_wins[cw + p];
+                let wins_p = tables.commit_wins[cw + tables.seats + p];
+                base = (1.0 - w) * base + w * (lose + commit_p / wins_p * (win - lose));
+                c = (1.0 - w) * c + w * a.pot / wins_p * (win - lose);
             }
         }
 
         if j == 0 {
             // a folded seat: the other two's split counts range against range
-            if let Some(split) = &term.split {
+            if term.split != u32::MAX {
+                let split = &tables.splits[term.split as usize..term.split as usize + tables.seats];
                 base += Self::icm_split_odds(&dists) * split[p] as f64;
             }
             for (x, prob) in out.iter_mut().zip(prob) {
@@ -1211,7 +1435,7 @@ impl PreflopSolver {
             for h in 0..NUM_CLASSES {
                 out[h] = (prob[h] * base + (chip[h] as f64 + prob[h] * inv) * c / nd.pot) as f32;
             }
-            self.icm_add_split(term, p, nd.live, reaches, prob, out);
+            self.icm_add_split(tables, term, p, nd.live, reaches, prob, out);
             return;
         }
         let mut value = vec![v_t[j]; NUM_CLASSES];
@@ -1229,7 +1453,7 @@ impl PreflopSolver {
         for h in 0..NUM_CLASSES {
             out[h] = (prob[h] * value[h]) as f32;
         }
-        self.icm_add_split(term, p, nd.live, reaches, prob, out);
+        self.icm_add_split(tables, term, p, nd.live, reaches, prob, out);
     }
 
     /// Chance that the two players still in split the pot, range against
@@ -1245,8 +1469,10 @@ impl PreflopSolver {
 
     /// Add what each hand's split pots are worth beyond half a win and half
     /// a loss, in an all-in between `p` and one other player.
+    #[allow(clippy::too_many_arguments)]
     fn icm_add_split(
         &self,
+        tables: &IcmTables,
         term: &Term,
         p: usize,
         live: u32,
@@ -1254,7 +1480,10 @@ impl PreflopSolver {
         prob: &[f64; NUM_CLASSES],
         out: &mut [f32],
     ) {
-        let Some(split) = &term.split else { return };
+        if term.split == u32::MAX {
+            return;
+        }
+        let split = &tables.splits[term.split as usize..term.split as usize + tables.seats];
         let q = (live & !(1 << p)).trailing_zeros() as usize;
         let ties = &TieTable::standard().t; // symmetric: by hero and by opponent alike
         let extra = split[p] as f64;
@@ -1278,17 +1507,25 @@ impl PreflopSolver {
 /// The traverser's average prize change when it first wins pot `t` of
 /// `pots` (t = j: wins nothing, j being how many pots it is eligible for),
 /// over how the other pots fall by the other seats' range odds.
+#[allow(clippy::too_many_arguments)]
 fn icm_v(
+    tables: &IcmTables,
     pots: &[(f64, u32)],
-    outcomes: &[(Vec<u8>, Vec<f32>)],
+    out_start: u32,
+    out_len: u16,
+    win_start: u32,
     p: usize,
     t: usize,
     j: usize,
     odds_of: &mut impl FnMut(u32) -> [f64; 9],
 ) -> f64 {
     let me = 1u32 << p;
+    let pl = pots.len();
     let (mut num, mut den) = (0f64, 0f64);
-    for (w, value) in outcomes {
+    for oi in 0..out_len as usize {
+        let ws = win_start as usize + oi * pl;
+        let w = &tables.outcome_winners[ws..ws + pl];
+        let value = &tables.outcome_values[(out_start as usize + oi) * tables.seats..];
         let mut q = 1f64;
         for (k, &(_, mask)) in pots.iter().enumerate() {
             let wk = w[k] as usize;

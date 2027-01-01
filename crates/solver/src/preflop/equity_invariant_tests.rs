@@ -22,7 +22,7 @@ fn same_class_all_in_terminals_are_zero_sum_for_raw_and_static() {
                 .nodes
                 .iter()
                 .position(|nd| {
-                    nd.kind == KIND_POT_SHARE && nd.live == 3 && nd.invested == [5.0, 5.0]
+                    nd.kind == KIND_POT_SHARE && nd.live == 3 && nd.invested.as_ref() == [5.0, 5.0]
                 })
                 .expect("called all-in");
             for h in 0..NUM_CLASSES {
