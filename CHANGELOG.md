@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.12 - 2026-12-31
+
+- Tournament preflop games use less memory for folds and all-ins that leave no more chips to play for.
+
 ## 1.71.11 - 2026-12-31
 
 - Very large preflop games beyond the graphics card's indexing range now keep their training tables in temporary files, so the system can free memory during a solve. The game size limits stay the same.

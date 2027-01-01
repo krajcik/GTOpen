@@ -153,6 +153,76 @@ game). Config shape (see `PreflopConfig` in
   `legacy_product`; RE-SOLVE preserves that model. Build a fresh game to change
   models. V2 saves require model metadata and are refused by old binaries.
 
+## Oversize CPU games: storage contract (proposal, not implemented)
+
+The `poker-bot` seed 9001 pilot (1d9746706, base, holdout_bounty_aggro,
+extended, hand 1) replays call, 270, call, 945, 2268, 9985, call into a
+24,043-chip pot. `PreflopSolver::new` has no storage parameter. Its two
+`Arena`s expose contiguous slices, `nodes` is a public `Vec<PNode>`, and
+ICM builds terminal payouts before the arenas. Switching only the menus,
+raising `PREFLOP_MAX_*`, or mapping two files without bounding dirty pages
+cannot establish a working-set limit. A truncated estimate is not admission.
+
+A Linux x86-64 allocation probe at 84ed3f647 with the boxed ICM continuation
+built subtrees separately, subdividing above 100,000 nodes or 150 MB. Of
+34,118,032 nodes, 11,846 prefix decisions used the same action/state functions
+outside `build`. The probe allocated both `Arena`s in 26,732 pairs, writing
+at 4 KiB intervals. These are aggregate bytes, **not** a simultaneous peak:
+
+| Storage | Bytes | Basis |
+| --- | ---: | --- |
+| Two f32 tables | 46,127,577,912 | payload; 48,048,080,896 usable in the partitioned allocations only |
+| Nested node vectors and strings | 5,938,714,208 | mimalloc usable size, including 420,997,158 over requested capacity |
+| Node headers | 5,458,885,120 | 160 per node, exact capacity assumed |
+| Child indices and subtree masks | 272,944,252 | one u32 per edge and one per node |
+
+That gives 57,798,121,492 bytes before ICM, spare top-level capacity, allocator
+metadata, nets or traversal scratch. Even the f32 payload alone exceeds RAM.
+The probe's 245,960 KiB peak RSS is for sequential batches, not a solve.
+
+On this revision, 2,259,270 of 17,901,306 terminals qualify for a stack-off.
+Moving the optional continuation out of line shrinks each terminal header
+from 184 to 80 bytes, with a 112-byte usable allocation only when present.
+At exact capacity that saves 1,608,697,584 bytes before allocator metadata.
+This is a layout calculation, not measured ICM peak savings; recompute with
+the number of **unique** terms on revisions that share settlements.
+
+**Windows admission: reject before allocation.** Even if all 34,254,135,296
+physical bytes were available, the existing node guard allows at most
+10,845,539 nodes. At af36ae738, `TreeEstimate::temporary_table_bytes()` is
+`None` for a truncated count (unknown, not zero). The full count gives
+5,765,947,239 entries per arena, above `u32::MAX`, hence 42.96 GiB of files,
+not an RSS limit. The only ready volume had 20.24 GiB free at the reported
+22:40 UTC check: about 22.72 GiB short even before metadata or other spill.
+Recheck both resources at admission; do not raise limits or attempt to
+reserve the files on that snapshot.
+
+Add a **separate** `BoundedPreflopSolver::plan(&cfg, budget)` returning a
+checked plan for logical, resident, peak scratch and disk bytes, followed by
+`BoundedPreflopSolver::new(cfg, eq, plan, scratch_dir)`. Leave the existing
+constructor, public fields and save formats intact. The adapter needs fallible path/child and node reads instead
+of indexing `nodes`, iteration with cancellation, profiles, closing focus,
+joint all-in queries, frequencies, action values and ICM scaling. A failed
+read, write or reservation must stop the solve, not return a partial policy.
+
+- Proposed process ceiling: the lesser of 14 GiB and 75% of available RAM.
+  Allow up to 4 GiB for both f32 page caches together, 4 GiB for tree/edge
+  pages, and 6 GiB for everything else including ICM construction, allocator
+  slack, equity, nets, thread scratch and the caller. Shrink caches or reject
+  before allocating if reservations cannot fit.
+- Preallocate local scratch for both full tables plus checked page rounding,
+  indices, tree and ICM spill; verify free space before building, and remove
+  on drop/error. Pin disjoint blocks during traversal, write dirty pages back
+  before reuse, and stream discounting and snapshots without full-size copies.
+  Keep exact f32 bits, original DFS/action order, all deals, ICM/PKO and
+  frequency sampling. Check small games against the resident implementation
+  after forced eviction, including zero reaches and interrupted writes.
+- Only after integration and admission: run this hand alone in release
+  without smoke or a time limit. Use the Windows job runner for the actual
+  resource (CPU or CUDA), not both. Record both revisions, actual device,
+  peak working set and private bytes, elapsed time and last completed action.
+  A storage probe is not a completed hand.
+
 ## Endpoints
 
 Endpoints (prefix `/api/preflop/`): `estimate` (tree size preflight), `spot`

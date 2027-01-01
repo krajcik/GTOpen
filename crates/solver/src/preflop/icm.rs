@@ -172,7 +172,9 @@ struct Term {
     /// Winner seat per pot, and each seat's prize change in bb equivalents.
     outcomes: Vec<(Vec<u8>, Vec<f32>)>,
     /// Flop pots with chips behind: the all-in the hand can turn into.
-    stack_off: Option<StackOff>,
+    /// Folds and closed all-ins need only a nullable pointer in the dense
+    /// terminal table, not four Vec headers and two f64s.
+    stack_off: Option<Box<StackOff>>,
     /// All-ins between two players in a game with bounties: what a split pot
     /// is worth to each seat beyond half a win and half a loss.
     split: Option<Vec<f32>>,
@@ -515,7 +517,7 @@ impl IcmTables {
             terms.push(Term {
                 pots,
                 outcomes: winners.into_iter().map(|w| (w, Vec::new())).collect(),
-                stack_off,
+                stack_off: stack_off.map(Box::new),
                 split: None,
             });
             refs.push(term_refs);

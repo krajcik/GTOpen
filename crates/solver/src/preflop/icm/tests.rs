@@ -99,6 +99,10 @@ fn winner_take_all_reproduces_chip_ev() {
             assert!(side > 0, "expected side-pot terminals");
         }
         let tables = icm.icm.as_ref().unwrap();
+        // A terminal without a continuation pays for three Vec headers
+        // and at most one pointer, even in a mixed tree.
+        assert!(size_of_val(&tables.terms[0]) <= 10 * size_of::<usize>());
+        assert!(tables.terms.iter().any(|t| t.stack_off.is_none()));
         assert!(
             tables.terms.iter().any(|t| t.stack_off.is_some()),
             "expected flop pots with a stack-off"
@@ -1054,7 +1058,7 @@ fn build_unaccelerated_icm_tables(s: &PreflopSolver, icm: &IcmConfig) -> super::
         terms.push(super::Term {
             pots,
             outcomes: winners.into_iter().map(|w| (w, Vec::new())).collect(),
-            stack_off,
+            stack_off: stack_off.map(Box::new),
             split: None,
         });
         refs.push(term_refs);
