@@ -1468,6 +1468,12 @@ impl PreflopSolver {
             s.install_leaf_model()?;
             s.install_leaf3()?;
         }
+        if let Some(leaf) = &s.leaf {
+            debug_assert_eq!(est.gpu.leaf_terminals as usize, leaf.nodes.len());
+        }
+        if let Some(leaf3) = &s.leaf3 {
+            debug_assert_eq!(est.gpu.leaf3_terminals as usize, leaf3.nodes.len());
+        }
         debug_assert_eq!(est.arena_len, s.arena_len as u64);
         let on_disk = plan.storage == TableStorage::File;
         s.regrets = Arena::training(s.arena_len, on_disk)?;
@@ -5821,6 +5827,8 @@ struct MemoryProfile {
     has_icm: bool,
     has_bounties: bool,
     has_leafnet: bool,
+    has_leaf_icm: bool,
+    has_leaf3: bool,
     threads: usize,
 }
 
@@ -5831,11 +5839,27 @@ impl MemoryProfile {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|&t| t > 0)
             .unwrap_or_else(|| rayon::current_num_threads().max(1));
+        let has_icm = cfg.icm.is_some();
+        let has_leafnet = cfg.realization == "leafnet";
+        let has_leaf_icm = has_leafnet
+            && cfg.leaf_net_icm.is_some()
+            && cfg
+                .icm
+                .as_ref()
+                .is_some_and(|i| i.stack_off == icm::default_stack_off());
+        let has_leaf3 = has_leafnet
+            && !has_icm
+            && (cfg.leaf_net_3p.is_some()
+                || std::env::var("LEAF_NET_3P")
+                    .ok()
+                    .is_some_and(|p| !p.trim().is_empty()));
         Self {
             seats,
-            has_icm: cfg.icm.is_some(),
+            has_icm,
             has_bounties: cfg.icm.as_ref().is_some_and(|i| i.bounties.is_some()),
-            has_leafnet: cfg.realization == "leafnet",
+            has_leafnet,
+            has_leaf_icm,
+            has_leaf3,
             threads,
         }
     }
@@ -5859,7 +5883,120 @@ impl MemoryProfile {
         80 + seat_prizes * 3 + if self.has_bounties { 32 } else { 0 }
     }
 
-    /// Lower bound on per-node resident RAM in file-backed mode (tree + ICM).
+    /// Fixed leafnet model weights (LeafNet ~36 MiB + optional LeafNet3 ~9 MiB + PayoutNet ~0.2 MiB).
+    fn leafnet_fixed_bytes(&self) -> u64 {
+        if !self.has_leafnet {
+            return 0;
+        }
+        64 * MIB
+    }
+
+    /// Per-node index table(s) allocated by `install_leaf_net` (`LeafState::slot: Vec<u32>`)
+    /// and `install_leaf3_net` (`Leaf3State::slot: Vec<u32>`).
+    fn leafnet_bytes_per_node(&self) -> u64 {
+        if !self.has_leafnet {
+            return 0;
+        }
+        let hu = size_of::<u32>() as u64;
+        let three_p = if self.has_leaf3 {
+            size_of::<u32>() as u64
+        } else {
+            0
+        };
+        hu + three_p
+    }
+
+    /// Persistent per-terminal allocations in `LeafState` (and `LeafPayouts` when enabled):
+    /// terminal lists (`nodes: Vec<u32>`, `seats: Vec<[u8; 2]>` with 2x Vec growth cap),
+    /// `corr` and `latest` (`2 * 169 f32` each), plus `PayoutFlop` when the ICM payout net is active.
+    fn leafnet_persistent_bytes_per_hu_terminal(&self) -> u64 {
+        if !self.has_leafnet {
+            return 0;
+        }
+        let pair_f32 = (2 * NUM_CLASSES * size_of::<f32>()) as u64;
+        let lists = 2 * (size_of::<u32>() + size_of::<[u8; 2]>()) as u64;
+        let payout = if self.has_leaf_icm {
+            size_of::<leaf_icm::PayoutFlop>() as u64
+        } else {
+            0
+        };
+        lists + 2 * pair_f32 + payout
+    }
+
+    /// Peak transient allocations per eligible HU flop terminal during `refresh_leaf_values`
+    /// while persistent `st.corr` and `st.latest` remain live:
+    /// - `leaf_predictions` holds `leaves: Vec<Leaf>` (`x`, `balanced`, `norm[2]`, inline fields),
+    ///   `corrs: Vec<Vec<f32>>`, and `result: Vec<Option<LeafPred>>` concurrently.
+    /// - Blending in `refresh_leaf_values` holds the newly allocated `corr`/`latest` buffer
+    ///   concurrently with `fresh: Vec<Option<LeafPred>>` (`corr` + `reach[2]`) and old
+    ///   `st.corr` / `st.latest`.
+    fn leafnet_refresh_peak_bytes_per_hu_terminal(&self) -> u64 {
+        if !self.has_leafnet {
+            return 0;
+        }
+        let pair_f32 = (2 * NUM_CLASSES * size_of::<f32>()) as u64;
+        let single_f32 = (NUM_CLASSES * size_of::<f32>()) as u64;
+        let pred_entry = leaf_model::LEAF_PRED_OPTION_BYTES as u64;
+        let leaf_nested = align16((leafnet::INPUTS * size_of::<f32>()) as u64)
+            + align16(pair_f32)
+            + 2 * align16(single_f32)
+            + align16(pair_f32);
+        let pred_peak =
+            192 + size_of::<Vec<f32>>() as u64 + pred_entry + leaf_nested + leaf_nested / 12;
+        let fresh_nested = align16(pair_f32) + 2 * align16(single_f32);
+        let blend_peak = pair_f32 + pred_entry + fresh_nested + fresh_nested / 12;
+        pred_peak.max(blend_peak)
+    }
+
+    /// Persistent per-terminal allocations in `Leaf3State`: terminal lists + `corr` (`3 * 169 f32`).
+    fn leafnet_persistent_bytes_per_3p_terminal(&self) -> u64 {
+        if !self.has_leaf3 {
+            return 0;
+        }
+        let trio_f32 = (3 * NUM_CLASSES * size_of::<f32>()) as u64;
+        let lists = 2 * (size_of::<u32>() + size_of::<[u8; 3]>()) as u64;
+        lists + trio_f32
+    }
+
+    /// Peak transient allocations per eligible 3-player flop terminal during `refresh_leaf3_values`
+    /// while old `st.corr` remains live: `at: Vec<Option<[Vec<f32>; 3]>>`, `flat`, and new `corr`.
+    fn leafnet_refresh_peak_bytes_per_3p_terminal(&self) -> u64 {
+        if !self.has_leaf3 {
+            return 0;
+        }
+        let trio_f32 = (3 * NUM_CLASSES * size_of::<f32>()) as u64;
+        let single_f32 = (NUM_CLASSES * size_of::<f32>()) as u64;
+        let at_nested = 3 * align16(single_f32);
+        let at_entry = size_of::<Option<[Vec<f32>; 3]>>() as u64 + at_nested + at_nested / 12;
+        at_entry + 2 * trio_f32
+    }
+
+    /// Total peak resident RAM for leafnet structures: fixed model weights, per-node `slot`
+    /// table(s), persistent terminal arrays (`nodes`, `seats`, `corr`, `latest`, `payout.flops`),
+    /// and the peak transient working set of the larger sequential refresh (`refresh_leaf_values`
+    /// or `refresh_leaf3_values`).
+    fn leafnet_bytes(&self, nodes: u64, leaf_terminals: u64, leaf3_terminals: u64) -> Option<u64> {
+        if !self.has_leafnet {
+            return Some(0);
+        }
+        let fixed = self.leafnet_fixed_bytes();
+        let per_node = nodes.checked_mul(self.leafnet_bytes_per_node())?;
+        let hu_persist =
+            leaf_terminals.checked_mul(self.leafnet_persistent_bytes_per_hu_terminal())?;
+        let p3_persist =
+            leaf3_terminals.checked_mul(self.leafnet_persistent_bytes_per_3p_terminal())?;
+        let hu_peak =
+            leaf_terminals.checked_mul(self.leafnet_refresh_peak_bytes_per_hu_terminal())?;
+        let p3_peak =
+            leaf3_terminals.checked_mul(self.leafnet_refresh_peak_bytes_per_3p_terminal())?;
+        fixed
+            .checked_add(per_node)?
+            .checked_add(hu_persist)?
+            .checked_add(p3_persist)?
+            .checked_add(hu_peak.max(p3_peak))
+    }
+
+    /// Lower bound on per-node resident RAM in file-backed mode (tree + ICM + leafnet slot).
     /// Every action node has >= 2 children, so terminals T >= N / 2.
     fn min_bytes_per_node_file(&self) -> u64 {
         let top = (size_of::<PNode>() + size_of::<u32>() + size_of::<u32>()) as u64;
@@ -5873,16 +6010,15 @@ impl MemoryProfile {
         } else {
             0
         };
-        top + nested_with_alloc + icm
+        top + nested_with_alloc + icm + self.leafnet_bytes_per_node()
     }
 
-    /// Fixed runtime allocations: CoupledDeck/EquityTable/state, per-thread
-    /// traversal scratch, and leafnet weights when enabled.
+    /// Fixed non-leafnet runtime allocations: CoupledDeck/EquityTable/state and per-thread
+    /// traversal scratch.
     fn other_bytes(&self) -> u64 {
         let base = 16 * MIB;
         let scratch = (self.threads as u64).saturating_mul(8 * MIB);
-        let leafnet = if self.has_leafnet { 64 * MIB } else { 0 };
-        base.saturating_add(scratch).saturating_add(leafnet)
+        base.saturating_add(scratch)
     }
 
     fn resident_file_pages_bytes(&self, table_disk_bytes: u64) -> u64 {
@@ -5903,11 +6039,13 @@ struct MemoryRequirements {
     tree_bytes: u64,
     /// ICM terminal index, tables, and construction scratch (0 without ICM).
     icm_bytes: u64,
+    /// Leafnet weights, per-node slot index(es), terminal lists, `corr`/`latest`, and refresh peak.
+    leafnet_bytes: u64,
     /// Committed heap tables (`Heap`) or active resident mmap working set (`File`).
     table_resident_bytes: u64,
     /// Temporary file bytes on disk (0 for `Heap`, `arena_len * 8` for `File`).
     table_disk_bytes: u64,
-    /// Leafnet models, CoupledDeck/EquityTable, and per-thread traversal scratch.
+    /// CoupledDeck/EquityTable and per-thread traversal scratch.
     other_bytes: u64,
 }
 
@@ -5915,6 +6053,7 @@ impl MemoryRequirements {
     fn total_resident_bytes(&self) -> Option<u64> {
         self.tree_bytes
             .checked_add(self.icm_bytes)?
+            .checked_add(self.leafnet_bytes)?
             .checked_add(self.table_resident_bytes)?
             .checked_add(self.other_bytes)
     }
@@ -5996,6 +6135,7 @@ impl AdmissionPolicy {
         let budget = self.resident_budget_bytes(TableStorage::File);
         let fixed = profile
             .other_bytes()
+            .saturating_add(profile.leafnet_fixed_bytes())
             .saturating_add(profile.icm_fixed_bytes(1 << 20));
         let usable = budget.saturating_sub(fixed);
         (usable / profile.min_bytes_per_node_file()).min(u32::MAX as u64)
@@ -6095,6 +6235,10 @@ impl TreeEstimate {
             0
         };
 
+        let leafnet_bytes = profile
+            .leafnet_bytes(n, self.gpu.leaf_terminals, self.gpu.leaf3_terminals)
+            .ok_or_else(overflow)?;
+
         let table_total = self.arena_len.checked_mul(8).ok_or_else(overflow)?;
         let (table_resident_bytes, table_disk_bytes) = match storage {
             TableStorage::Heap => (table_total, 0),
@@ -6106,6 +6250,7 @@ impl TreeEstimate {
             storage,
             tree_bytes,
             icm_bytes,
+            leafnet_bytes,
             table_resident_bytes,
             table_disk_bytes,
             other_bytes,
@@ -6163,12 +6308,13 @@ impl TreeEstimate {
                 if total_resident > resident_budget {
                     return Err(format!(
                         "preflop tree too large: resident RAM needs {:.0} MB (tree {:.0} MB, \
-                         ICM {:.0} MB, tables {:.0} MB, runtime {:.0} MB) and the safe resident \
-                         budget is {:.0} MB. Trim open sizes, raise multipliers, the raise cap, \
-                         or limps.",
+                         ICM {:.0} MB, leafnet {:.0} MB, tables {:.0} MB, runtime {:.0} MB) and \
+                         the safe resident budget is {:.0} MB. Trim open sizes, raise multipliers, \
+                         the raise cap, or limps.",
                         total_resident as f64 / MIB as f64,
                         req.tree_bytes as f64 / MIB as f64,
                         req.icm_bytes as f64 / MIB as f64,
+                        req.leafnet_bytes as f64 / MIB as f64,
                         req.table_resident_bytes as f64 / MIB as f64,
                         req.other_bytes as f64 / MIB as f64,
                         resident_budget as f64 / MIB as f64,
@@ -6179,12 +6325,13 @@ impl TreeEstimate {
                 if total_resident > resident_budget {
                     return Err(format!(
                         "preflop tree too large: file-backed solve needs {:.0} MB of resident RAM \
-                         (tree {:.0} MB, ICM {:.0} MB, resident file pages {:.0} MB, runtime \
-                         {:.0} MB) and the safe resident budget is {:.0} MB. Trim open sizes, \
-                         raise multipliers, the raise cap, or limps.",
+                         (tree {:.0} MB, ICM {:.0} MB, leafnet {:.0} MB, resident file pages \
+                         {:.0} MB, runtime {:.0} MB) and the safe resident budget is {:.0} MB. \
+                         Trim open sizes, raise multipliers, the raise cap, or limps.",
                         total_resident as f64 / MIB as f64,
                         req.tree_bytes as f64 / MIB as f64,
                         req.icm_bytes as f64 / MIB as f64,
+                        req.leafnet_bytes as f64 / MIB as f64,
                         req.table_resident_bytes as f64 / MIB as f64,
                         req.other_bytes as f64 / MIB as f64,
                         resident_budget as f64 / MIB as f64,
@@ -6218,6 +6365,39 @@ impl TreeEstimate {
         })
     }
 
+    fn evaluate_admission(
+        &self,
+        profile: MemoryProfile,
+        policy: &AdmissionPolicy,
+    ) -> TreeAdmission {
+        let storage = if self.file_tables() {
+            TableStorage::File
+        } else {
+            TableStorage::Heap
+        };
+        let lim_n = policy.node_limit(storage, profile);
+        let limit_nodes = match (self.truncated, storage) {
+            (true, TableStorage::Heap) => lim_n.max(policy.file_node_limit(profile)),
+            _ => lim_n,
+        };
+        let req = self.memory_requirements(storage, profile).ok();
+        let (ok, reason) = match self.admit(storage, profile, policy) {
+            Ok(_) => (true, None),
+            Err(e) => (false, Some(e)),
+        };
+        TreeAdmission {
+            ok,
+            file_backed: storage == TableStorage::File,
+            limit_nodes,
+            limit_arena_mb: policy.heap_arena_limit_mb,
+            resident_bytes: req.and_then(|r| r.total_resident_bytes()),
+            resident_limit_bytes: policy.resident_budget_bytes(storage),
+            disk_bytes: req.and_then(|r| r.required_disk_bytes()),
+            disk_avail_bytes: policy.temp_disk_avail_bytes,
+            reason,
+        }
+    }
+
     /// Reject even a partial count before reserving either buffer. Every non-root
     /// node has one incoming edge. Growing geometrically instead can nearly
     /// double the node storage and keeps both buffers live during a reallocation.
@@ -6238,6 +6418,32 @@ impl TreeEstimate {
             .map_err(|e| format!("cannot reserve preflop edges: {e}"))?;
         Ok((nodes, children, plan))
     }
+}
+
+/// CPU preflight admission verdict derived from the exact same storage model
+/// and memory/disk checks as `PreflopSolver::new`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TreeAdmission {
+    /// Whether `PreflopSolver::new` would admit this tree on this host.
+    pub ok: bool,
+    /// True when training tables use temporary files on disk instead of heap RAM.
+    pub file_backed: bool,
+    /// Safe node limit for the selected storage model (file-backed or heap).
+    pub limit_nodes: u64,
+    /// Heap arena limit in MB (1e6 bytes), preserved for heap-mode reporting.
+    pub limit_arena_mb: f64,
+    /// Estimated peak resident RAM in bytes (tree + ICM + leafnet + tables/pages + runtime),
+    /// or `None` when counts overflowed.
+    pub resident_bytes: Option<u64>,
+    /// Safe resident RAM budget in bytes for the selected storage model.
+    pub resident_limit_bytes: u64,
+    /// Required temporary disk space in bytes (tables + headroom), 0 in heap mode,
+    /// or `None` when counts overflowed.
+    pub disk_bytes: Option<u64>,
+    /// Available temporary disk space in bytes on this host, if known.
+    pub disk_avail_bytes: Option<u64>,
+    /// Rejection reason when `ok` is false (identical to `PreflopSolver::new`).
+    pub reason: Option<String>,
 }
 
 /// Counts from the estimate walk that size the GPU engine's tables, so the
@@ -6281,11 +6487,43 @@ pub fn estimate_tree(cfg: &PreflopConfig) -> Result<TreeEstimate, String> {
     Ok(count_tree(cfg, n, true, policy.walk_cap(profile)))
 }
 
+/// Evaluate CPU admission for an existing `TreeEstimate` using the exact same
+/// storage selection and memory/disk model as `PreflopSolver::new`.
+pub fn admit_estimate(cfg: &PreflopConfig, est: &TreeEstimate) -> Result<TreeAdmission, String> {
+    let n = validate(cfg)?;
+    let policy = AdmissionPolicy::from_host();
+    let profile = MemoryProfile::for_config(cfg, n);
+    Ok(est.evaluate_admission(profile, &policy))
+}
+
+/// Count the tree and evaluate CPU admission against a single host memory/disk
+/// snapshot, matching `PreflopSolver::new`.
+pub fn estimate_tree_admission(
+    cfg: &PreflopConfig,
+) -> Result<(TreeEstimate, TreeAdmission), String> {
+    let n = validate(cfg)?;
+    let policy = AdmissionPolicy::from_host();
+    let profile = MemoryProfile::for_config(cfg, n);
+    let est = count_tree(cfg, n, true, policy.walk_cap(profile));
+    let admission = est.evaluate_admission(profile, &policy);
+    Ok((est, admission))
+}
+
 fn count_tree(cfg: &PreflopConfig, n: usize, gpu_counts: bool, cap: u64) -> TreeEstimate {
+    let count_leaf = gpu_counts || cfg.realization == "leafnet";
+    let count_leaf3 = gpu_counts
+        || (cfg.realization == "leafnet"
+            && cfg.icm.is_none()
+            && (cfg.leaf_net_3p.is_some()
+                || std::env::var("LEAF_NET_3P")
+                    .ok()
+                    .is_some_and(|p| !p.trim().is_empty())));
     let mut walk = CountWalk {
         cfg,
         n,
         cap,
+        count_leaf,
+        count_leaf3,
         est: TreeEstimate {
             nodes: 0,
             action_nodes: 0,
@@ -6335,6 +6573,8 @@ struct CountWalk<'a> {
     cfg: &'a PreflopConfig,
     n: usize,
     cap: u64,
+    count_leaf: bool,
+    count_leaf3: bool,
     est: TreeEstimate,
     /// Action nodes per depth.
     levels: Vec<u64>,
@@ -6361,6 +6601,8 @@ impl CountWalk<'_> {
         let Some(actor) = next_actor_of(self.cfg, n, &st) else {
             if !self.tables.is_empty() {
                 self.pot_share(&st, live, &sources);
+            } else if self.count_leaf {
+                self.count_leaf_terminal(&st, live);
             }
             return;
         };
@@ -6376,6 +6618,37 @@ impl CountWalk<'_> {
             // the child is the next node counted
             child[actor] = (n as u64 + self.est.nodes - 1) as u32;
             self.visit(next_state_of(self.cfg, n, &st, actor, a), depth + 1, child);
+        }
+    }
+
+    fn count_leaf_terminal(&mut self, st: &BuildState, live: u32) {
+        let live_count = live.count_ones();
+        if live_count != 2 && !(live_count == 3 && self.count_leaf3) {
+            return;
+        }
+        let (cfg, n) = (self.cfg, self.n);
+        let settled = if cfg.unequal_stacks() {
+            settle_pots(cfg, &st.invested, live)
+        } else {
+            None
+        };
+        if settled.as_ref().is_some_and(|(_, pots)| !pots.is_empty()) {
+            return;
+        }
+        let invested = settled
+            .as_ref()
+            .map_or(&st.invested, |(invested, _)| invested);
+        let pot = pot_of(cfg, invested);
+        let left = (0..n)
+            .filter(|&q| live & (1 << q) != 0)
+            .map(|q| cfg.left(q, invested[q]))
+            .fold(f64::MAX, f64::min);
+        if left / pot > 1e-9 {
+            if live_count == 2 {
+                self.est.gpu.leaf_terminals += 1;
+            } else {
+                self.est.gpu.leaf3_terminals += 1;
+            }
         }
     }
 

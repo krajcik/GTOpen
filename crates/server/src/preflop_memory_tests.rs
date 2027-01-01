@@ -230,3 +230,42 @@ async fn estimate_and_status_report_the_same_plan() {
         serde_json::to_value(pf_status(State(Arc::new(AppState::default()))).await.0).unwrap();
     assert!(empty["plan"].is_null());
 }
+
+#[test]
+fn preflight_estimate_uses_constructor_admission_model() {
+    let est = solver::preflop::TreeEstimate {
+        nodes: 34_118_032,
+        action_nodes: 16_216_726,
+        arena_len: 5_765_947_239,
+        truncated: false,
+        gpu: solver::preflop::GpuCounts::default(),
+    };
+    let admitted = solver::preflop::TreeAdmission {
+        ok: true,
+        file_backed: true,
+        limit_nodes: 45_000_000,
+        limit_arena_mb: 13_067.0,
+        resident_bytes: Some(20_300_000_000),
+        resident_limit_bytes: 21_500_000_000,
+        disk_bytes: Some(46_664_448_824),
+        disk_avail_bytes: Some(68_719_476_736),
+        reason: None,
+    };
+    let reply = pf_estimate_body(&est, &admitted, f64::INFINITY, f64::INFINITY);
+    // Even though arena_mb (46,127.6 MB) > limit_arena_mb (13,067 MB), file-backed admission is ok.
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["file_backed"], true);
+    assert_eq!(reply["limit_nodes"], 45_000_000);
+    assert!((reply["resident_mb"].as_f64().unwrap() - 20_300.0).abs() < 1e-6);
+    assert!((reply["limit_resident_mb"].as_f64().unwrap() - 21_500.0).abs() < 1e-6);
+    assert!((reply["plan"]["ram_mb"].as_f64().unwrap() - 20_300.0).abs() < 1e-6);
+
+    let rejected = solver::preflop::TreeAdmission {
+        ok: false,
+        reason: Some("preflop tree too large: file-backed solve needs ...".into()),
+        ..admitted
+    };
+    let bad = pf_estimate_body(&est, &rejected, f64::INFINITY, f64::INFINITY);
+    assert_eq!(bad["ok"], false);
+    assert_eq!(bad["file_backed"], true);
+}

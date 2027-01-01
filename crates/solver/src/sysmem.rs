@@ -157,7 +157,7 @@ mod imp {
         }
         // SAFETY: `statvfs` returned 0, so `st` is initialized.
         let st = unsafe { st.assume_init() };
-        (st.f_bavail as u64).checked_mul(st.f_frsize as u64)
+        u64::from(st.f_bavail).checked_mul(st.f_frsize)
     }
 }
 

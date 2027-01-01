@@ -2193,12 +2193,42 @@ async fn pf_build(
     })))
 }
 
+fn pf_estimate_body(
+    est: &solver::preflop::TreeEstimate,
+    admission: &solver::preflop::TreeAdmission,
+    gpu_need_mb: f64,
+    gpu_large_mb: f64,
+) -> serde_json::Value {
+    let arena_mb = est.arena_len as f64 * 8.0 / 1e6;
+    let resident_mb = admission.resident_bytes.map(|b| b as f64 / 1e6);
+    let limit_resident_mb = admission.resident_limit_bytes as f64 / 1e6;
+    let disk_mb = admission.disk_bytes.map(|b| b as f64 / 1e6);
+    let mut plan = pf_engine_plan(arena_mb, est.nodes as usize, gpu_need_mb, gpu_large_mb);
+    if let Some(res_mb) = resident_mb.filter(|_| admission.file_backed) {
+        plan.ram_mb = res_mb;
+    }
+    serde_json::json!({
+        "nodes": est.nodes,
+        "action_nodes": est.action_nodes,
+        "arena_mb": arena_mb,
+        "truncated": est.truncated,
+        "ok": admission.ok,
+        "limit_nodes": admission.limit_nodes,
+        "limit_arena_mb": admission.limit_arena_mb,
+        "file_backed": admission.file_backed,
+        "resident_mb": resident_mb,
+        "limit_resident_mb": limit_resident_mb,
+        "disk_mb": disk_mb,
+        "plan": plan,
+    })
+}
+
 /// Dry-run tree sizing for the lab's live estimate — no state touched.
 async fn pf_estimate(
     Json(cfg): Json<solver::preflop::PreflopConfig>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let est = tokio::task::spawn_blocking(move || {
-        let est = solver::preflop::estimate_tree(&cfg)?;
+    let (est, admission, (gpu_need_mb, gpu_large_mb)) = tokio::task::spawn_blocking(move || {
+        let (est, admission) = solver::preflop::estimate_tree_admission(&cfg)?;
         #[cfg(feature = "gpu")]
         let gpu_need_mb = (
             solver::preflop::gpu::minimum_need_of(&cfg, &est),
@@ -2206,28 +2236,17 @@ async fn pf_estimate(
         );
         #[cfg(not(feature = "gpu"))]
         let gpu_need_mb = (0.0, f64::INFINITY);
-        Ok::<_, String>((est, gpu_need_mb))
+        Ok::<_, String>((est, admission, gpu_need_mb))
     })
     .await
     .map_err(|e| bad_request(e.to_string()))?
     .map_err(bad_request)?;
-    let (est, (gpu_need_mb, gpu_large_mb)) = est;
-    let arena_mb = est.arena_len as f64 * 8.0 / 1e6;
-    let (limit_nodes, limit_mb) = (
-        solver::preflop::limit_nodes(),
-        solver::preflop::limit_arena_mb(),
-    );
-    let ok = !est.truncated && est.nodes <= limit_nodes && arena_mb <= limit_mb;
-    Ok(Json(serde_json::json!({
-        "nodes": est.nodes,
-        "action_nodes": est.action_nodes,
-        "arena_mb": arena_mb,
-        "truncated": est.truncated,
-        "ok": ok,
-        "limit_nodes": limit_nodes,
-        "limit_arena_mb": limit_mb,
-        "plan": pf_engine_plan(arena_mb, est.nodes as usize, gpu_need_mb, gpu_large_mb),
-    })))
+    Ok(Json(pf_estimate_body(
+        &est,
+        &admission,
+        gpu_need_mb,
+        gpu_large_mb,
+    )))
 }
 
 #[derive(Deserialize)]

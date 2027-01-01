@@ -183,6 +183,9 @@ pub struct LeafTerminalSums {
     pub sums: LeafSums,
 }
 
+/// Size of one slot in `Vec<Option<LeafPred>>` allocated by `leaf_predictions`.
+pub(super) const LEAF_PRED_OPTION_BYTES: usize = std::mem::size_of::<Option<LeafPred>>();
+
 /// The net's output for one learned terminal.
 struct LeafPred {
     /// Corrections as the solve prices with them, oop 169 then ip 169. With

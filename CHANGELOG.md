@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.15 - 2027-01-01
+
+- Preflop Lab: memory checks now include the full size and refresh peak of learned postflop models, and the live size estimate uses the same memory check as building a game so large file-backed games are no longer shown as too big when they fit.
+
 ## 1.71.14 - 2027-01-01
 
 - Preflop Lab: file-backed training tables are now chosen before memory checks, with a resident RAM and temporary-disk budget that accounts for tree nodes, ICM, and active file pages instead of charging full disk tables to RAM.

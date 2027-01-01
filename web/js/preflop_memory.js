@@ -91,16 +91,25 @@ export function estimateView(e) {
   // A server from before the plan (pulled but not restarted) sends only the
   // tree and its tables: show those, and say what is missing and why.
   const plan = e.plan || { engine: null, ram_mb: e.arena_mb + e.nodes * TREE_BYTES_PER_NODE / 1e6 };
+  const fileBacked = Boolean(e.file_backed);
+  const ramMb = fileBacked && Number.isFinite(e.resident_mb) ? e.resident_mb : plan.ram_mb;
   const nodes = `${e.truncated ? 'more than ' : ''}${(+e.nodes).toLocaleString()}`;
-  const borderline = e.ok && (e.nodes > 0.9 * e.limit_nodes || e.arena_mb > 0.9 * e.limit_arena_mb);
+  const nearArena = !fileBacked && e.arena_mb > 0.9 * e.limit_arena_mb;
+  const nearResident = Number.isFinite(e.resident_mb)
+    && Number.isFinite(e.limit_resident_mb)
+    && e.limit_resident_mb > 0
+    && e.resident_mb > 0.9 * e.limit_resident_mb;
+  const borderline = e.ok && (e.nodes > 0.9 * e.limit_nodes || nearArena || nearResident);
   const state = !e.ok ? 'bad' : borderline ? 'warn' : 'ok';
   // the mark stays on the line with its word
   const verdict = { ok: 'fits\u00a0\u2713', warn: 'only just fits\u00a0\u26a0', bad: 'too big for this computer right now\u00a0\u2717' }[state];
   // the RAM limit in the same terms as the figure shown
-  const limit = e.arena_mb > 0 ? e.limit_arena_mb * (plan.ram_mb / e.arena_mb) : e.limit_arena_mb;
+  const limit = fileBacked && Number.isFinite(e.limit_resident_mb)
+    ? e.limit_resident_mb
+    : (e.arena_mb > 0 ? e.limit_arena_mb * (plan.ram_mb / e.arena_mb) : e.limit_arena_mb);
   const lines = [
     `Game tree: ${nodes} nodes`,
-    `RAM: needs ${e.truncated ? 'more than' : 'about'} ${sizeText(plan.ram_mb)} \u2014 ${verdict}`,
+    `RAM: needs ${e.truncated ? 'more than' : 'about'} ${sizeText(ramMb)} \u2014 ${verdict}`,
   ];
   if (e.ok && plan.engine) lines.push(cardText(plan), engineText(plan));
   else if (e.ok) lines.push(UNKNOWN_ENGINE);

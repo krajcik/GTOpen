@@ -106,6 +106,56 @@ assert.match(view.lines[1], /^RAM: needs more than \d+\.\d GB — too big for th
 assert.equal(view.lines.length, 2, 'no card or engine line for a game that cannot be built');
 assert.match(view.tip, /To make the game smaller/);
 
+// file-backed CPU game admitted by constructor: fits even when arena_mb > limit_arena_mb
+const filePlan = { ...cpu, ram_mb: 19_500 };
+view = estimateView(estimate({
+  ok: true,
+  nodes: 34_118_032,
+  arena_mb: 46_127.6,
+  limit_nodes: 45_000_000,
+  limit_arena_mb: 13_067,
+  file_backed: true,
+  resident_mb: 19_500,
+  limit_resident_mb: 25_000,
+  plan: filePlan,
+}));
+assert.equal(view.state, 'ok');
+assert.equal(view.lines[0], 'Game tree: 34,118,032 nodes');
+assert.equal(view.lines[1], `RAM: needs about ${sizeText(19_500)} — fits\u00a0✓`);
+assert.match(view.tip, new RegExp(sizeText(25_000).replace('.', '\\.')));
+
+// file-backed game near its resident RAM ceiling warns
+view = estimateView(estimate({
+  ok: true,
+  nodes: 34_118_032,
+  arena_mb: 46_127.6,
+  limit_nodes: 45_000_000,
+  limit_arena_mb: 13_067,
+  file_backed: true,
+  resident_mb: 23_000,
+  limit_resident_mb: 25_000,
+  plan: { ...cpu, ram_mb: 23_000 },
+}));
+assert.equal(view.state, 'warn');
+assert.match(view.lines[1], /only just fits/);
+
+// file-backed game rejected by admission stays bad and keeps resident limit terms
+view = estimateView(estimate({
+  ok: false,
+  nodes: 34_118_032,
+  arena_mb: 46_127.6,
+  limit_nodes: 45_000_000,
+  limit_arena_mb: 13_067,
+  file_backed: true,
+  resident_mb: 20_000,
+  limit_resident_mb: 18_500,
+  plan: { ...cpu, ram_mb: 20_000 },
+}));
+assert.equal(view.state, 'bad');
+assert.match(view.lines[1], /too big for this computer right now/);
+assert.equal(view.lines.length, 2);
+assert.match(view.tip, new RegExp(sizeText(18_500).replace('.', '\\.')));
+
 // nothing a player reads uses the engine's own words
 for (const v of [estimateView(estimate()), estimateView(estimate({ plan: cpu })), estimateView(estimate({ ok: false }))]) {
   assert.doesNotMatch(v.lines.join(' ') + v.tip, /arena|VRAM|CUDA|env var/i);

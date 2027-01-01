@@ -334,11 +334,15 @@ fn seed_9001_estimate_and_profile() -> (TreeEstimate, MemoryProfile) {
     est.action_nodes = 16_216_726;
     est.arena_len = (est.nodes - 1) * NUM_CLASSES as u64;
     est.truncated = false;
+    est.gpu.leaf_terminals = 50_000;
+    est.gpu.leaf3_terminals = 0;
     let profile = MemoryProfile {
         seats: 8,
         has_icm: true,
         has_bounties: true,
         has_leafnet: true,
+        has_leaf_icm: true,
+        has_leaf3: false,
         threads: 2,
     };
     (est, profile)
@@ -375,11 +379,37 @@ fn seed_9001_storage_and_admission_budgets() {
     // Tree estimate covers the measured 11,670,543,580 B from #16 plus allocator margin.
     assert!(plan.requirements.tree_bytes >= 11_670_543_580);
     assert!(plan.requirements.icm_bytes > 0);
-    assert!(plan.requirements.other_bytes > 0);
+    // Leafnet accounts for per-node slot (130.15 MiB for 34.1M nodes), terminal lists,
+    // corr + latest, payout flops, and refresh peak — far beyond the old fixed 64 MiB.
+    let min_leafnet = 64 * MIB
+        + est.nodes * size_of::<u32>() as u64
+        + est.gpu.leaf_terminals * (2 * 2 * NUM_CLASSES as u64 * size_of::<f32>() as u64);
     assert!(
-        plan.requirements.total_resident_bytes().unwrap()
-            <= sufficient.resident_budget_bytes(TableStorage::File)
+        plan.requirements.leafnet_bytes > min_leafnet,
+        "leafnet_bytes {} must exceed fixed + slot + corr/latest ({min_leafnet})",
+        plan.requirements.leafnet_bytes
     );
+    assert!(plan.requirements.other_bytes > 0);
+    let total_res = plan.requirements.total_resident_bytes().unwrap();
+    assert!(total_res <= sufficient.resident_budget_bytes(TableStorage::File));
+    // Preflight evaluate_admission agrees with constructor admit().
+    let preflight = est.evaluate_admission(profile, &sufficient);
+    assert!(preflight.ok);
+    assert!(preflight.file_backed);
+    assert_eq!(preflight.limit_nodes, plan.node_limit);
+    assert_eq!(preflight.resident_bytes, Some(total_res));
+    // Borderline RAM that only covered tree+ICM+pages+runtime+64 MiB (old model) is rejected.
+    let old_total = total_res - plan.requirements.leafnet_bytes + 64 * MIB;
+    let borderline_avail = (((old_total + 32 * MIB) as f64) / RESIDENT_RAM_FRACTION) as u64;
+    let borderline = AdmissionPolicy::for_test(borderline_avail, Some(64 * GIB));
+    let err_leaf = est
+        .admit(TableStorage::File, profile, &borderline)
+        .unwrap_err();
+    assert!(
+        err_leaf.contains("resident RAM") && err_leaf.contains("leafnet"),
+        "{err_leaf}"
+    );
+    assert!(!est.evaluate_admission(profile, &borderline).ok);
     // Heap storage on the same 32 GiB host is still rejected (existing heap limits kept).
     assert!(est.admit(TableStorage::Heap, profile, &sufficient).is_err());
 
@@ -416,6 +446,69 @@ fn seed_9001_storage_and_admission_budgets() {
         .admit(TableStorage::File, profile, &sufficient)
         .unwrap_err();
     assert!(err_trunc.contains("node limit"), "{err_trunc}");
+}
+
+#[test]
+fn leafnet_memory_accounting_covers_slot_terminals_and_refresh_peak() {
+    let mut c = three([30.0, 10.0, 30.0], &[2.5]);
+    c.realization = "leafnet".into();
+    c.leaf_net = Some("v4".into());
+    c.leaf_net_3p = Some("v1".into());
+    let profile = MemoryProfile::for_config(&c, 3);
+    assert!(profile.has_leafnet);
+    assert!(profile.has_leaf3);
+    assert!(!profile.has_leaf_icm);
+
+    // CPU preflight walk (`gpu_counts = false`) matches `estimate_tree` and installed leaf counts.
+    let est_full = estimate_tree(&c).unwrap();
+    let est_cpu = count_tree(&c, 3, false, u64::MAX);
+    assert_eq!(est_cpu.nodes, est_full.nodes);
+    assert_eq!(est_cpu.gpu.leaf_terminals, est_full.gpu.leaf_terminals);
+    assert_eq!(est_cpu.gpu.leaf3_terminals, est_full.gpu.leaf3_terminals);
+    assert!(est_cpu.gpu.leaf_terminals > 0);
+    assert!(est_cpu.gpu.leaf3_terminals > 0);
+
+    let req = est_cpu
+        .memory_requirements(TableStorage::Heap, profile)
+        .unwrap();
+    let raw_profile = MemoryProfile {
+        has_leafnet: false,
+        has_leaf_icm: false,
+        has_leaf3: false,
+        ..profile
+    };
+    let req_raw = est_cpu
+        .memory_requirements(TableStorage::Heap, raw_profile)
+        .unwrap();
+    assert_eq!(req_raw.leafnet_bytes, 0);
+    assert!(req.leafnet_bytes > 64 * MIB + est_cpu.nodes * 8);
+
+    // Borderline resident budget below the real leafnet requirement is rejected by the constructor.
+    let total_res = req.total_resident_bytes().unwrap();
+    let tight_avail = (((total_res - 1) as f64) / RESIDENT_RAM_FRACTION) as u64;
+    let tight = AdmissionPolicy::for_test(tight_avail, Some(64 * GIB));
+    let err = match PreflopSolver::with_storage_policy(c.clone(), table(), |_| false, &tight) {
+        Ok(_) => panic!("borderline leafnet budget must be rejected before build"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("resident RAM") && err.contains("leafnet"),
+        "{err}"
+    );
+    assert!(!est_full.evaluate_admission(profile, &tight).ok);
+
+    // Sufficient resident budget admits and installs the exact counted terminal lists.
+    let ok_avail = (((total_res + 16 * MIB) as f64) / RESIDENT_RAM_FRACTION) as u64;
+    let ok_policy = AdmissionPolicy::for_test(ok_avail, Some(64 * GIB));
+    let s = PreflopSolver::with_storage_policy(c, table(), |_| false, &ok_policy).unwrap();
+    assert_eq!(
+        s.leaf.as_ref().unwrap().nodes.len(),
+        est_cpu.gpu.leaf_terminals as usize
+    );
+    assert_eq!(
+        s.leaf3.as_ref().unwrap().nodes.len(),
+        est_cpu.gpu.leaf3_terminals as usize
+    );
 }
 
 #[test]
