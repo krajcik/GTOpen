@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.13 - 2027-01-01
+
+- Preflop Lab: the CPU solver shares more work between players and remembers winning chances for several different sets of ranges.
+
 ## 1.71.12 - 2026-12-31
 
 - Tournament preflop games use less memory for folds and all-ins that leave no more chips to play for.

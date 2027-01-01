@@ -204,7 +204,7 @@ pub(crate) struct ReachKey {
 /// reuse cached normalized distributions, `BAL * norm`, `SeatCdf`, and `PrefixPool`.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ReachKeys {
-    seat_pass: [u64; MAX_SEATS],
+    pub(super) seat_pass: [u64; MAX_SEATS],
     pub(crate) reach_key: [ReachKey; MAX_SEATS],
     pub(crate) norm_key: [ReachKey; MAX_SEATS],
     pub(crate) depth: [u16; MAX_SEATS],
@@ -246,6 +246,7 @@ impl ReachKeys {
         passes
     }
 
+    #[cfg(test)]
     pub(crate) fn from_seat_passes(n: usize, passes: &[u64; MAX_SEATS]) -> Self {
         let mut reach_key = [ReachKey::default(); MAX_SEATS];
         let mut norm_key = [ReachKey::default(); MAX_SEATS];
@@ -266,6 +267,7 @@ impl ReachKeys {
         }
     }
 
+    #[cfg(test)]
     #[inline]
     pub(crate) fn bump_seat_pass(passes: &mut [u64; MAX_SEATS], seat: usize) {
         passes[seat] = NEXT_PASS_ID.fetch_add(1, Ordering::Relaxed);
@@ -488,9 +490,9 @@ impl<const Q: usize> PrefixPool<Q> {
 /// (never across recursive calls or Rayon fan-outs).
 pub(crate) struct TraverseScratch {
     deck_id: u64,
-    // One result per opponent count and reduction path. Different traversers
-    // can have the same ordered distributions despite different seat keys.
-    equities: [Option<Box<EquityMemo>>; 16],
+    // A bounded ring per opponent count and reduction path. A-B-A ranges
+    // recur across different betting histories, including after seat updates.
+    equities: [EquityRing; 16],
     active_window: SampleWindow,
     sum_key: [ReachKey; MAX_SEATS],
     seat_sum: [f64; MAX_SEATS],
@@ -518,6 +520,12 @@ pub(crate) struct TraverseScratch {
 struct PairOdds {
     keys: [ReachKey; 2],
     value: f64,
+}
+
+#[derive(Default)]
+struct EquityRing {
+    entries: Vec<EquityMemo>,
+    next: usize,
 }
 
 struct EquityMemo {
@@ -768,11 +776,13 @@ impl TraverseScratch {
         let linear = m >= 3 && ordered[m - 2].2 <= SHALLOW_PREFIX_DEPTH;
         let index = 2 * (m - 1) + usize::from(linear);
         let ranges = || ordered[..m].iter().map(|&(q, _, _)| &self.seat_norm[q]);
-        if let Some(hit) = &self.equities[index] {
+        for hit in &self.equities[index].entries {
             if hit.ranges.iter().eq(ranges()) {
                 return hit.value;
             }
         }
+        #[cfg(test)]
+        super::checkpoint_tests::observe_equity();
         let mut key_list = [(0usize, ReachKey::default()); 8];
         let mut depth_list = [0u16; 8];
         let mut slot_list = [0usize; 8];
@@ -830,12 +840,18 @@ impl TraverseScratch {
                 window,
             ),
         };
-        let memo = self.equities[index].get_or_insert_with(|| {
-            Box::new(EquityMemo {
+        // Reuse the range buffers after filling the ring. Never reuse an
+        // equity on reach keys alone or reorder a floating-point product.
+        const SLOTS: usize = 8;
+        let ring = &mut self.equities[index];
+        if ring.entries.len() < SLOTS {
+            ring.entries.push(EquityMemo {
                 ranges: Vec::with_capacity(m),
                 value,
-            })
-        });
+            });
+        }
+        let memo = &mut ring.entries[ring.next];
+        ring.next = (ring.next + 1) % SLOTS;
         memo.ranges.clear();
         memo.ranges
             .extend(ordered[..m].iter().map(|&(q, _, _)| self.seat_norm[q]));
@@ -1830,6 +1846,8 @@ impl PackedDeck {
         if m == 0 {
             return [1.0; NUM_CLASSES];
         }
+        #[cfg(test)]
+        super::checkpoint_tests::observe_equity();
         let mut cdfs: Vec<SeatCdf> = Vec::with_capacity(m);
         for dist in opponents {
             let mut c = SeatCdf::new(self.total_vecs);
@@ -2681,6 +2699,11 @@ mod tests {
         equal[3] = quadrature_test_range(3, true);
         k1.set_child(3, 30, 3, false);
         assert_ne!(first, sc.multiway_equities(packed, &[2, 3], &equal, &k1));
+        // A-B-A with fresh seat keys must not rebuild A after evaluating B.
+        let before = sc.cdf_keys;
+        let fresh = ReachKeys::new_pass(4);
+        assert_eq!(first, sc.multiway_equities(packed, &[0, 1], &equal, &fresh));
+        assert_eq!(before, sc.cdf_keys);
 
         // 2) Fused deep-tail / shallow-prefix evaluation matches exact CoupledDeck::equities
         // across m = 1..=8 with mixed shallow (<=5) and deep (>5) opponent depths.

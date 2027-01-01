@@ -5,12 +5,30 @@ use super::*;
 
 #[derive(Default)]
 struct Trace {
+    roots: usize,
+    nodes: usize,
+    evaluations: usize,
     terminals: usize,
     visits: usize,
     cancel_at: Option<usize>,
     clear_after_abort: bool,
 }
 thread_local! { static TRACE: RefCell<Option<Trace>> = const { RefCell::new(None) }; }
+pub(super) fn observe_update(node: usize) {
+    TRACE.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            t.roots += usize::from(node == 0);
+            t.nodes += 1;
+        }
+    });
+}
+pub(super) fn observe_equity() {
+    TRACE.with(|t| {
+        if let Some(t) = t.borrow_mut().as_mut() {
+            t.evaluations += 1;
+        }
+    });
+}
 pub(super) fn observe_terminal() {
     TRACE.with(|t| {
         if let Some(t) = t.borrow_mut().as_mut() {
@@ -76,6 +94,67 @@ fn fixture(n: usize, legacy: bool) -> PreflopSolver {
     }
     s
 }
+#[test]
+fn alternating_frontier_matches_full_passes() {
+    fn measured(f: impl FnOnce()) -> Trace {
+        TRACE.with(|t| *t.borrow_mut() = Some(Trace::default()));
+        f();
+        TRACE.with(|t| t.borrow_mut().take().unwrap())
+    }
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            let mut cfg = fixture(4, false).cfg.clone();
+            cfg.add_allin = true;
+            let build = || {
+                let mut s = PreflopSolver::new(cfg.clone(), table()).unwrap();
+                // Different ranges by seat, repeated across betting histories.
+                let regs = unsafe { s.regrets.slice_mut() };
+                for nd in s.nodes.iter().filter(|n| n.kind == KIND_ACTION) {
+                    for a in 0..nd.actions.len() {
+                        for h in 0..NUM_CLASSES {
+                            regs[nd.data_off + a * NUM_CLASSES + h] =
+                                1.0 + ((h + a * 5 + nd.actor as usize) % 13) as f32;
+                        }
+                    }
+                }
+                // A zero-frequency fold still needs counterfactual regret.
+                let start = s.nodes[0].data_off;
+                regs[start..start + NUM_CLASSES].fill(-0.25);
+                let path = [s.nodes[0].actions.len() - 1, 1, 1];
+                s.set_closing_focus(Some((&path, None))).unwrap();
+                assert_eq!(s.closing_focus_path.len(), 3);
+                assert!(!s.focus_ancestors_all_fixed());
+                s
+            };
+            let (mut reference, mut fast) = (build(), build());
+            let mut saved = 0;
+            for i in 1..=24 {
+                let old = measured(|| reference.iterate_uncached_f64_reference());
+                let new = measured(|| assert!(fast.try_iterate_inner()));
+                eprintln!(
+                    "{i}: roots {}/{}, nodes {}/{}, evaluations {}/{}",
+                    old.roots, new.roots, old.nodes, new.nodes, old.evaluations, new.evaluations
+                );
+                let (r, s) = reference.arena_snapshot();
+                let (rr, ss) = fast.arena_snapshot();
+                for (name, a, b) in [("regrets", r, rr), ("strategy sums", s, ss)] {
+                    for (j, (x, y)) in a.iter().zip(b).enumerate() {
+                        assert_eq!(*x, y, "{name} {j} iteration {i}");
+                    }
+                }
+                assert_eq!(reference.gaps_and_evs(), fast.gaps_and_evs());
+                assert_eq!(new.roots, 1);
+                assert!(new.nodes < old.nodes);
+                assert!(new.evaluations <= old.evaluations);
+                saved += old.evaluations - new.evaluations;
+            }
+            assert!(saved > 0);
+        });
+}
+
 fn seed(s: &mut PreflopSolver, sparse: bool) {
     // Exclusive test setup. Whole-zero actions coexist with per-hand zeros;
     // the former may be skipped only by one of the paired outputs.

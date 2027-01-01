@@ -1118,9 +1118,6 @@ pub(super) fn is_uniform_pow2_positive(slice: &[f32]) -> bool {
 const PRUNE_REFRESH: u32 = 8;
 const PRUNE_WARMUP: u32 = 32;
 
-// Like update mode 0, but no ancestor needs this pass's return value yet.
-const SEEK_UPDATE: u8 = 4;
-
 /// The hero's pre-hero arena blocks (regrets + strategy sums) and the table's
 /// iteration count, taken on hero entry so that leaving hero mode — or
 /// switching to another hero — puts the seat back on its SOLVED table
@@ -3117,13 +3114,8 @@ impl PreflopSolver {
         focus_prune: bool,
         out: &mut [f32; NUM_CLASSES],
     ) -> bool {
-        // The iteration discards the root CFV. Until p first acts, a branch
-        // without p cannot write either arena. After p acts even a branch
-        // where p folds can affect its regret (including ICM ladder value).
-        if mode == SEEK_UPDATE && self.subtree_actors[node] & (1 << p) == 0 {
-            out.fill(0.0);
-            return true;
-        }
+        #[cfg(test)]
+        checkpoint_tests::observe_update(node);
         let kind = self.nodes[node].kind;
         if kind != KIND_ACTION {
             self.terminal_value_cached(node, p, reaches, keys, out);
@@ -3147,11 +3139,6 @@ impl PreflopSolver {
             None
         };
         let frozen = self.seat_frozen[actor];
-        let mode = if mode == SEEK_UPDATE && actor == p {
-            0
-        } else {
-            mode
-        };
         let mut sigma_stack = [0f32; 8 * NUM_CLASSES];
         let mut sigma_heap = Vec::new();
         let sigma: &mut [f32] = if na <= 8 {
@@ -3162,9 +3149,7 @@ impl PreflopSolver {
         };
         match &forced {
             Some(f) => sigma.copy_from_slice(f),
-            None if matches!(mode, 0 | SEEK_UPDATE) && !frozen => {
-                self.current_strategy(node, sigma)
-            }
+            None if mode == 0 && !frozen => self.current_strategy(node, sigma),
             _ => sigma.copy_from_slice(&self.average_strategy(node)),
         }
 
@@ -3373,16 +3358,31 @@ impl PreflopSolver {
                 }
                 return true;
             }
-            for h in 0..NUM_CLASSES {
-                let mut v = 0f32;
-                for (a, va) in vals.iter().enumerate() {
-                    v += sigma[a * NUM_CLASSES + h] * va[h];
+            let write = updates_here && !(depth < PAR_DEPTH && self.stop_requested());
+            // Even during warmup a dead action contributes exactly zero to
+            // both weighted sums. Its *counterfactual* value is still needed
+            // below: skipping the regret would prevent the action reviving.
+            out.fill(0.0);
+            for (a, va) in vals.iter().enumerate() {
+                let sig = &sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES];
+                if skipped[a] || sig.iter().all(|&x| x == 0.0) {
+                    continue;
                 }
-                out[h] = v;
+                for h in 0..NUM_CLASSES {
+                    out[h] += sig[h] * va[h];
+                }
+                if write {
+                    // SAFETY: this node belongs to one disjoint subtree (Arena).
+                    unsafe {
+                        for h in 0..NUM_CLASSES {
+                            self.strat_sum
+                                .add(data_off + a * NUM_CLASSES + h, reaches[p][h] * sig[h]);
+                        }
+                    }
+                }
             }
-            if updates_here && !(depth < PAR_DEPTH && self.stop_requested()) {
-                // SAFETY: this node belongs to exactly one subtree of any
-                // enclosing parallel fan-out (see Arena)
+            if write {
+                // SAFETY: same exclusive node as for the strategy sums.
                 unsafe {
                     for (a, va) in vals.iter().enumerate() {
                         if skipped[a] {
@@ -3391,10 +3391,6 @@ impl PreflopSolver {
                         for h in 0..NUM_CLASSES {
                             self.regrets
                                 .add(data_off + a * NUM_CLASSES + h, va[h] - out[h]);
-                            self.strat_sum.add(
-                                data_off + a * NUM_CLASSES + h,
-                                reaches[p][h] * sigma[a * NUM_CLASSES + h],
-                            );
                         }
                     }
                 }
@@ -3576,6 +3572,7 @@ impl PreflopSolver {
 
     #[cfg(test)]
     fn traverse_uncached_ref(&self, node: usize, p: usize, reaches: &mut [Vec<f32>]) -> Vec<f32> {
+        checkpoint_tests::observe_update(node);
         let kind = self.nodes[node].kind;
         if kind != KIND_ACTION {
             let mut out = vec![0f32; NUM_CLASSES];
@@ -3733,6 +3730,136 @@ impl PreflopSolver {
         mask
     }
 
+    /// Only the first mutable decision of each seat needs to start a CFV pass.
+    /// Before it, share the prefix (including reach scaling) between seats. At
+    /// actor A, finish all earlier seats below A, update A, then descend with
+    /// A's new policy for later seats. Siblings write disjoint arena blocks;
+    /// no seat can observe an out-of-order update on its own path.
+    #[allow(clippy::too_many_arguments)]
+    fn update_frontier(
+        &self,
+        node: usize,
+        seats: u32,
+        reaches: &mut [Vec<f32>],
+        keys: multiway::ReachKeys,
+        updated: &[u64; MAX_SEATS],
+        depth: u32,
+        ancestors_fixed: bool,
+        focus_prune: bool,
+    ) -> bool {
+        if self.stop_requested() {
+            return false;
+        }
+        let nd = &self.nodes[node];
+        let actor = nd.actor as usize;
+        let bit = 1u32 << actor;
+        let forced = self.forced_sigma(node);
+        let fixed = forced.is_some() || self.seat_frozen[actor];
+        let update = !fixed && seats & bit != 0;
+        #[cfg(test)]
+        if !update {
+            checkpoint_tests::observe_update(node);
+        }
+        let descend = |group: u32, reaches: &mut [Vec<f32>]| {
+            if group == 0 {
+                return true;
+            }
+            let na = nd.actions.len();
+            let mut stack = [0.0; 8 * NUM_CLASSES];
+            let mut heap = Vec::new();
+            let sigma = if let Some(policy) = &forced {
+                policy.as_slice()
+            } else if self.seat_frozen[actor] {
+                heap = self.average_strategy(node);
+                &heap
+            } else {
+                let len = na * NUM_CLASSES;
+                let dst = if len <= stack.len() {
+                    &mut stack[..len]
+                } else {
+                    heap.resize(len, 0.0);
+                    &mut heap[..]
+                };
+                self.current_strategy(node, dst);
+                &*dst
+            };
+            let only = focus_prune
+                .then(|| self.closing_focus_path.get(depth as usize))
+                .flatten()
+                .and_then(|&(anc, a)| (anc == node).then_some(a));
+            let mut saved = [0.0; NUM_CLASSES];
+            saved.copy_from_slice(&reaches[actor]);
+            let visit = |a: usize, r: &mut [Vec<f32>]| {
+                let child = self.child(node, a);
+                let pending = group & self.subtree_actors[child];
+                if pending == 0 || only.is_some_and(|x| x != a) {
+                    return true;
+                }
+                let sig = &sigma[a * NUM_CLASSES..(a + 1) * NUM_CLASSES];
+                if (self.prune || forced.is_some()) && na > 1 && sig.iter().all(|&x| x == 0.0) {
+                    return true;
+                }
+                let mut any = false;
+                for h in 0..NUM_CLASSES {
+                    r[actor][h] = saved[h] * sig[h];
+                    any |= r[actor][h] > 0.0;
+                }
+                let mut child_keys = keys;
+                if !fixed && pending.trailing_zeros() as usize > actor {
+                    child_keys.seat_pass[actor] = updated[actor];
+                }
+                child_keys.set_child(
+                    actor,
+                    child,
+                    (depth + 1) as u16,
+                    any && is_uniform_pow2_positive(sig),
+                );
+                self.update_frontier(
+                    child,
+                    pending,
+                    r,
+                    child_keys,
+                    updated,
+                    depth + 1,
+                    ancestors_fixed && fixed,
+                    focus_prune,
+                )
+            };
+            if depth < par_depth_limit() && na > 1 {
+                (0..na)
+                    .into_par_iter()
+                    .all(|a| visit(a, &mut reaches.to_vec()))
+            } else {
+                let ok = (0..na).all(|a| visit(a, reaches));
+                reaches[actor].copy_from_slice(&saved);
+                ok
+            }
+        };
+        if !update {
+            return descend(seats, reaches);
+        }
+        if !descend(seats & (bit - 1), reaches) {
+            return false;
+        }
+        let mut pass = keys;
+        pass.seat_pass[..actor].copy_from_slice(&updated[..actor]);
+        if let Some((samples, seed, true)) = self.sample_rotation {
+            pass.sample_window =
+                multiway::SampleWindow::from_rotation(seed, self.iteration, actor, samples);
+        }
+        self.traverse_into(
+            node,
+            actor,
+            reaches,
+            &mut pass,
+            0,
+            depth,
+            ancestors_fixed,
+            focus_prune,
+            &mut [0.0; NUM_CLASSES],
+        ) && descend(seats & !(bit | (bit - 1)), reaches)
+    }
+
     fn try_iterate_inner(&mut self) -> bool {
         if self.rnr_active().is_some() {
             return self.try_iterate_rnr();
@@ -3744,38 +3871,25 @@ impl PreflopSolver {
         } else {
             u32::MAX
         };
-        // Alternating CFR: later players must see earlier players' new regrets.
-        // Share terminal work only for identical ordered opponent ranges.
-        let mut seat_passes = multiway::ReachKeys::next_seat_passes(self.n);
+        let mut seats = focus_seats & self.subtree_actors[0];
         for p in 0..self.n {
-            if self.seat_static(p) || (focus_seats & (1u32 << p)) == 0 {
-                continue;
+            if self.seat_static(p) {
+                seats &= !(1 << p);
             }
-            if self.stop_requested() {
-                return false;
-            }
-            let mut reaches = self.root_reaches();
-            let mut keys = multiway::ReachKeys::from_seat_passes(self.n, &seat_passes);
-            if let Some((samples, seed, true)) = self.sample_rotation {
-                keys.sample_window =
-                    multiway::SampleWindow::from_rotation(seed, self.iteration, p, samples);
-            }
-            if self
-                .traverse_inner(
-                    0,
-                    p,
-                    &mut reaches,
-                    &mut keys,
-                    SEEK_UPDATE,
-                    0,
-                    true,
-                    focus_prune,
-                )
-                .is_none()
-            {
-                return false;
-            }
-            multiway::ReachKeys::bump_seat_pass(&mut seat_passes, p);
+        }
+        if seats != 0
+            && !self.update_frontier(
+                0,
+                seats,
+                &mut self.root_reaches(),
+                multiway::ReachKeys::new_pass(self.n),
+                &multiway::ReachKeys::next_seat_passes(self.n),
+                0,
+                true,
+                focus_prune,
+            )
+        {
+            return false;
         }
         if self.stop_requested() {
             return false;
