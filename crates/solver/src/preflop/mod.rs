@@ -1372,7 +1372,8 @@ impl PreflopSolver {
 
     /// Tables beyond the GPU's u32 indexing range use anonymous temporary
     /// files instead of committed heap. Allow 8 bytes per arena entry on the
-    /// temporary volume. The OS controls residency; tree limits still apply.
+    /// temporary volume. Admission accounts for tree memory, ICM, resident
+    /// file pages, other required allocations, and temporary disk space.
     pub fn new(cfg: PreflopConfig, eq: Arc<EquityTable>) -> Result<Self, String> {
         Self::with_storage(cfg, eq, TreeEstimate::file_tables)
     }
@@ -1381,6 +1382,16 @@ impl PreflopSolver {
         cfg: PreflopConfig,
         eq: Arc<EquityTable>,
         use_disk: impl FnOnce(&TreeEstimate) -> bool,
+    ) -> Result<Self, String> {
+        let policy = AdmissionPolicy::from_host();
+        Self::with_storage_policy(cfg, eq, use_disk, &policy)
+    }
+
+    fn with_storage_policy(
+        cfg: PreflopConfig,
+        eq: Arc<EquityTable>,
+        use_disk: impl FnOnce(&TreeEstimate) -> bool,
+        policy: &AdmissionPolicy,
     ) -> Result<Self, String> {
         let mut realization_note = String::new();
         let fit = if cfg.realization == "calibrated" || balanced_family(&cfg.realization) {
@@ -1397,10 +1408,16 @@ impl PreflopSolver {
             None
         };
         let n = validate(&cfg)?;
+        let profile = MemoryProfile::for_config(&cfg, n);
         // The build needs counts, not the GPU's per-seat range bitsets.
-        let est = count_tree(&cfg, n, false);
-        let (lim_n, lim_mb) = (limit_nodes(), limit_arena_mb());
-        let (nodes, children) = est.reserve_tree(lim_n, lim_mb)?;
+        let est = count_tree(&cfg, n, false, policy.walk_cap(profile));
+        // Select the storage model BEFORE admission checks.
+        let storage = if use_disk(&est) {
+            TableStorage::File
+        } else {
+            TableStorage::Heap
+        };
+        let (nodes, children, plan) = est.reserve_tree_with(storage, profile, policy)?;
         let mut s = PreflopSolver {
             cfg,
             eq,
@@ -1442,7 +1459,7 @@ impl PreflopSolver {
         let init = root_state(&s.cfg, n);
         // limits sampled once — reading /proc/meminfo per action node costs
         // seconds on large builds
-        s.build(init, lim_n, lim_mb)?;
+        s.build(init, plan.node_limit, plan.heap_arena_limit_mb)?;
         s.subtree_actors = compute_subtree_actors(&s.nodes, &s.children);
         if let Some(icm) = s.cfg.icm.clone() {
             s.icm = Some(Arc::new(icm::IcmTables::build(&s, &icm)));
@@ -1452,7 +1469,7 @@ impl PreflopSolver {
             s.install_leaf3()?;
         }
         debug_assert_eq!(est.arena_len, s.arena_len as u64);
-        let on_disk = use_disk(&est);
+        let on_disk = plan.storage == TableStorage::File;
         s.regrets = Arena::training(s.arena_len, on_disk)?;
         s.strat_sum = Arena::training(s.arena_len, on_disk)?;
         Ok(s)
@@ -1663,7 +1680,12 @@ impl PreflopSolver {
         next_actor_of(&self.cfg, self.n, st)
     }
 
-    fn build(&mut self, st: BuildState, lim_nodes: u64, lim_mb: f64) -> Result<u32, String> {
+    fn build(
+        &mut self,
+        st: BuildState,
+        lim_nodes: u64,
+        heap_lim_mb: Option<f64>,
+    ) -> Result<u32, String> {
         let live = ((1u32 << self.n) - 1) & !st.folded;
         let pot = pot_of(&self.cfg, &st.invested);
 
@@ -1751,7 +1773,9 @@ impl PreflopSolver {
             side_pots: Vec::new(),
         });
         self.arena_len += na * NUM_CLASSES;
-        if self.nodes.len() as u64 > lim_nodes || (self.arena_len as f64 * 8.0 / 1e6) > lim_mb {
+        if self.nodes.len() as u64 > lim_nodes
+            || heap_lim_mb.is_some_and(|lim_mb| (self.arena_len as f64 * 8.0 / 1e6) > lim_mb)
+        {
             return Err("preflop tree too large; reduce sizes/raise cap or limps".into());
         }
 
@@ -1765,7 +1789,7 @@ impl PreflopSolver {
                 actor,
                 &self.nodes[idx as usize].actions[a],
             );
-            kids.push(self.build(ns, lim_nodes, lim_mb)?);
+            kids.push(self.build(ns, lim_nodes, heap_lim_mb)?);
         }
         let cs = self.children.len() as u32;
         self.children.extend(kids);
@@ -5771,6 +5795,236 @@ pub struct TreeEstimate {
     pub gpu: GpuCounts,
 }
 
+const MIB: u64 = 1024 * 1024;
+const GIB: u64 = 1024 * MIB;
+/// Total solver resident RAM budget as a fraction of currently available RAM.
+/// In heap mode, ~40% goes to the two arenas and ~15-20% to tree/ICM/runtime;
+/// file-backed mode keeps the same 60% resident ceiling (40% OS/headroom).
+const RESIDENT_RAM_FRACTION: f64 = 0.60;
+/// Fallback available RAM (MiB) when the OS probe is unavailable (`5000 * 0.40 = 2000 MB`).
+const FALLBACK_AVAIL_RAM_MIB: f64 = 5000.0;
+
+#[inline]
+const fn align16(bytes: u64) -> u64 {
+    (bytes + 15) & !15
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TableStorage {
+    Heap,
+    File,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct MemoryProfile {
+    seats: usize,
+    has_icm: bool,
+    has_bounties: bool,
+    has_leafnet: bool,
+    threads: usize,
+}
+
+impl MemoryProfile {
+    fn for_config(cfg: &PreflopConfig, seats: usize) -> Self {
+        let threads = std::env::var("SOLVER_THREADS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&t| t > 0)
+            .unwrap_or_else(|| rayon::current_num_threads().max(1));
+        Self {
+            seats,
+            has_icm: cfg.icm.is_some(),
+            has_bounties: cfg.icm.as_ref().is_some_and(|i| i.bounties.is_some()),
+            has_leafnet: cfg.realization == "leafnet",
+            threads,
+        }
+    }
+
+    fn icm_fixed_bytes(&self, nodes: u64) -> u64 {
+        if !self.has_icm {
+            return 0;
+        }
+        // `representatives` cache (capped at 1M u32s = 4 MiB) + symmetrized `bal` (169^2 f32s).
+        let reps = nodes.min(1 << 20) * size_of::<u32>() as u64;
+        let bal = (NUM_CLASSES * NUM_CLASSES * size_of::<f32>()) as u64;
+        reps + bal
+    }
+
+    fn icm_bytes_per_terminal(&self) -> u64 {
+        if !self.has_icm {
+            return 0;
+        }
+        // Deduplicated `Term` header (~80 B) + nested pots/outcomes/StackOff + build scratch.
+        let seat_prizes = align16(self.seats as u64 * size_of::<f32>() as u64);
+        80 + seat_prizes * 3 + if self.has_bounties { 32 } else { 0 }
+    }
+
+    /// Lower bound on per-node resident RAM in file-backed mode (tree + ICM).
+    /// Every action node has >= 2 children, so terminals T >= N / 2.
+    fn min_bytes_per_node_file(&self) -> u64 {
+        let top = (size_of::<PNode>() + size_of::<u32>() + size_of::<u32>()) as u64;
+        let invested = align16(self.seats as u64 * size_of::<f64>() as u64);
+        let action_edge = size_of::<PAction>() as u64 + 32; // kind + label short Strings
+        let term_vecs_per_node = align16(self.seats as u64 * size_of::<f32>() as u64); // 0.5 * 2 * align16(n*4)
+        let nested = invested + action_edge + term_vecs_per_node;
+        let nested_with_alloc = nested + nested / 12; // ~8.3% allocator overhead (measured 7.1% mimalloc)
+        let icm = if self.has_icm {
+            size_of::<u32>() as u64 + self.icm_bytes_per_terminal() / 2
+        } else {
+            0
+        };
+        top + nested_with_alloc + icm
+    }
+
+    /// Fixed runtime allocations: CoupledDeck/EquityTable/state, per-thread
+    /// traversal scratch, and leafnet weights when enabled.
+    fn other_bytes(&self) -> u64 {
+        let base = 16 * MIB;
+        let scratch = (self.threads as u64).saturating_mul(8 * MIB);
+        let leafnet = if self.has_leafnet { 64 * MIB } else { 0 };
+        base.saturating_add(scratch).saturating_add(leafnet)
+    }
+
+    fn resident_file_pages_bytes(&self, table_disk_bytes: u64) -> u64 {
+        if table_disk_bytes == 0 {
+            return 0;
+        }
+        // Active DFS traversal + sequential DCFR writeback working-set allowance.
+        let base_ws = (128u64 + (self.threads as u64).min(32) * 64) * MIB;
+        let ws = base_ws.saturating_add(table_disk_bytes / 16).min(4 * GIB);
+        table_disk_bytes.min(ws)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct MemoryRequirements {
+    storage: TableStorage,
+    /// Top-level `nodes`, `children`, `subtree_actors` plus nested `PNode` heap allocations.
+    tree_bytes: u64,
+    /// ICM terminal index, tables, and construction scratch (0 without ICM).
+    icm_bytes: u64,
+    /// Committed heap tables (`Heap`) or active resident mmap working set (`File`).
+    table_resident_bytes: u64,
+    /// Temporary file bytes on disk (0 for `Heap`, `arena_len * 8` for `File`).
+    table_disk_bytes: u64,
+    /// Leafnet models, CoupledDeck/EquityTable, and per-thread traversal scratch.
+    other_bytes: u64,
+}
+
+impl MemoryRequirements {
+    fn total_resident_bytes(&self) -> Option<u64> {
+        self.tree_bytes
+            .checked_add(self.icm_bytes)?
+            .checked_add(self.table_resident_bytes)?
+            .checked_add(self.other_bytes)
+    }
+
+    fn required_disk_bytes(&self) -> Option<u64> {
+        if self.table_disk_bytes == 0 {
+            return Some(0);
+        }
+        // Keep headroom so temporary tables cannot fill the OS temp volume to zero bytes.
+        let headroom = (self.table_disk_bytes / 20)
+            .clamp(16 * MIB, 512 * MIB)
+            .min(self.table_disk_bytes);
+        self.table_disk_bytes.checked_add(headroom)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AdmissionPolicy {
+    avail_ram_bytes: u64,
+    heap_arena_limit_mb: f64,
+    heap_arena_override: bool,
+    explicit_node_limit: Option<u64>,
+    temp_disk_avail_bytes: Option<u64>,
+}
+
+impl AdmissionPolicy {
+    fn from_host() -> Self {
+        let env_arena = std::env::var("PREFLOP_MAX_ARENA_MB")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok());
+        let env_nodes = std::env::var("PREFLOP_MAX_NODES")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok());
+        let avail_mib = avail_mem_mb().unwrap_or(FALLBACK_AVAIL_RAM_MIB);
+        let avail_ram_bytes = (avail_mib.max(0.0) * MIB as f64) as u64;
+        let heap_arena_limit_mb = env_arena.unwrap_or(avail_mib * 0.40);
+        Self {
+            avail_ram_bytes,
+            heap_arena_limit_mb,
+            heap_arena_override: env_arena.is_some(),
+            explicit_node_limit: env_nodes,
+            temp_disk_avail_bytes: crate::sysmem::avail_temp_disk_bytes(),
+        }
+    }
+
+    #[cfg(test)]
+    fn for_test(avail_ram_bytes: u64, temp_disk_avail_bytes: Option<u64>) -> Self {
+        let avail_mib = avail_ram_bytes as f64 / MIB as f64;
+        Self {
+            avail_ram_bytes,
+            heap_arena_limit_mb: avail_mib * 0.40,
+            heap_arena_override: false,
+            explicit_node_limit: None,
+            temp_disk_avail_bytes,
+        }
+    }
+
+    fn resident_budget_bytes(&self, storage: TableStorage) -> u64 {
+        let base = (self.avail_ram_bytes as f64 * RESIDENT_RAM_FRACTION) as u64;
+        if storage == TableStorage::Heap && self.heap_arena_override {
+            // Respect explicit PREFLOP_MAX_ARENA_MB overrides on heap games (60% / 40% = 1.5x)
+            // without shrinking resident headroom below what the host already has.
+            let scaled = ((self.heap_arena_limit_mb.max(0.0) * 1e6) * 1.5) as u64;
+            base.max(scaled)
+        } else {
+            base
+        }
+    }
+
+    fn heap_node_limit(&self) -> u64 {
+        self.explicit_node_limit
+            .unwrap_or_else(|| (self.heap_arena_limit_mb.max(0.0) * 830.0) as u64)
+    }
+
+    fn file_node_limit(&self, profile: MemoryProfile) -> u64 {
+        if let Some(lim) = self.explicit_node_limit {
+            return lim.min(u32::MAX as u64);
+        }
+        let budget = self.resident_budget_bytes(TableStorage::File);
+        let fixed = profile
+            .other_bytes()
+            .saturating_add(profile.icm_fixed_bytes(1 << 20));
+        let usable = budget.saturating_sub(fixed);
+        (usable / profile.min_bytes_per_node_file()).min(u32::MAX as u64)
+    }
+
+    fn node_limit(&self, storage: TableStorage, profile: MemoryProfile) -> u64 {
+        match storage {
+            TableStorage::Heap => self.heap_node_limit(),
+            TableStorage::File => self.file_node_limit(profile),
+        }
+    }
+
+    /// Counting cap wide enough to reach whichever storage mode can safely fit
+    /// on this host without spending unbounded time on absurd configs.
+    fn walk_cap(&self, profile: MemoryProfile) -> u64 {
+        let lim = self.heap_node_limit().max(self.file_node_limit(profile));
+        lim.saturating_add(lim / 10).max(3_000_000)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct AdmittedPlan {
+    storage: TableStorage,
+    node_limit: u64,
+    heap_arena_limit_mb: Option<f64>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    requirements: MemoryRequirements,
+}
+
 impl TreeEstimate {
     fn file_tables(&self) -> bool {
         self.arena_len > u32::MAX as u64
@@ -5788,34 +6042,192 @@ impl TreeEstimate {
         }
     }
 
-    /// Reject even a partial count before reserving either buffer. Every non-root
-    /// node has one incoming edge. Growing geometrically instead can nearly
-    /// double the node storage and keeps both buffers live during a reallocation.
-    fn reserve_tree(&self, lim_n: u64, lim_mb: f64) -> Result<(Vec<PNode>, Vec<u32>), String> {
-        let mb = self.arena_len as f64 * 8.0 / 1e6;
-        if self.truncated || self.nodes > lim_n || mb > lim_mb {
-            // name the limit that was actually hit and how to raise it
-            let which = if self.truncated || self.nodes > lim_n {
-                format!(
-                    "{}{} nodes exceeds the {lim_n}-node limit (env PREFLOP_MAX_NODES raises it)",
-                    if self.truncated { ">" } else { "~" },
-                    self.nodes
-                )
-            } else {
-                format!(
-                    "its solver tables need {mb:.0} MB of RAM and this computer can take \
-                     {lim_mb:.0} MB right now (env PREFLOP_MAX_ARENA_MB raises it)"
-                )
+    fn memory_requirements(
+        &self,
+        storage: TableStorage,
+        profile: MemoryProfile,
+    ) -> Result<MemoryRequirements, String> {
+        let overflow = || "preflop tree too large for node indices or solver tables".to_string();
+        let n = self.nodes;
+        let edges = n.saturating_sub(1);
+        let terminals = n.saturating_sub(self.action_nodes);
+        let top_level = n
+            .checked_mul((size_of::<PNode>() + size_of::<u32>()) as u64)
+            .ok_or_else(overflow)?
+            .checked_add(
+                edges
+                    .checked_mul(size_of::<u32>() as u64)
+                    .ok_or_else(overflow)?,
+            )
+            .ok_or_else(overflow)?;
+        let invested = n
+            .checked_mul(align16(profile.seats as u64 * size_of::<f64>() as u64))
+            .ok_or_else(overflow)?;
+        let actions = edges
+            .checked_mul(size_of::<PAction>() as u64 + 32)
+            .ok_or_else(overflow)?;
+        let term_vecs = terminals
+            .checked_mul(2 * align16(profile.seats as u64 * size_of::<f32>() as u64))
+            .ok_or_else(overflow)?;
+        let nested = invested
+            .checked_add(actions)
+            .ok_or_else(overflow)?
+            .checked_add(term_vecs)
+            .ok_or_else(overflow)?;
+        let nested_with_alloc = nested.checked_add(nested / 12).ok_or_else(overflow)?;
+        let tree_bytes = top_level
+            .checked_add(nested_with_alloc)
+            .ok_or_else(overflow)?;
+
+        let icm_bytes = if profile.has_icm {
+            let index = n
+                .checked_mul(size_of::<u32>() as u64)
+                .ok_or_else(overflow)?;
+            let terms = terminals
+                .checked_mul(profile.icm_bytes_per_terminal())
+                .ok_or_else(overflow)?;
+            index
+                .checked_add(profile.icm_fixed_bytes(n))
+                .ok_or_else(overflow)?
+                .checked_add(terms)
+                .ok_or_else(overflow)?
+        } else {
+            0
+        };
+
+        let table_total = self.arena_len.checked_mul(8).ok_or_else(overflow)?;
+        let (table_resident_bytes, table_disk_bytes) = match storage {
+            TableStorage::Heap => (table_total, 0),
+            TableStorage::File => (profile.resident_file_pages_bytes(table_total), table_total),
+        };
+        let other_bytes = profile.other_bytes();
+
+        Ok(MemoryRequirements {
+            storage,
+            tree_bytes,
+            icm_bytes,
+            table_resident_bytes,
+            table_disk_bytes,
+            other_bytes,
+        })
+    }
+
+    fn admit(
+        &self,
+        storage: TableStorage,
+        profile: MemoryProfile,
+        policy: &AdmissionPolicy,
+    ) -> Result<AdmittedPlan, String> {
+        let lim_n = policy.node_limit(storage, profile);
+        if self.truncated {
+            let reported_lim = match storage {
+                TableStorage::Heap => lim_n.max(policy.file_node_limit(profile)),
+                TableStorage::File => lim_n,
             };
             return Err(format!(
-                "preflop tree too large: {which}. Trim open sizes, raise \
-                 multipliers, the raise cap, or limps."
+                "preflop tree too large: >{} nodes exceeds the {reported_lim}-node limit \
+                 (env PREFLOP_MAX_NODES raises it). Trim open sizes, raise \
+                 multipliers, the raise cap, or limps.",
+                self.nodes
             ));
         }
         if self.nodes == 0 || self.nodes > u32::MAX as u64 || self.arena_len > isize::MAX as u64 / 4
         {
             return Err("preflop tree too large for node indices or solver tables".into());
         }
+        if self.nodes > lim_n {
+            return Err(format!(
+                "preflop tree too large: ~{} nodes exceeds the {lim_n}-node limit \
+                 (env PREFLOP_MAX_NODES raises it). Trim open sizes, raise \
+                 multipliers, the raise cap, or limps.",
+                self.nodes
+            ));
+        }
+        let req = self.memory_requirements(storage, profile)?;
+        let total_resident = req.total_resident_bytes().ok_or_else(|| {
+            "preflop tree too large for node indices or solver tables".to_string()
+        })?;
+        let resident_budget = policy.resident_budget_bytes(storage);
+
+        match storage {
+            TableStorage::Heap => {
+                let mb = self.arena_len as f64 * 8.0 / 1e6;
+                if mb > policy.heap_arena_limit_mb {
+                    return Err(format!(
+                        "preflop tree too large: its solver tables need {mb:.0} MB of RAM and \
+                         this computer can take {:.0} MB right now (env PREFLOP_MAX_ARENA_MB \
+                         raises it). Trim open sizes, raise multipliers, the raise cap, or limps.",
+                        policy.heap_arena_limit_mb
+                    ));
+                }
+                if total_resident > resident_budget {
+                    return Err(format!(
+                        "preflop tree too large: resident RAM needs {:.0} MB (tree {:.0} MB, \
+                         ICM {:.0} MB, tables {:.0} MB, runtime {:.0} MB) and the safe resident \
+                         budget is {:.0} MB. Trim open sizes, raise multipliers, the raise cap, \
+                         or limps.",
+                        total_resident as f64 / MIB as f64,
+                        req.tree_bytes as f64 / MIB as f64,
+                        req.icm_bytes as f64 / MIB as f64,
+                        req.table_resident_bytes as f64 / MIB as f64,
+                        req.other_bytes as f64 / MIB as f64,
+                        resident_budget as f64 / MIB as f64,
+                    ));
+                }
+            }
+            TableStorage::File => {
+                if total_resident > resident_budget {
+                    return Err(format!(
+                        "preflop tree too large: file-backed solve needs {:.0} MB of resident RAM \
+                         (tree {:.0} MB, ICM {:.0} MB, resident file pages {:.0} MB, runtime \
+                         {:.0} MB) and the safe resident budget is {:.0} MB. Trim open sizes, \
+                         raise multipliers, the raise cap, or limps.",
+                        total_resident as f64 / MIB as f64,
+                        req.tree_bytes as f64 / MIB as f64,
+                        req.icm_bytes as f64 / MIB as f64,
+                        req.table_resident_bytes as f64 / MIB as f64,
+                        req.other_bytes as f64 / MIB as f64,
+                        resident_budget as f64 / MIB as f64,
+                    ));
+                }
+                let req_disk = req.required_disk_bytes().ok_or_else(|| {
+                    "preflop tree too large for node indices or solver tables".to_string()
+                })?;
+                if let Some(avail_disk) = policy.temp_disk_avail_bytes {
+                    if req_disk > avail_disk {
+                        return Err(format!(
+                            "preflop tree too large: file-backed solver tables need {:.2} GiB on \
+                             the temporary volume ({} bytes plus headroom) and only {:.2} GiB is \
+                             free. Free temporary disk space or trim open sizes, raise \
+                             multipliers, the raise cap, or limps.",
+                            req_disk as f64 / GIB as f64,
+                            req.table_disk_bytes,
+                            avail_disk as f64 / GIB as f64,
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(AdmittedPlan {
+            storage,
+            node_limit: lim_n,
+            heap_arena_limit_mb: (storage == TableStorage::Heap)
+                .then_some(policy.heap_arena_limit_mb),
+            requirements: req,
+        })
+    }
+
+    /// Reject even a partial count before reserving either buffer. Every non-root
+    /// node has one incoming edge. Growing geometrically instead can nearly
+    /// double the node storage and keeps both buffers live during a reallocation.
+    fn reserve_tree_with(
+        &self,
+        storage: TableStorage,
+        profile: MemoryProfile,
+        policy: &AdmissionPolicy,
+    ) -> Result<(Vec<PNode>, Vec<u32>, AdmittedPlan), String> {
+        let plan = self.admit(storage, profile, policy)?;
         let mut nodes = Vec::new();
         let mut children = Vec::new();
         nodes
@@ -5824,7 +6236,7 @@ impl TreeEstimate {
         children
             .try_reserve_exact(self.nodes as usize - 1)
             .map_err(|e| format!("cannot reserve preflop edges: {e}"))?;
-        Ok((nodes, children))
+        Ok((nodes, children, plan))
     }
 }
 
@@ -5863,13 +6275,13 @@ pub struct GpuCounts {
 /// included), so `truncated` always means "over the real limit" — absurd
 /// configs still return quickly because counting stops there.
 pub fn estimate_tree(cfg: &PreflopConfig) -> Result<TreeEstimate, String> {
-    Ok(count_tree(cfg, validate(cfg)?, true))
+    let n = validate(cfg)?;
+    let policy = AdmissionPolicy::from_host();
+    let profile = MemoryProfile::for_config(cfg, n);
+    Ok(count_tree(cfg, n, true, policy.walk_cap(profile)))
 }
 
-fn count_tree(cfg: &PreflopConfig, n: usize, gpu_counts: bool) -> TreeEstimate {
-    let cap = limit_nodes()
-        .saturating_add(limit_nodes() / 10)
-        .max(3_000_000);
+fn count_tree(cfg: &PreflopConfig, n: usize, gpu_counts: bool, cap: u64) -> TreeEstimate {
     let mut walk = CountWalk {
         cfg,
         n,

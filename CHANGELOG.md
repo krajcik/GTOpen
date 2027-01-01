@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.14 - 2027-01-01
+
+- Preflop Lab: file-backed training tables are now chosen before memory checks, with a resident RAM and temporary-disk budget that accounts for tree nodes, ICM, and active file pages instead of charging full disk tables to RAM.
+
 ## 1.71.13 - 2027-01-01
 
 - Preflop Lab: the CPU solver shares more work between players and remembers winning chances for several different sets of ranges.

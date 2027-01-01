@@ -325,20 +325,97 @@ fn estimate_matches_the_built_tree() {
     assert_eq!(s.children.capacity(), s.nodes.len() - 1);
 }
 
-#[test]
-fn seed_9001_storage_and_node_guard() {
-    // Recorded complete count, not a reconstruction from the smaller UTG fixture.
+fn seed_9001_estimate_and_profile() -> (TreeEstimate, MemoryProfile) {
+    // Recorded complete count for seed 9001 (holdout_bounty_aggro / extended / base, hand 1):
+    // 34,118,032 nodes (16,216,726 action nodes, 17,901,306 terminals), 46,127,577,912 B tables.
     let mut est = estimate_tree(&three([30.0, 10.0, 30.0], &[2.5])).unwrap();
     assert_eq!(est.temporary_table_bytes(), Some(0));
     est.nodes = 34_118_032;
+    est.action_nodes = 16_216_726;
     est.arena_len = (est.nodes - 1) * NUM_CLASSES as u64;
+    est.truncated = false;
+    let profile = MemoryProfile {
+        seats: 8,
+        has_icm: true,
+        has_bounties: true,
+        has_leafnet: true,
+        threads: 2,
+    };
+    (est, profile)
+}
+
+#[test]
+fn seed_9001_storage_and_admission_budgets() {
+    let (mut est, profile) = seed_9001_estimate_and_profile();
     assert_eq!(est.temporary_table_bytes(), Some(46_127_577_912));
-    // Even if all physical memory were available, the node guard still wins.
-    let mb = 34_254_135_296.0 / (1024.0 * 1024.0) * 0.40;
-    let err = est.reserve_tree((mb * 830.0) as u64, mb).err().unwrap();
-    assert!(err.contains("node limit"));
+    assert!(est.file_tables());
+
+    // 1. Sufficient resident RAM and temporary disk: file-backed storage is reachable
+    //    with standard settings (no PREFLOP_MAX_* overrides).
+    let sufficient = AdmissionPolicy::for_test(34_254_135_296, Some(64 * GIB));
+    assert!(
+        sufficient.walk_cap(profile) > est.nodes,
+        "walk_cap {} must reach seed 9001 ({}) without truncating",
+        sufficient.walk_cap(profile),
+        est.nodes
+    );
+    let storage = if est.file_tables() {
+        TableStorage::File
+    } else {
+        TableStorage::Heap
+    };
+    assert_eq!(storage, TableStorage::File);
+    let plan = est.admit(storage, profile, &sufficient).unwrap();
+    assert_eq!(plan.storage, TableStorage::File);
+    assert!(plan.heap_arena_limit_mb.is_none());
+    assert!(plan.node_limit >= est.nodes);
+    assert_eq!(plan.requirements.table_disk_bytes, 46_127_577_912);
+    assert!(plan.requirements.table_resident_bytes > 0);
+    assert!(plan.requirements.table_resident_bytes < plan.requirements.table_disk_bytes);
+    // Tree estimate covers the measured 11,670,543,580 B from #16 plus allocator margin.
+    assert!(plan.requirements.tree_bytes >= 11_670_543_580);
+    assert!(plan.requirements.icm_bytes > 0);
+    assert!(plan.requirements.other_bytes > 0);
+    assert!(
+        plan.requirements.total_resident_bytes().unwrap()
+            <= sufficient.resident_budget_bytes(TableStorage::File)
+    );
+    // Heap storage on the same 32 GiB host is still rejected (existing heap limits kept).
+    assert!(est.admit(TableStorage::Heap, profile, &sufficient).is_err());
+
+    // 2. Insufficient resident RAM (e.g. 18 GiB available RAM, ample disk):
+    //    rejected by the derived safe file node budget before allocation.
+    let low_ram = AdmissionPolicy::for_test(18 * GIB, Some(100 * GIB));
+    let err_low = est
+        .admit(TableStorage::File, profile, &low_ram)
+        .unwrap_err();
+    assert!(err_low.contains("node limit"), "{err_low}");
+
+    // 3. Borderline resident RAM (28 GiB available, ample disk):
+    //    node budget alone passes, but full tree + ICM + resident file pages + runtime
+    //    exceeds the safe resident budget and is rejected before allocation.
+    let tight_ram = AdmissionPolicy::for_test(28 * GIB, Some(100 * GIB));
+    assert!(tight_ram.file_node_limit(profile) >= est.nodes);
+    let err_tight = est
+        .admit(TableStorage::File, profile, &tight_ram)
+        .unwrap_err();
+    assert!(err_tight.contains("resident RAM"), "{err_tight}");
+
+    // 4. Sufficient RAM (48 GiB) but insufficient temporary disk (e.g. 18.33 GiB free):
+    //    rejected before reserving the tree or touching the disk.
+    let low_disk = AdmissionPolicy::for_test(48 * GIB, Some(19_686_940_672));
+    let err_disk = est
+        .admit(TableStorage::File, profile, &low_disk)
+        .unwrap_err();
+    assert!(err_disk.contains("temporary volume"), "{err_disk}");
+
+    // 5. Truncated count is never admitted and reports unknown temporary bytes.
     est.truncated = true;
     assert_eq!(est.temporary_table_bytes(), None);
+    let err_trunc = est
+        .admit(TableStorage::File, profile, &sufficient)
+        .unwrap_err();
+    assert!(err_trunc.contains("node limit"), "{err_trunc}");
 }
 
 #[test]
@@ -363,16 +440,75 @@ fn file_tables_match_heap_after_each_update() {
 }
 
 #[test]
+fn constructor_selects_file_storage_before_admission_and_build() {
+    let c = three([30.0, 10.0, 30.0], &[2.5]);
+    // Set heap arena limit to 0 MB while resident RAM (2 GiB) and temp disk (1 GiB) suffice:
+    // - Heap storage must be rejected before build.
+    // - File storage must be selected BEFORE admission, pass both admission and build,
+    //   allocate Arena::File, and run an iteration cleanly.
+    let policy = AdmissionPolicy {
+        avail_ram_bytes: 2 * GIB,
+        heap_arena_limit_mb: 0.0,
+        heap_arena_override: true,
+        explicit_node_limit: None,
+        temp_disk_avail_bytes: Some(GIB),
+    };
+    let heap_err = PreflopSolver::with_storage_policy(c.clone(), table(), |_| false, &policy)
+        .err()
+        .expect("heap storage must be rejected when arena exceeds heap limit");
+    assert!(
+        heap_err.contains("node limit") || heap_err.contains("solver tables"),
+        "{heap_err}"
+    );
+
+    let mut disk = PreflopSolver::with_storage_policy(c.clone(), table(), |_| true, &policy)
+        .expect("file-backed storage must not charge full table bytes to heap limit");
+    assert!(matches!(disk.regrets, Arena::File(_)));
+    assert!(matches!(disk.strat_sum, Arena::File(_)));
+    disk.iterate();
+    assert!(disk.evs().iter().all(|v| v.is_finite()));
+
+    // Insufficient temporary disk space must fail before building or touching the disk.
+    let no_disk = AdmissionPolicy {
+        temp_disk_avail_bytes: Some(1024),
+        ..policy
+    };
+    let disk_err = PreflopSolver::with_storage_policy(c, table(), |_| true, &no_disk)
+        .err()
+        .expect("insufficient temp disk must reject file-backed storage");
+    assert!(disk_err.contains("temporary volume"), "{disk_err}");
+
+    #[cfg(any(target_os = "linux", windows, target_os = "macos"))]
+    assert!(
+        crate::sysmem::avail_temp_disk_bytes().is_some_and(|b| b > 0),
+        "expected positive free bytes on temp volume"
+    );
+}
+
+#[test]
 fn preflight_refuses_before_reserving_the_tree() {
-    let mut est = estimate_tree(&three([30.0, 10.0, 30.0], &[2.5])).unwrap();
-    let error = |e: &TreeEstimate, nodes, mb| e.reserve_tree(nodes, mb).err().unwrap();
-    assert!(error(&est, est.nodes - 1, 2000.0).contains("node limit"));
-    assert!(error(&est, est.nodes, 0.0).contains("solver tables"));
+    let c = three([30.0, 10.0, 30.0], &[2.5]);
+    let profile = MemoryProfile::for_config(&c, 3);
+    let mut est = estimate_tree(&c).unwrap();
+    let heap_err = |e: &TreeEstimate, nodes, mb| {
+        let policy = AdmissionPolicy {
+            avail_ram_bytes: 8 * GIB,
+            heap_arena_limit_mb: mb,
+            heap_arena_override: true,
+            explicit_node_limit: Some(nodes),
+            temp_disk_avail_bytes: Some(64 * GIB),
+        };
+        e.reserve_tree_with(TableStorage::Heap, profile, &policy)
+            .err()
+            .unwrap()
+    };
+    assert!(heap_err(&est, est.nodes - 1, 2000.0).contains("node limit"));
+    assert!(heap_err(&est, est.nodes, 0.0).contains("solver tables"));
     est.truncated = true;
-    assert!(error(&est, u64::MAX, 2000.0).contains("node limit"));
+    assert!(heap_err(&est, u64::MAX, 2000.0).contains("node limit"));
     est.truncated = false;
     est.arena_len = u64::MAX;
-    assert!(error(&est, u64::MAX, f64::MAX).contains("too large"));
+    assert!(heap_err(&est, u64::MAX, f64::MAX).contains("too large"));
 }
 
 #[test]
