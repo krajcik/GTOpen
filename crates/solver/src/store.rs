@@ -201,6 +201,24 @@ impl Store {
         }
     }
 
+    /// Decode a single entry at `offset + elem` without copying the full node block.
+    ///
+    /// # Safety
+    /// Same disjointness contract as [`ArenaBuf::read_at`].
+    #[inline]
+    pub unsafe fn read_f32_at(&self, node_idx: u32, offset: u64, elem: usize) -> f32 {
+        let idx = offset as usize + elem;
+        match self {
+            Store::F32(b) => b.read_at(idx),
+            Store::I16 { q, scale } => {
+                q.read_at(idx) as f32 * (scale.read_at(node_idx as usize) / 32767.0)
+            }
+            Store::U16 { q, scale } => {
+                q.read_at(idx) as f32 * (scale.read_at(node_idx as usize) / 65535.0)
+            }
+        }
+    }
+
     /// Encode `src` into `len` entries at `offset`, refreshing the node scale.
     ///
     /// # Safety

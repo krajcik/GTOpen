@@ -849,3 +849,426 @@ pub fn order_masses(
     use rayon::prelude::*;
     out.par_iter_mut().enumerate().for_each(|(i, o)| work(i, o));
 }
+
+// --- Single-hand zero-allocation terminal evaluation ---------------------
+
+/// Reach mass of the opponents' compatible hand pairs for a single hand
+/// `hand_idx` of player `p`. Matches `compatible_mass(...)[hand_idx]`.
+pub fn compatible_mass_for_hand(
+    spot: &MwSpot,
+    p: usize,
+    hand_idx: usize,
+    reach: [&[f32]; NP],
+) -> f32 {
+    let (q, r) = others(p);
+    let h_mask = spot.hands[p][hand_idx].mask;
+    all_mass_for_hand(spot, q, r, h_mask, reach[q], reach[r], 1.0) as f32
+}
+
+/// Counterfactual value for a single hand `hand_idx` of player `p` at a
+/// terminal node. Matches `terminal_cfv(...)[hand_idx]` without allocating or
+/// sweeping the rest of `p`'s range.
+pub fn terminal_cfv_for_hand(
+    spot: &MwSpot,
+    node: &MwNode,
+    dealt: &[u8],
+    p: usize,
+    hand_idx: usize,
+    reach: [&[f32]; NP],
+) -> f32 {
+    let mut dealt_mask = 0u64;
+    for &c in dealt {
+        dealt_mask |= 1u64 << c;
+    }
+    terminal_cfv_for_hand_f64(spot, node, dealt, dealt_mask, p, hand_idx, reach) as f32
+}
+
+/// Internal `f64` single-hand terminal evaluator accepting a precomputed
+/// `dealt_mask` so chance nodes never need to copy or zero opponent reaches.
+pub(crate) fn terminal_cfv_for_hand_f64(
+    spot: &MwSpot,
+    node: &MwNode,
+    dealt: &[u8],
+    dealt_mask: u64,
+    p: usize,
+    hand_idx: usize,
+    reach: [&[f32]; NP],
+) -> f64 {
+    let h = &spot.hands[p][hand_idx];
+    if h.mask & dealt_mask != 0 {
+        return 0.0;
+    }
+    let pay = spot.payoff_table(node, p);
+    let (q, r) = others(p);
+    let p00 = pay[0][0];
+    let only_all = pay
+        .iter()
+        .all(|row| row.iter().all(|&v| (v - p00).abs() < 1e-12));
+    let mut val = if only_all || node.kind != super::tree::KIND_TERM_SHOWDOWN {
+        all_mass_for_hand(spot, q, r, h.mask | dealt_mask, reach[q], reach[r], p00)
+    } else {
+        let eval = spot.river.get(dealt);
+        showdown_for_hand(spot, eval, p, q, r, hand_idx, reach[q], reach[r], &pay)
+    };
+    if let (Some(icm), super::tree::KIND_TERM_SHOWDOWN) = (&spot.icm, node.kind) {
+        let order = icm.order(node, p);
+        if order != [0.0; 4] {
+            val += icm_order_terms_for_hand(
+                spot,
+                order,
+                node,
+                spot.river.get(dealt),
+                p,
+                q,
+                r,
+                hand_idx,
+                reach,
+            );
+        }
+    }
+    val
+}
+
+#[allow(clippy::too_many_arguments)]
+fn all_mass_for_hand(
+    spot: &MwSpot,
+    q: usize,
+    r: usize,
+    forbid_mask: u64,
+    reach_q: &[f32],
+    reach_r: &[f32],
+    amount: f64,
+) -> f64 {
+    if amount == 0.0 {
+        return 0.0;
+    }
+    let hands_q = &spot.hands[q];
+    let hands_r = &spot.hands[r];
+    let hc_q = &spot.hand_combo[q];
+    let ch_r = &spot.combo_hand[r];
+    let mut sq = SetSums::new();
+    let mut k = 0.0f64;
+    for (j, &w_f32) in reach_q.iter().enumerate() {
+        let w = w_f32 as f64;
+        if w == 0.0 {
+            continue;
+        }
+        let hq = &hands_q[j];
+        if hq.mask & forbid_mask != 0 {
+            continue;
+        }
+        sq.add(hq.c1, hq.c2, w);
+        let jr = ch_r[hc_q[j] as usize];
+        if jr != NO_HAND {
+            k += w * reach_r[jr as usize] as f64;
+        }
+    }
+    if sq.t == 0.0 {
+        return 0.0;
+    }
+    let mut sr = SetSums::new();
+    for (j, &w_f32) in reach_r.iter().enumerate() {
+        let w = w_f32 as f64;
+        if w == 0.0 {
+            continue;
+        }
+        let hr = &hands_r[j];
+        if hr.mask & forbid_mask != 0 {
+            continue;
+        }
+        sr.add(hr.c1, hr.c2, w);
+    }
+    if sr.t == 0.0 {
+        return 0.0;
+    }
+    let mut dot = 0.0f64;
+    for c in 0..52 {
+        dot += sq.s[c] * sr.s[c];
+    }
+    amount * (sq.t * sr.t - dot + k)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn showdown_for_hand(
+    spot: &MwSpot,
+    eval: &MwRiverEval,
+    p: usize,
+    q: usize,
+    r: usize,
+    hand_idx: usize,
+    reach_q: &[f32],
+    reach_r: &[f32],
+    pay: &[[f64; 3]; 3],
+) -> f64 {
+    let h = &spot.hands[p][hand_idx];
+    let sh = eval.rank_pair[h.c1 as usize * 52 + h.c2 as usize];
+    if sh == 0 {
+        return 0.0;
+    }
+    let h_mask = h.mask;
+    let hands_q = &spot.hands[q];
+    let hands_r = &spot.hands[r];
+    let hc_q = &spot.hand_combo[q];
+    let ch_r = &spot.combo_hand[r];
+
+    let mut bq = [SetSums::new(), SetSums::new(), SetSums::new()];
+    let mut br = [SetSums::new(), SetSums::new(), SetSums::new()];
+    let mut k_same = [0.0f64; 3];
+
+    for &(rank, j_u16) in &eval.sorted[q] {
+        let j = j_u16 as usize;
+        let w = reach_q[j] as f64;
+        if w == 0.0 {
+            continue;
+        }
+        let hq = &hands_q[j];
+        if hq.mask & h_mask != 0 {
+            continue;
+        }
+        let cat = if rank < sh {
+            0
+        } else if rank == sh {
+            1
+        } else {
+            2
+        };
+        bq[cat].add(hq.c1, hq.c2, w);
+        let jr = ch_r[hc_q[j] as usize];
+        if jr != NO_HAND {
+            k_same[cat] += w * reach_r[jr as usize] as f64;
+        }
+    }
+    if bq[0].t == 0.0 && bq[1].t == 0.0 && bq[2].t == 0.0 {
+        return 0.0;
+    }
+    for &(rank, j_u16) in &eval.sorted[r] {
+        let j = j_u16 as usize;
+        let w = reach_r[j] as f64;
+        if w == 0.0 {
+            continue;
+        }
+        let hr = &hands_r[j];
+        if hr.mask & h_mask != 0 {
+            continue;
+        }
+        let cat = if rank < sh {
+            0
+        } else if rank == sh {
+            1
+        } else {
+            2
+        };
+        br[cat].add(hr.c1, hr.c2, w);
+    }
+    if br[0].t == 0.0 && br[1].t == 0.0 && br[2].t == 0.0 {
+        return 0.0;
+    }
+
+    let mut v = 0.0f64;
+    for cq in 0..3 {
+        if bq[cq].t == 0.0 {
+            continue;
+        }
+        for cr in 0..3 {
+            let pval = pay[cq][cr];
+            if pval == 0.0 || br[cr].t == 0.0 {
+                continue;
+            }
+            let mut dot = 0.0f64;
+            for c in 0..52 {
+                dot += bq[cq].s[c] * br[cr].s[c];
+            }
+            let k = if cq == cr { k_same[cq] } else { 0.0 };
+            v += pval * (bq[cq].t * br[cr].t - dot + k);
+        }
+    }
+    v
+}
+
+#[allow(clippy::too_many_arguments)]
+fn icm_order_terms_for_hand(
+    spot: &MwSpot,
+    order: [f64; 4],
+    node: &MwNode,
+    eval: &MwRiverEval,
+    p: usize,
+    q: usize,
+    r: usize,
+    hand_idx: usize,
+    reach: [&[f32]; NP],
+) -> f64 {
+    let h = &spot.hands[p][hand_idx];
+    let sh = eval.rank_pair[h.c1 as usize * 52 + h.c2 as usize];
+    if sh == 0 {
+        return 0.0;
+    }
+    let h_mask = h.mask;
+    let mut corr = 0.0f64;
+    if node.live & (1 << p) == 0 {
+        if order[0] != 0.0 || order[1] != 0.0 {
+            let (w, t) = order_mass_for_hand(
+                spot, eval, q, r, h_mask, reach[q], reach[r], NEG_INF, POS_INF,
+            );
+            corr += order[0] * w + order[1] * t;
+        }
+    } else {
+        if order[0] != 0.0 || order[1] != 0.0 {
+            let (w, t) = order_mass_for_hand(
+                spot, eval, q, r, h_mask, reach[q], reach[r], sh as i64, POS_INF,
+            );
+            corr += order[0] * w + order[1] * t;
+        }
+        if order[2] != 0.0 || order[3] != 0.0 {
+            let (w, t) = order_mass_for_hand(
+                spot, eval, q, r, h_mask, reach[q], reach[r], NEG_INF, sh as i64,
+            );
+            corr += order[2] * w + order[3] * t;
+        }
+    }
+    corr
+}
+
+#[allow(clippy::too_many_arguments)]
+fn order_mass_for_hand(
+    spot: &MwSpot,
+    eval: &MwRiverEval,
+    q: usize,
+    r: usize,
+    h_mask: u64,
+    reach_q: &[f32],
+    reach_r: &[f32],
+    lo: i64,
+    hi: i64,
+) -> (f64, f64) {
+    let sq = &eval.sorted[q];
+    let sr = &eval.sorted[r];
+    let hands_q = &spot.hands[q];
+    let hands_r = &spot.hands[r];
+    let hc_q = &spot.hand_combo[q];
+    let ch_r = &spot.combo_hand[r];
+
+    let mut iq = sq.partition_point(|&(s, _)| (s as i64) <= lo);
+    let mut ir = sr.partition_point(|&(s, _)| (s as i64) <= lo);
+    let mut below_r = SetSums::new();
+    let mut w = 0.0f64;
+    let mut t = 0.0f64;
+
+    while iq < sq.len() && (sq[iq].0 as i64) < hi {
+        let s = sq[iq].0;
+        while ir < sr.len() && sr[ir].0 < s {
+            let j = sr[ir].1 as usize;
+            let wr = reach_r[j] as f64;
+            if wr != 0.0 {
+                let hr = &hands_r[j];
+                if hr.mask & h_mask == 0 {
+                    below_r.add(hr.c1, hr.c2, wr);
+                }
+            }
+            ir += 1;
+        }
+        let mut iq_end = iq + 1;
+        while iq_end < sq.len() && sq[iq_end].0 == s {
+            iq_end += 1;
+        }
+        let mut ir_end = ir;
+        while ir_end < sr.len() && sr[ir_end].0 == s {
+            ir_end += 1;
+        }
+
+        if below_r.t != 0.0 {
+            for &(_, j_u16) in &sq[iq..iq_end] {
+                let j = j_u16 as usize;
+                let wq = reach_q[j] as f64;
+                if wq == 0.0 {
+                    continue;
+                }
+                let hq = &hands_q[j];
+                if hq.mask & h_mask != 0 {
+                    continue;
+                }
+                w += wq * (below_r.t - below_r.s[hq.c1 as usize] - below_r.s[hq.c2 as usize]);
+            }
+        }
+
+        if ir < ir_end {
+            let nq = iq_end - iq;
+            let nr = ir_end - ir;
+            if nq * nr <= 32 {
+                for &(_, jq_u16) in &sq[iq..iq_end] {
+                    let jq = jq_u16 as usize;
+                    let wq = reach_q[jq] as f64;
+                    if wq == 0.0 {
+                        continue;
+                    }
+                    let hq = &hands_q[jq];
+                    if hq.mask & h_mask != 0 {
+                        continue;
+                    }
+                    let forbid = h_mask | hq.mask;
+                    for &(_, jr_u16) in &sr[ir..ir_end] {
+                        let jr = jr_u16 as usize;
+                        let wr = reach_r[jr] as f64;
+                        if wr != 0.0 && hands_r[jr].mask & forbid == 0 {
+                            t += wq * wr;
+                        }
+                    }
+                }
+            } else {
+                let mut eq_q = SetSums::new();
+                let mut eq_r = SetSums::new();
+                let mut k_eq = 0.0f64;
+                for &(_, jq_u16) in &sq[iq..iq_end] {
+                    let jq = jq_u16 as usize;
+                    let wq = reach_q[jq] as f64;
+                    if wq == 0.0 {
+                        continue;
+                    }
+                    let hq = &hands_q[jq];
+                    if hq.mask & h_mask != 0 {
+                        continue;
+                    }
+                    eq_q.add(hq.c1, hq.c2, wq);
+                    let jr = ch_r[hc_q[jq] as usize];
+                    if jr != NO_HAND {
+                        k_eq += wq * reach_r[jr as usize] as f64;
+                    }
+                }
+                if eq_q.t != 0.0 {
+                    for &(_, jr_u16) in &sr[ir..ir_end] {
+                        let jr = jr_u16 as usize;
+                        let wr = reach_r[jr] as f64;
+                        if wr == 0.0 {
+                            continue;
+                        }
+                        let hr = &hands_r[jr];
+                        if hr.mask & h_mask != 0 {
+                            continue;
+                        }
+                        eq_r.add(hr.c1, hr.c2, wr);
+                    }
+                    if eq_r.t != 0.0 {
+                        let mut dot = 0.0f64;
+                        for c in 0..52 {
+                            dot += eq_q.s[c] * eq_r.s[c];
+                        }
+                        t += eq_q.t * eq_r.t - dot + k_eq;
+                    }
+                }
+            }
+            for &(_, jr_u16) in &sr[ir..ir_end] {
+                let jr = jr_u16 as usize;
+                let wr = reach_r[jr] as f64;
+                if wr != 0.0 {
+                    let hr = &hands_r[jr];
+                    if hr.mask & h_mask == 0 {
+                        below_r.add(hr.c1, hr.c2, wr);
+                    }
+                }
+            }
+            ir = ir_end;
+        }
+        iq = iq_end;
+    }
+
+    (w, t)
+}

@@ -2449,3 +2449,60 @@ fn bench_8max_pko_iterations() {
         println!("[utg_open] iter {it}: {:.3}s", t1.elapsed().as_secs_f64());
     }
 }
+
+#[test]
+fn eight_max_unequal_two_group_pko_matches_reference() {
+    let payouts: Vec<f64> = (0..12)
+        .map(|i| {
+            if i == 0 {
+                50000.0
+            } else {
+                35714.0 - i as f64 * 1500.0
+            }
+        })
+        .collect();
+    let c = cfg(serde_json::json!({
+        "positions": ["UTG","UTG1","LJ","HJ","CO","BTN","SB","BB"],
+        "stack": 127.85,
+        "stacks": [94.85, 112.35, 83.85, 127.85, 76.35, 103.85, 91.35, 108.35],
+        "posts": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.5, 1.0],
+        "ante": 0.15,
+        "limp": false,
+        "open_raises": [2.0],
+        "open_raises_by_seat": [[2.0],[],[],[],[],[],[],[]],
+        "raise_mults": [3.0],
+        "raise_mults_by_seat": [[],[],[],[],[],[3.0],[],[]],
+        "max_raises": 2,
+        "call_only_seats": [1, 2, 3, 4, 6, 7],
+        "add_allin": true,
+        "allin_threshold": 1.0,
+        "rake_pct": 0.0,
+        "rake_cap": 0.0,
+        "card_removal": true,
+        "realization": "leafnet",
+        "leaf_net": "v4",
+        "leaf_net_icm": "v1",
+        "icm": {
+            "payouts": payouts,
+            "field_groups": [
+                {"count": 14, "stack": 82.5},
+                {"count": 12, "stack": 118.5}
+            ],
+            "stack_off": 0.4,
+            "clockwise_bust_order": true,
+            "bounties": {
+                "seats": [5000.0, 5000.0, 7500.0, 5000.0, 6250.0, 5000.0, 5000.0, 8750.0],
+                "elsewhere": 26.0 * 5000.0,
+                "paid": 0.5
+            }
+        }
+    }));
+    let mut s1 = PreflopSolver::new(c.clone(), exact_table()).unwrap();
+    assert_matches_unaccelerated_reference(&s1, "8max_unequal_2g_pko");
+    let mut s2 = PreflopSolver::new(c, exact_table()).unwrap();
+    for _ in 0..2 {
+        s1.iterate();
+        s2.iterate();
+    }
+    assert_eq!(s1.arena_snapshot(), s2.arena_snapshot());
+}

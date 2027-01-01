@@ -549,6 +549,449 @@ fn normalize_groups(groups: &[Group]) -> Vec<Group> {
     out
 }
 
+const GL16_HALF_X: [f64; 8] = [
+    0.09501250983763744,
+    0.2816035507792589,
+    0.45801677765722737,
+    0.6178762444026438,
+    0.7554044083550031,
+    0.8656312023878316,
+    0.9445750230732326,
+    0.9894009349916499,
+];
+const GL16_HALF_W: [f64; 8] = [
+    0.18945061045506859,
+    0.1826034150449236,
+    0.16915651939500262,
+    0.14959598881657665,
+    0.12462897125553395,
+    0.095158511682493,
+    0.06225352393864761,
+    0.027152459411754055,
+];
+const GL32_HALF_X: [f64; 16] = [
+    0.04830766568773832,
+    0.1444719615827965,
+    0.23928736225213706,
+    0.33186860228212767,
+    0.42135127613063533,
+    0.5068999089322294,
+    0.5877157572407623,
+    0.6630442669302152,
+    0.7321821187402897,
+    0.7944837959679424,
+    0.84936761373257,
+    0.8963211557660521,
+    0.9349060759377397,
+    0.9647622555875064,
+    0.9856115115452683,
+    0.9972638618494816,
+];
+const GL32_HALF_W: [f64; 16] = [
+    0.09654008851472758,
+    0.0956387200792746,
+    0.09384439908080439,
+    0.09117387869576371,
+    0.08765209300440369,
+    0.08331192422694662,
+    0.07819389578707012,
+    0.0723457941088482,
+    0.0658222227763616,
+    0.05868409347853546,
+    0.05099805926237596,
+    0.042835898022226926,
+    0.03427386291302163,
+    0.02539206530926273,
+    0.016274394730906486,
+    0.007018610009470362,
+];
+
+/// Lanczos approximation of ln(Gamma(z)) for z >= 1.0 (relative accuracy ~1e-15).
+#[inline]
+fn ln_gamma(z: f64) -> f64 {
+    const P: [f64; 9] = [
+        0.9999999999998099,
+        676.5203681218851,
+        -1259.1392167224028,
+        771.3234287776531,
+        -176.6150291621406,
+        12.507343278686905,
+        -0.13857109526572012,
+        9.984369578019572e-06,
+        1.5056327351493116e-07,
+    ];
+    let zm = z - 1.0;
+    let mut x = P[0];
+    for (i, &c) in P[1..].iter().enumerate() {
+        x += c / (zm + (i + 1) as f64);
+    }
+    let t = zm + 7.5;
+    0.5 * std::f64::consts::TAU.ln() + (zm + 0.5) * t.ln() - t + x.ln()
+}
+
+/// Precomputed quadrature node for the exponential-clock race representation of
+/// Malmuth–Harville:
+///
+///   EV_i = int_0^inf s_i exp(-s_i t) sum_{k=0}^{n-1} P(table\{i} finished = k by t) W(t)[k] dt
+///
+/// where `W(t)[k] = sum_{j=0}^{places-1-k} payouts[k + j] * P(field finished = j by t)`
+/// depends ONLY on the off-table field groups and payouts and is shared across
+/// all terminal stack configurations in a batch.
+#[derive(Clone, Copy)]
+struct QuadNode {
+    t: f64,
+    wt: f64,
+    w: [f64; 9],
+}
+
+/// Compute truncated PMF `pmf[j] = P(field finished = j by t)` for `0 <= j < places`.
+/// Returns total probability mass in `[0, places)`.
+fn field_pmf(
+    groups: &[Group],
+    places: usize,
+    t: f64,
+    pmf: &mut Vec<f64>,
+    binom: &mut Vec<f64>,
+    next: &mut Vec<f64>,
+) -> f64 {
+    pmf.clear();
+    pmf.resize(places, 0.0);
+    pmf[0] = 1.0;
+    let mut active_lo = 0usize;
+    let mut active_hi = 0usize;
+    for &g in groups {
+        if g.count == 0 || g.stack <= 0.0 {
+            continue;
+        }
+        let x = g.stack * t;
+        if x == 0.0 {
+            continue;
+        }
+        let q = (-x).exp();
+        let p = if x < 1e-4 { -(-x).exp_m1() } else { 1.0 - q };
+        if p == 0.0 {
+            continue;
+        }
+        if q == 0.0 {
+            if active_lo + g.count >= places {
+                pmf.fill(0.0);
+                return 0.0;
+            }
+            next.clear();
+            next.resize(places, 0.0);
+            let new_lo = active_lo + g.count;
+            let new_hi = (active_hi + g.count).min(places - 1);
+            for j in active_lo..=active_hi.min(places - 1 - g.count) {
+                next[j + g.count] = pmf[j];
+            }
+            std::mem::swap(pmf, next);
+            active_lo = new_lo;
+            active_hi = new_hi;
+            continue;
+        }
+        let kmax = g.count.min(places - 1 - active_lo);
+        let k0 = (((g.count + 1) as f64 * p) as usize).min(kmax);
+        let log_p0 = ln_gamma((g.count + 1) as f64)
+            - ln_gamma((k0 + 1) as f64)
+            - ln_gamma((g.count - k0 + 1) as f64)
+            + (k0 as f64) * p.ln()
+            + ((g.count - k0) as f64) * q.ln();
+        if log_p0 < -740.0 {
+            pmf.fill(0.0);
+            return 0.0;
+        }
+        binom.clear();
+        binom.resize(kmax + 1, 0.0);
+        let p0 = log_p0.exp();
+        binom[k0] = p0;
+        let mut b_hi = k0;
+        let ratio = p / q;
+        let mut val = p0;
+        for k in k0..kmax {
+            val *= (g.count - k) as f64 / (k + 1) as f64 * ratio;
+            if val < 1e-300 {
+                break;
+            }
+            binom[k + 1] = val;
+            b_hi = k + 1;
+        }
+        let mut b_lo = k0;
+        let inv_ratio = q / p;
+        let mut val = p0;
+        for k in (1..=k0).rev() {
+            val *= k as f64 / (g.count - k + 1) as f64 * inv_ratio;
+            if val < 1e-300 {
+                break;
+            }
+            binom[k - 1] = val;
+            b_lo = k - 1;
+        }
+        let new_lo = active_lo + b_lo;
+        if new_lo >= places {
+            pmf.fill(0.0);
+            return 0.0;
+        }
+        let new_hi = (active_hi + b_hi).min(places - 1);
+        next.clear();
+        next.resize(places, 0.0);
+        for i in active_lo..=active_hi {
+            let pi = pmf[i];
+            if pi == 0.0 {
+                continue;
+            }
+            let j_end = b_hi.min(places - 1 - i);
+            if b_lo <= j_end {
+                let dst = &mut next[i + b_lo..=i + j_end];
+                let src = &binom[b_lo..=j_end];
+                for (d, &b) in dst.iter_mut().zip(src) {
+                    *d += pi * b;
+                }
+            }
+        }
+        std::mem::swap(pmf, next);
+        active_lo = new_lo;
+        active_hi = new_hi;
+    }
+    pmf[active_lo..=active_hi].iter().sum()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_field_weights(
+    groups: &[Group],
+    payouts: &[f64],
+    places: usize,
+    t: f64,
+    max_n: usize,
+    pmf: &mut Vec<f64>,
+    binom: &mut Vec<f64>,
+    next: &mut Vec<f64>,
+) -> [f64; 9] {
+    let mut w = [0.0f64; 9];
+    let mass = field_pmf(groups, places, t, pmf, binom, next);
+    if mass == 0.0 {
+        return w;
+    }
+    for k in 0..max_n.min(places) {
+        let len = places - k;
+        let mut acc = 0.0f64;
+        for j in 0..len {
+            acc += payouts[k + j] * pmf[j];
+        }
+        w[k] = acc;
+    }
+    w
+}
+
+/// Build an adaptive Gauss–Legendre quadrature table shared across all items in a batch.
+/// Returns `None` if the quadrature would need too many nodes or isn't applicable.
+fn build_mh_quad_nodes(
+    groups: &[Group],
+    payouts: &[f64],
+    s_min: f64,
+    s_hi: f64,
+    max_n: usize,
+) -> Option<Vec<QuadNode>> {
+    if groups.is_empty() || max_n == 0 || max_n > 9 || s_hi <= 0.0 {
+        return None;
+    }
+    let field_count: usize = groups.iter().map(|g| g.count).sum();
+    let field_chips: f64 = groups.iter().map(|g| g.stack * g.count as f64).sum();
+    if field_count == 0 || field_chips <= 0.0 {
+        return None;
+    }
+    let places = payouts.len().min(max_n + field_count);
+    if places < 2 {
+        return None;
+    }
+    let p_max = payouts[..places]
+        .iter()
+        .map(|v| v.abs())
+        .fold(0.0f64, f64::max);
+    if p_max == 0.0 {
+        return Some(Vec::new());
+    }
+
+    let mut pmf = Vec::with_capacity(places);
+    let mut binom = Vec::with_capacity(places);
+    let mut next = Vec::with_capacity(places);
+
+    // Round s_hi up and s_min down to powers of two so the quadrature grid is
+    // maximally stable across batches from the same tournament hand.
+    let s_hi_q = 2.0f64.powi(s_hi.log2().ceil() as i32);
+    let t_max = if field_count >= places {
+        let mut t = (places as f64).max(1.0) / field_chips;
+        let mut guard = 0;
+        while field_pmf(groups, places, t, &mut pmf, &mut binom, &mut next) > 1e-16 {
+            t *= 2.0;
+            guard += 1;
+            if !t.is_finite() || guard > 100 {
+                return None;
+            }
+        }
+        let mut lo = 0.0f64;
+        let mut hi = t;
+        for _ in 0..20 {
+            let mid = 0.5 * (lo + hi);
+            if field_pmf(groups, places, mid, &mut pmf, &mut binom, &mut next) > 1e-16 {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        hi
+    } else {
+        if s_min <= 0.0 || s_hi / s_min > 1e6 {
+            return None;
+        }
+        let s_min_q = 2.0f64.powi(s_min.log2().floor() as i32);
+        42.0 / s_min_q
+    };
+    if !t_max.is_finite() || t_max <= 0.0 {
+        return None;
+    }
+
+    let s_lo = s_min.max(1.0 / t_max);
+    let s_mid = (s_lo * s_hi_q).sqrt();
+    let tol = 1e-13f64;
+    let last_k = (max_n - 1).min(places - 1);
+
+    let mut eval_rule =
+        |a: f64, b: f64, half_x: &[f64], half_w: &[f64], out: &mut Vec<QuadNode>| -> [f64; 5] {
+            out.clear();
+            let mid = 0.5 * (a + b);
+            let half = 0.5 * (b - a);
+            let mut f = [0.0f64; 5];
+            for (&hx, &hw) in half_x.iter().zip(half_w) {
+                let wt = half * hw;
+                for sign in [-1.0f64, 1.0f64] {
+                    let t = mid + sign * half * hx;
+                    let w = compute_field_weights(
+                        groups, payouts, places, t, max_n, &mut pmf, &mut binom, &mut next,
+                    );
+                    out.push(QuadNode { t, wt, w });
+                    let e_lo = (-s_lo * t).exp();
+                    let e_mid = (-s_mid * t).exp();
+                    let e_hi = (-s_hi_q * t).exp();
+                    f[0] += wt * s_lo * e_lo * w[0];
+                    f[1] += wt * s_mid * e_mid * w[0];
+                    f[2] += wt * s_hi_q * e_hi * w[0];
+                    f[3] += wt * s_lo * e_lo * w[last_k];
+                    f[4] += wt * s_hi_q * e_hi * w[last_k];
+                }
+            }
+            f
+        };
+
+    let mut out_nodes: Vec<QuadNode> = Vec::with_capacity(96);
+    let mut stack: Vec<(f64, f64, u8)> = Vec::new();
+    // Initial geometric partition from 8 / s_hi_q up to t_max
+    let mut segs: Vec<(f64, f64)> = Vec::new();
+    let mut a = 0.0f64;
+    let mut b = t_max.min(8.0 / s_hi_q);
+    while b < t_max {
+        segs.push((a, b));
+        a = b;
+        b = t_max.min(a * 4.0);
+    }
+    segs.push((a, t_max));
+    for &(sa, sb) in segs.iter().rev() {
+        stack.push((sa, sb, 0));
+    }
+
+    let mut pts16 = Vec::with_capacity(16);
+    let mut pts32 = Vec::with_capacity(32);
+    while let Some((sa, sb, depth)) = stack.pop() {
+        let f16 = eval_rule(sa, sb, &GL16_HALF_X, &GL16_HALF_W, &mut pts16);
+        let f32 = eval_rule(sa, sb, &GL32_HALF_X, &GL32_HALF_W, &mut pts32);
+        let mut err = 0.0f64;
+        for k in 0..5 {
+            err = err.max((f16[k] - f32[k]).abs() / p_max);
+        }
+        if err <= tol || depth >= 12 || (sb - sa) <= 1e-14 * t_max {
+            let chosen = if err <= tol * 0.05 { &pts16 } else { &pts32 };
+            for &nd in chosen {
+                if nd.w[..max_n].iter().any(|&v| v != 0.0) {
+                    out_nodes.push(nd);
+                }
+            }
+            if out_nodes.len() > 512 {
+                return None;
+            }
+        } else {
+            let sm = 0.5 * (sa + sb);
+            stack.push((sm, sb, depth + 1));
+            stack.push((sa, sm, depth + 1));
+        }
+    }
+    Some(out_nodes)
+}
+
+/// Evaluate exact Malmuth–Harville EVs for one table stack configuration of length `N`
+/// using the shared field quadrature table and division-free prefix/suffix-folded `W`.
+#[inline]
+fn eval_item_quad_n<const N: usize>(stacks: &[f64], nodes: &[QuadNode]) -> Vec<f64> {
+    let mut s = [0.0f64; N];
+    s.copy_from_slice(stacks);
+    let mut ev = [0.0f64; N];
+    let mut pref = [[0.0f64; N]; N];
+    let mut r = [0.0f64; N];
+    let mut qs = [0.0f64; N];
+    let mut ps = [0.0f64; N];
+    for nd in nodes {
+        let t = nd.t;
+        let wt = nd.wt;
+        for i in 0..N {
+            let x = s[i] * t;
+            let q = (-x).exp();
+            qs[i] = q;
+            ps[i] = if x < 1e-4 { -(-x).exp_m1() } else { 1.0 - q };
+        }
+        // Forward prefix polynomials: pref[i][0..=i] = prod_{j < i} (q_j + p_j z)
+        pref[0][0] = 1.0;
+        for i in 0..N - 1 {
+            let qi = qs[i];
+            let pi = ps[i];
+            pref[i + 1][0] = pref[i][0] * qi;
+            for a in 1..=i {
+                pref[i + 1][a] = pref[i][a] * qi + pref[i][a - 1] * pi;
+            }
+            pref[i + 1][i + 1] = pref[i][i] * pi;
+        }
+        // Backward suffix-folded W: r[a] = sum_b suff[i+1][b] * W[a + b]
+        r.copy_from_slice(&nd.w[..N]);
+        for i in (0..N).rev() {
+            let mut val = 0.0f64;
+            for a in 0..=i {
+                val += pref[i][a] * r[a];
+            }
+            ev[i] += wt * s[i] * qs[i] * val;
+            if i > 0 {
+                let qi = qs[i];
+                let pi = ps[i];
+                for a in 0..i {
+                    r[a] = qi * r[a] + pi * r[a + 1];
+                }
+            }
+        }
+    }
+    ev.to_vec()
+}
+
+fn eval_item_quad(stacks: &[f64], nodes: &[QuadNode]) -> Vec<f64> {
+    match stacks.len() {
+        1 => eval_item_quad_n::<1>(stacks, nodes),
+        2 => eval_item_quad_n::<2>(stacks, nodes),
+        3 => eval_item_quad_n::<3>(stacks, nodes),
+        4 => eval_item_quad_n::<4>(stacks, nodes),
+        5 => eval_item_quad_n::<5>(stacks, nodes),
+        6 => eval_item_quad_n::<6>(stacks, nodes),
+        7 => eval_item_quad_n::<7>(stacks, nodes),
+        8 => eval_item_quad_n::<8>(stacks, nodes),
+        9 => eval_item_quad_n::<9>(stacks, nodes),
+        _ => unreachable!(),
+    }
+}
+
 /// Exact parallel batch evaluation of `malmuth_harville_groups(item, groups, payouts).0`.
 pub(crate) fn malmuth_harville_batch(
     items: &[&[f64]],
@@ -559,6 +1002,42 @@ pub(crate) fn malmuth_harville_batch(
         return Vec::new();
     }
     let norm = normalize_groups(groups);
+    // Exponential-clock race quadrature: shared field-weight table `W(t)` for any
+    // number of off-table groups (1, 2, 3, ...), evaluated in O(Q * n^2) per item
+    // to ~1e-13..1e-14 accuracy (replacing O(2^n * prod(c_g)) DP per item).
+    if !norm.is_empty() && payouts.len() >= 2 {
+        let mut max_n = 0usize;
+        let mut s_min = f64::INFINITY;
+        let mut s_hi = 0.0f64;
+        let mut eligible = true;
+        for &item in items {
+            let n = item.len();
+            if n == 0 || n > 9 {
+                eligible = false;
+                break;
+            }
+            max_n = max_n.max(n);
+            for &s in item {
+                if s <= 0.0 || !s.is_finite() {
+                    eligible = false;
+                    break;
+                }
+                s_min = s_min.min(s);
+                s_hi = s_hi.max(s);
+            }
+            if !eligible {
+                break;
+            }
+        }
+        if eligible {
+            if let Some(nodes) = build_mh_quad_nodes(&norm, payouts, s_min, s_hi, max_n) {
+                return items
+                    .par_iter()
+                    .map(|&item| eval_item_quad(item, &nodes))
+                    .collect();
+            }
+        }
+    }
     if norm.len() == 1 && norm[0].count >= 2 && norm[0].stack > 0.0 && payouts.len() >= 2 {
         let g = norm[0];
         let g_bits = canonical_f64_bits(g.stack);
@@ -1403,5 +1882,157 @@ mod tests {
             out[1][1] > out[1][0],
             "1-chip deeper stack must have higher ICM equity"
         );
+    }
+
+    #[test]
+    fn malmuth_harville_batch_multi_group_itm_and_extremes_match_reference() {
+        let two_g = [
+            Group {
+                stack: 82.5,
+                count: 14,
+            },
+            Group {
+                stack: 118.5,
+                count: 12,
+            },
+        ];
+        let three_g = [
+            Group {
+                stack: 40.0,
+                count: 5,
+            },
+            Group {
+                stack: 90.0,
+                count: 5,
+            },
+            Group {
+                stack: 150.0,
+                count: 5,
+            },
+        ];
+        let itm_g = [
+            Group {
+                stack: 50.0,
+                count: 6,
+            },
+            Group {
+                stack: 120.0,
+                count: 6,
+            },
+        ];
+        let bubble_g = [
+            Group {
+                stack: 50.0,
+                count: 10,
+            },
+            Group {
+                stack: 100.0,
+                count: 10,
+            },
+        ];
+
+        let pay_18: Vec<f64> = (0..18)
+            .map(|i| {
+                if i == 0 {
+                    50000.0
+                } else {
+                    35714.0 - i as f64 * 1000.0
+                }
+            })
+            .collect();
+        let pay_10 = vec![
+            500.0, 300.0, 200.0, 120.0, 80.0, 50.0, 40.0, 30.0, 20.0, 10.0,
+        ];
+        let mut pay_itm = vec![1000.0, 600.0, 400.0, 300.0, 200.0];
+        pay_itm.extend(std::iter::repeat_n(100.0, 15));
+        let pay_bubble = vec![100.0; 15];
+
+        type Case<'a> = (&'a str, Vec<Vec<f64>>, Vec<Group>, Vec<f64>);
+        let cases: Vec<Case<'_>> = vec![
+            (
+                "8max_2g_unequal",
+                vec![
+                    vec![76.35, 83.85, 91.35, 94.85, 103.85, 108.35, 112.35, 127.85],
+                    vec![10.0, 20.0, 50.0, 80.0, 100.0, 150.0, 200.0, 300.0],
+                    vec![0.001, 0.5, 2.0, 10.0, 50.0, 100.0, 250.0, 800.0],
+                ],
+                two_g.to_vec(),
+                pay_18,
+            ),
+            (
+                "6max_3g_unequal",
+                vec![
+                    vec![15.0, 35.0, 60.0, 90.0, 140.0, 220.0],
+                    vec![40.0, 40.0, 90.0, 150.0],
+                ],
+                three_g.to_vec(),
+                pay_10,
+            ),
+            (
+                "8max_itm_2g",
+                vec![
+                    vec![10.0, 25.0, 40.0, 60.0, 85.0, 120.0, 180.0, 250.0],
+                    vec![0.01, 25.0, 40.0, 60.0, 85.0, 120.0, 180.0, 250.0],
+                ],
+                itm_g.to_vec(),
+                pay_itm,
+            ),
+            (
+                "8max_bubble_2g",
+                vec![
+                    vec![10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0],
+                    vec![0.001, 10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 500.0],
+                ],
+                bubble_g.to_vec(),
+                pay_bubble,
+            ),
+            (
+                "2g_deep_one_chip",
+                vec![
+                    vec![20_000_000.0, 20_000_000.0, 15_000_000.0],
+                    vec![20_000_000.0, 20_000_001.0, 15_000_000.0],
+                ],
+                vec![
+                    Group {
+                        stack: 18_000_000.0,
+                        count: 5,
+                    },
+                    Group {
+                        stack: 24_000_000.0,
+                        count: 5,
+                    },
+                ],
+                vec![500.0, 300.0, 200.0, 100.0],
+            ),
+        ];
+
+        for (label, batch, groups, payouts) in cases {
+            let slices: Vec<&[f64]> = batch.iter().map(Vec::as_slice).collect();
+            let got = malmuth_harville_batch(&slices, &groups, &payouts);
+            let cached_cold = malmuth_harville_cached_batch(&slices, &groups, &payouts);
+            let cached_warm = malmuth_harville_cached_batch(&slices, &groups, &payouts);
+            let scale = payouts.iter().sum::<f64>().max(1.0);
+            for (i, s) in batch.iter().enumerate() {
+                let (ref_ev, _) = reference_mh_groups(s, &groups, &payouts);
+                for j in 0..s.len() {
+                    let diff = (got[i][j] - ref_ev[j]).abs();
+                    assert!(
+                        diff <= 1e-11 * scale,
+                        "{label}[{i}][{j}]: got={} ref={} diff={diff:.3e} scale={scale}",
+                        got[i][j],
+                        ref_ev[j]
+                    );
+                    assert_eq!(
+                        cached_cold[i][j].to_bits(),
+                        cached_warm[i][j].to_bits(),
+                        "{label}[{i}][{j}] cache non-determinism"
+                    );
+                    assert!(
+                        (cached_cold[i][j] - ref_ev[j]).abs() <= 1e-11 * scale,
+                        "{label}[{i}][{j}] cached mismatch"
+                    );
+                }
+            }
+        }
     }
 }

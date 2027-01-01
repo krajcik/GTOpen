@@ -1589,3 +1589,206 @@ fn icm_cache_memory_and_lookup_bench() {
         );
     }
 }
+
+#[test]
+fn single_hand_query_matches_node_values_and_node_view_with_icm_bounties_and_iso() {
+    use super::eval::{compatible_mass, compatible_mass_for_hand};
+    use super::query;
+    use crate::icm::bounty::Bounties;
+    use crate::icm::postflop::PostflopIcm;
+    use crate::preflop::icm::FieldGroup;
+    use crate::query::PathStep;
+
+    let ranges = [
+        "AA,KK,QQ,AKs,QJs,98s,65s",
+        "TT,99,AQs,KJs,87s,AQo",
+        "88,77,AJs,QTs,76s,KQo",
+    ];
+    let flop_s = crate::tree::StreetSizing {
+        bet: crate::tree::parse_sizes("50,a").unwrap(),
+        raise: crate::tree::parse_sizes("a").unwrap(),
+        donk: crate::tree::parse_sizes("50,a").unwrap(),
+    };
+    let turn_s = crate::tree::StreetSizing {
+        bet: crate::tree::parse_sizes("a").unwrap(),
+        raise: vec![],
+        donk: vec![],
+    };
+    let icm = PostflopIcm {
+        payouts: vec![50.0, 30.0, 20.0, 10.0],
+        behind: None,
+        others: vec![20.0, 18.0],
+        field_groups: vec![FieldGroup {
+            count: 5,
+            stack: 20.0,
+        }],
+        bounties: Some(Bounties {
+            start: 5.0,
+            seats: vec![5.0, 7.5, 6.0],
+            elsewhere: 30.0,
+            paid: 0.5,
+        }),
+    };
+    let cfg = MwSpotConfig {
+        board: "AhKh7c".to_string(),
+        ranges: ranges.map(str::to_string),
+        tree: MwTreeConfig {
+            starting_pot: 6.0,
+            stacks: [15.0, 20.0, 12.0],
+            sizing: std::array::from_fn(|_| {
+                [
+                    flop_s.clone(),
+                    turn_s.clone(),
+                    crate::tree::StreetSizing::default(),
+                ]
+            }),
+            allin_threshold: 1.0,
+            add_allin: false,
+            max_raises: 1,
+            rake_pct: 0.0,
+            rake_cap: 0.0,
+            icm: Some(icm),
+        },
+        seats: None,
+    };
+    let spot = Arc::new(MwSpot::new(cfg).unwrap());
+    assert!(
+        spot.suit_perms.len() > 1,
+        "AhKh7c must exercise suit isomorphism"
+    );
+
+    let paths: Vec<(&str, Vec<PathStep>)> = vec![
+        ("root", vec![]),
+        ("after_check", vec![PathStep::Action { index: 0 }]),
+        (
+            "after_check_bet",
+            vec![PathStep::Action { index: 0 }, PathStep::Action { index: 1 }],
+        ),
+        (
+            "turn_card",
+            vec![
+                PathStep::Action { index: 0 },
+                PathStep::Action { index: 0 },
+                PathStep::Action { index: 0 },
+                PathStep::Card {
+                    card: "5d".to_string(),
+                },
+            ],
+        ),
+    ];
+
+    for storage in [Storage::F32, Storage::Compressed] {
+        for use_iso in [true, false] {
+            let mut solver = MwSolver::new(Arc::clone(&spot), storage);
+            solver.use_isomorphism = use_iso;
+            for _ in 0..2 {
+                solver.iterate();
+            }
+            if use_iso {
+                solver.ensure_symmetric();
+            }
+            // Also verify locked strategy nodes when !use_iso.
+            if !use_iso && storage == Storage::F32 {
+                let n0 = &spot.tree.nodes[0];
+                let na = n0.num_children as usize;
+                let nh = spot.hands[n0.player as usize].len();
+                let mut lock = vec![0f32; na * nh];
+                for i in 0..nh {
+                    lock[i] = 0.7;
+                    lock[nh + i] = 0.3;
+                }
+                solver.locks.insert(0, lock);
+            }
+
+            for (label, path) in &paths {
+                let (idx, reach, dealt) = query::walk(&solver, path).unwrap();
+                let node = &spot.tree.nodes[idx as usize];
+                let player = node.player as usize;
+                let na = node.num_children as usize;
+                let nh = spot.hands[player].len();
+                let rr = [&reach[0][..], &reach[1][..], &reach[2][..]];
+
+                let mut mass_all = vec![0f32; nh];
+                compatible_mass(&spot, player, rr, &mut mass_all);
+                let nv = query::node_view(&solver, path).unwrap();
+                let nv_hands = &nv.players[player].hands;
+
+                for best_response in [false, true] {
+                    let mut full_cfvs = Vec::with_capacity(na);
+                    for a in 0..na {
+                        full_cfvs.push(solver.node_values(
+                            spot.tree.child(node, a),
+                            player,
+                            rr,
+                            dealt,
+                            best_response,
+                        ));
+                    }
+                    // Check every unblocked hand in the acting player's range (all suit classes).
+                    for hi in 0..nh {
+                        if reach[player][hi] == 0.0 {
+                            continue;
+                        }
+                        let h = &spot.hands[player][hi];
+                        let m_one = compatible_mass_for_hand(&spot, player, hi, rr);
+                        assert!(
+                            (m_one - mass_all[hi]).abs() <= 1e-5,
+                            "mass mismatch ({storage:?} iso={use_iso} {label} hi={hi}): {m_one} vs {}",
+                            mass_all[hi]
+                        );
+                        for (a, full_cfv) in full_cfvs.iter().enumerate() {
+                            let one = solver.node_value_for_hand(
+                                spot.tree.child(node, a),
+                                player,
+                                hi,
+                                rr,
+                                dealt,
+                                best_response,
+                            );
+                            let full = full_cfv[hi];
+                            if mass_all[hi] > 0.0 {
+                                let ev_one = one as f64 / mass_all[hi] as f64;
+                                let ev_full = full as f64 / mass_all[hi] as f64;
+                                assert!(
+                                    (ev_one - ev_full).abs() < 1e-5,
+                                    "EV mismatch ({storage:?} iso={use_iso} br={best_response} {label} hi={hi} a={a}): {ev_one} vs {ev_full}"
+                                );
+                            } else {
+                                assert!(
+                                    (one - full).abs() < 1e-5,
+                                    "zero-mass cfv mismatch: {one} vs {full}"
+                                );
+                            }
+                        }
+                        if !best_response && hi % 5 == 0 {
+                            let hv = query::hand_view(&solver, path, h.c2, h.c1).unwrap();
+                            assert_eq!(hv.hand_idx, hi);
+                            assert_eq!(hv.player, player);
+                            assert_eq!(hv.actions.len(), na);
+                            assert!((hv.valid - nv_hands[hi].valid).abs() < 1e-5);
+                            assert!((hv.reach - nv_hands[hi].reach).abs() < 1e-6);
+                            let ref_strat = nv_hands[hi].strategy.as_ref().unwrap();
+                            let ref_evs = nv_hands[hi].evs.as_ref().unwrap();
+                            for a in 0..na {
+                                assert!(
+                                    (hv.strategy[a] - ref_strat[a]).abs() < 1e-6,
+                                    "strategy mismatch: {} vs {}",
+                                    hv.strategy[a],
+                                    ref_strat[a]
+                                );
+                                match (hv.evs[a], ref_evs[a]) {
+                                    (Some(x), Some(y)) => assert!(
+                                        (x - y).abs() < 1e-5,
+                                        "hand_view ev mismatch ({storage:?} iso={use_iso} {label} hi={hi} a={a}): {x} vs {y}"
+                                    ),
+                                    (None, None) => {}
+                                    other => panic!("hand_view ev Option mismatch: {other:?}"),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

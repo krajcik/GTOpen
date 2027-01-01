@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use super::{
-    eval::terminal_cfv,
+    eval::{terminal_cfv, terminal_cfv_for_hand_f64},
     game::MwSpot,
     tree::{MwNode, KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, NP},
 };
@@ -643,6 +643,383 @@ impl MwSolver {
         };
         self.eval_into(node_idx, p, reach, dealt, mode, &mut out);
         out
+    }
+
+    /// Normalized cumulative strategy (or lock) for a single hand `hand_idx` at `node_idx`.
+    /// `out` must have length `node.num_children as usize`.
+    pub fn average_strategy_for_hand(
+        &self,
+        node_idx: u32,
+        node: &MwNode,
+        hand_idx: usize,
+        out: &mut [f32],
+    ) {
+        let p = node.player as usize;
+        let nh = self.spot.hands[p].len();
+        let na = node.num_children as usize;
+        debug_assert_eq!(out.len(), na);
+        if let Some(lock) = self.locks.get(&node_idx) {
+            for (a, dst) in out.iter_mut().enumerate() {
+                *dst = lock[a * nh + hand_idx];
+            }
+            return;
+        }
+        let mut s = 0.0f32;
+        for (a, dst) in out.iter_mut().enumerate() {
+            let v =
+                unsafe { self.strat[p].read_f32_at(node_idx, node.data_offset, a * nh + hand_idx) };
+            *dst = v;
+            s += v;
+        }
+        if s > 0.0 {
+            let inv = 1.0 / s;
+            for dst in out.iter_mut() {
+                *dst *= inv;
+            }
+        } else {
+            let u = 1.0 / na as f32;
+            out.fill(u);
+        }
+    }
+
+    /// Counterfactual value of a single hand `hand_idx` of player `p` at `node_idx`.
+    /// Matches `self.node_values(node_idx, p, reach, dealt, best_response)[hand_idx]`
+    /// within floating-point rounding while traversing only the target hand.
+    pub fn node_value_for_hand(
+        &self,
+        node_idx: u32,
+        p: usize,
+        hand_idx: usize,
+        reach: [&[f32]; NP],
+        dealt: Dealt,
+        best_response: bool,
+    ) -> f32 {
+        let mode = if best_response {
+            EvalMode::BestResponse
+        } else {
+            EvalMode::Average
+        };
+        let mut dealt_mask = 0u64;
+        for &c in dealt.as_slice() {
+            dealt_mask |= 1u64 << c;
+        }
+        self.eval_hand(node_idx, p, hand_idx, reach, dealt, dealt_mask, mode, true) as f32
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn eval_hand(
+        &self,
+        mut node_idx: u32,
+        p: usize,
+        hand_idx: usize,
+        reach: [&[f32]; NP],
+        dealt: Dealt,
+        dealt_mask: u64,
+        mode: EvalMode,
+        allow_par: bool,
+    ) -> f64 {
+        let spot = &*self.spot;
+        // Fast-forward forced single-action chains (e.g. turn/river check-downs)
+        // without touching strategy storage or allocating reach buffers.
+        let mut node = self.node(node_idx);
+        while node.kind == KIND_ACTION
+            && node.num_children == 1
+            && !self.locks.contains_key(&node_idx)
+        {
+            node_idx = spot.tree.child(node, 0);
+            node = self.node(node_idx);
+        }
+        match node.kind {
+            KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => terminal_cfv_for_hand_f64(
+                spot,
+                node,
+                dealt.as_slice(),
+                dealt_mask,
+                p,
+                hand_idx,
+                reach,
+            ),
+            KIND_CHANCE => {
+                if opponents_dead(p, &reach) {
+                    return 0.0;
+                }
+                self.chance_node_for_hand(
+                    node, p, hand_idx, reach, dealt, dealt_mask, mode, allow_par,
+                )
+            }
+            KIND_ACTION => {
+                if opponents_dead(p, &reach) {
+                    return 0.0;
+                }
+                let na = node.num_children as usize;
+                let actor = node.player as usize;
+                if actor == p {
+                    let free =
+                        mode == EvalMode::BestResponse && !self.locks.contains_key(&node_idx);
+                    if free {
+                        let mut best = f64::NEG_INFINITY;
+                        for a in 0..na {
+                            let v = self.eval_hand(
+                                spot.tree.child(node, a),
+                                p,
+                                hand_idx,
+                                reach,
+                                dealt,
+                                dealt_mask,
+                                mode,
+                                allow_par,
+                            );
+                            if a == 0 || v > best {
+                                best = v;
+                            }
+                        }
+                        if na == 0 {
+                            0.0
+                        } else {
+                            best
+                        }
+                    } else {
+                        let mut sig_stack = [0f32; 16];
+                        let mut sig_heap;
+                        let sig: &mut [f32] = if na <= sig_stack.len() {
+                            &mut sig_stack[..na]
+                        } else {
+                            sig_heap = vec![0f32; na];
+                            &mut sig_heap
+                        };
+                        self.average_strategy_for_hand(node_idx, node, hand_idx, sig);
+                        let mut acc = 0.0f64;
+                        for (a, &prob) in sig.iter().enumerate() {
+                            if prob == 0.0 {
+                                continue;
+                            }
+                            acc += prob as f64
+                                * self.eval_hand(
+                                    spot.tree.child(node, a),
+                                    p,
+                                    hand_idx,
+                                    reach,
+                                    dealt,
+                                    dealt_mask,
+                                    mode,
+                                    allow_par,
+                                );
+                        }
+                        acc
+                    }
+                } else {
+                    let nh_a = spot.hands[actor].len();
+                    let ra = reach[actor];
+                    let filter_mask = dealt_mask
+                        | if node.street == 2 {
+                            spot.hands[p][hand_idx].mask
+                        } else {
+                            0u64
+                        };
+                    let mut child_reaches = Buf::zeroed(na * nh_a);
+                    let mut has_mass = [false; 16];
+                    let mut has_mass_heap;
+                    let nonzero: &mut [bool] = if na <= has_mass.len() {
+                        &mut has_mass[..na]
+                    } else {
+                        has_mass_heap = vec![false; na];
+                        &mut has_mass_heap
+                    };
+                    let hands_a = &spot.hands[actor];
+                    let lock = self.locks.get(&node_idx);
+                    let uniform = 1.0 / na as f32;
+                    let mut tmp = [0f32; 16];
+                    let mut tmp_heap;
+                    let probs: &mut [f32] = if na <= tmp.len() {
+                        &mut tmp[..na]
+                    } else {
+                        tmp_heap = vec![0f32; na];
+                        &mut tmp_heap
+                    };
+                    for (j, &rj) in ra.iter().enumerate() {
+                        if rj == 0.0 || (filter_mask != 0 && hands_a[j].mask & filter_mask != 0) {
+                            continue;
+                        }
+                        if let Some(lk) = lock {
+                            for (a, dst) in probs.iter_mut().enumerate() {
+                                *dst = lk[a * nh_a + j];
+                            }
+                        } else {
+                            let mut s = 0.0f32;
+                            for (a, dst) in probs.iter_mut().enumerate() {
+                                let v = unsafe {
+                                    self.strat[actor].read_f32_at(
+                                        node_idx,
+                                        node.data_offset,
+                                        a * nh_a + j,
+                                    )
+                                };
+                                *dst = v;
+                                s += v;
+                            }
+                            if s > 0.0 {
+                                let inv = 1.0 / s;
+                                for dst in probs.iter_mut() {
+                                    *dst *= inv;
+                                }
+                            } else {
+                                probs.fill(uniform);
+                            }
+                        }
+                        for (a, &pa) in probs.iter().enumerate() {
+                            let v = rj * pa;
+                            if v != 0.0 {
+                                child_reaches[a * nh_a + j] = v;
+                                nonzero[a] = true;
+                            }
+                        }
+                    }
+                    let mut acc = 0.0f64;
+                    for (a, &nz) in nonzero.iter().enumerate() {
+                        if !nz {
+                            continue;
+                        }
+                        let mut cr = reach;
+                        cr[actor] = &child_reaches[a * nh_a..(a + 1) * nh_a];
+                        acc += self.eval_hand(
+                            spot.tree.child(node, a),
+                            p,
+                            hand_idx,
+                            cr,
+                            dealt,
+                            dealt_mask,
+                            mode,
+                            allow_par,
+                        );
+                    }
+                    acc
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn chance_node_for_hand(
+        &self,
+        node: &MwNode,
+        p: usize,
+        hand_idx: usize,
+        reach: [&[f32]; NP],
+        dealt: Dealt,
+        dealt_mask: u64,
+        mode: EvalMode,
+        allow_par: bool,
+    ) -> f64 {
+        let spot = &*self.spot;
+        let h_mask = spot.hands[p][hand_idx].mask;
+        let divisor = (44 - node.street as i32) as f64;
+        let use_iso = self.use_isomorphism && spot.suit_perms.len() > 1;
+        let mut valid_buf = [0usize; 24];
+        let mut valid_len = 0usize;
+        if use_iso {
+            let dealt_s = dealt.as_slice();
+            for (k, pm) in spot.suit_perms.iter().enumerate() {
+                if dealt_s
+                    .iter()
+                    .all(|&c| crate::cards::permute_card(c, pm) == c)
+                {
+                    valid_buf[valid_len] = k;
+                    valid_len += 1;
+                }
+            }
+        }
+        let valid = &valid_buf[..valid_len];
+
+        // Stack-allocated orbit grouping: zero heap allocations per chance node.
+        // For a single hand, at most 4 suit-equivalent cards map onto any `rep`.
+        #[derive(Clone, Copy)]
+        struct RepTask {
+            rep: u8,
+            len: u8,
+            targets: [(u16, u8); 4],
+        }
+        let mut tasks = [RepTask {
+            rep: 0,
+            len: 0,
+            targets: [(0, 0); 4],
+        }; 52];
+        let mut n_tasks = 0usize;
+        let mut rep_slot = [u8::MAX; 52];
+        let children_base = node.children_start as usize;
+        for c in 0..52u8 {
+            let cm = 1u64 << c;
+            if spot.tree.children[children_base + c as usize] == SENTINEL
+                || (dealt_mask & cm) != 0
+                || (h_mask & cm) != 0
+            {
+                continue;
+            }
+            let (rep, h_mapped) = if use_iso {
+                let (rep, perm) = spot.card_rep(c, valid);
+                let hm = if c == rep {
+                    hand_idx as u16
+                } else {
+                    spot.hand_perm[p][perm][hand_idx]
+                };
+                (rep, hm)
+            } else {
+                (c, hand_idx as u16)
+            };
+            let slot = rep_slot[rep as usize];
+            if slot == u8::MAX {
+                rep_slot[rep as usize] = n_tasks as u8;
+                let t = &mut tasks[n_tasks];
+                t.rep = rep;
+                t.len = 1;
+                t.targets[0] = (h_mapped, 1);
+                n_tasks += 1;
+            } else {
+                let t = &mut tasks[slot as usize];
+                let mut found = false;
+                for entry in &mut t.targets[..t.len as usize] {
+                    if entry.0 == h_mapped {
+                        entry.1 += 1;
+                        found = true;
+                        break;
+                    }
+                }
+                if !found {
+                    t.targets[t.len as usize] = (h_mapped, 1);
+                    t.len += 1;
+                }
+            }
+        }
+        if n_tasks == 0 {
+            return 0.0;
+        }
+        let active_tasks = &tasks[..n_tasks];
+        let run = |t: &RepTask| -> f64 {
+            let child = spot.tree.children[children_base + t.rep as usize];
+            let next_dealt = dealt.push(t.rep);
+            let next_mask = dealt_mask | (1u64 << t.rep);
+            let mut sum = 0.0f64;
+            for &(hm, count) in &t.targets[..t.len as usize] {
+                sum += count as f64
+                    * self.eval_hand(
+                        child,
+                        p,
+                        hm as usize,
+                        reach,
+                        next_dealt,
+                        next_mask,
+                        mode,
+                        false,
+                    );
+            }
+            sum
+        };
+        let total: f64 = if allow_par && n_tasks > 1 {
+            active_tasks.par_iter().map(run).sum()
+        } else {
+            active_tasks.iter().map(run).sum()
+        };
+        total / divisor
     }
 
     /// Root EVs and best-response gaps for all three players, in chips.

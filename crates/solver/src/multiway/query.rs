@@ -5,7 +5,7 @@
 use serde::Serialize;
 
 use super::{
-    eval::{compatible_mass, showdown_equity},
+    eval::{compatible_mass, compatible_mass_for_hand, showdown_equity},
     solver::{Dealt, MwSolver},
     tree::{MwNode, KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, NP},
 };
@@ -492,5 +492,76 @@ pub fn exploit_view(s: &MwSolver, path: &[PathStep], p: usize) -> Result<Exploit
         avg_br_ev: avg(b),
         avg_cur_ev: avg(c),
         avg_gain: avg(b - c),
+    })
+}
+
+/// Fast single-hand actor view at a three-player action node.
+#[derive(Debug, Clone, Serialize)]
+pub struct MwHandView {
+    pub node_idx: u32,
+    pub player: usize,
+    pub hand_idx: usize,
+    pub c1: u8,
+    pub c2: u8,
+    pub weight: f32,
+    pub reach: f32,
+    pub valid: f32,
+    pub pot: f64,
+    pub actions: Vec<ActionView>,
+    pub strategy: Vec<f32>,
+    pub evs: Vec<Option<f32>>,
+    pub ev: Option<f32>,
+}
+
+/// Fast single-hand query at `path` for the acting player's hole cards `(c1, c2)`
+/// (order-independent). Matches the corresponding hand in [`node_view`] while
+/// evaluating only that single combo instead of the entire range.
+pub fn hand_view(s: &MwSolver, path: &[PathStep], c1: u8, c2: u8) -> Result<MwHandView, String> {
+    let spot = &*s.spot;
+    let (idx, reach, dealt) = walk(s, path)?;
+    let node = &spot.tree.nodes[idx as usize];
+    if node.kind != KIND_ACTION {
+        return Err("not an action node".into());
+    }
+    let player = node.player as usize;
+    let (lo, hi) = if c1 <= c2 { (c1, c2) } else { (c2, c1) };
+    let hand_idx = spot.hands[player]
+        .iter()
+        .position(|h| (h.c1 == lo && h.c2 == hi) || (h.c1 == hi && h.c2 == lo))
+        .ok_or_else(|| "hand not in acting player's range".to_string())?;
+    let h = &spot.hands[player][hand_idx];
+    let put = node.put.map(|x| x as f64);
+    let pot: f64 = put.iter().sum();
+    let rr = [&reach[0][..], &reach[1][..], &reach[2][..]];
+    let valid = compatible_mass_for_hand(spot, player, hand_idx, rr);
+    let na = node.num_children as usize;
+    let mut strategy = vec![0f32; na];
+    s.average_strategy_for_hand(idx, node, hand_idx, &mut strategy);
+    let mut evs = vec![None; na];
+    let mut total = 0.0f64;
+    if valid > 0.0 {
+        for (a, slot) in evs.iter_mut().enumerate() {
+            let cfv =
+                s.node_value_for_hand(spot.tree.child(node, a), player, hand_idx, rr, dealt, false);
+            let e = (cfv as f64 / valid as f64 + put[player]) as f32;
+            *slot = Some(e);
+            total += strategy[a] as f64 * e as f64;
+        }
+    }
+    let ev = (valid > 0.0).then_some(total as f32);
+    Ok(MwHandView {
+        node_idx: idx,
+        player,
+        hand_idx,
+        c1: h.c1,
+        c2: h.c2,
+        weight: h.weight,
+        reach: reach[player][hand_idx],
+        valid,
+        pot,
+        actions: action_views(s, idx),
+        strategy,
+        evs,
+        ev,
     })
 }
