@@ -203,6 +203,13 @@ impl ByteBuf {
         std::slice::from_raw_parts_mut(ptr.add(offset), count)
     }
 
+    #[cfg(feature = "gpu")]
+    #[inline]
+    unsafe fn slice(&self) -> &[u8] {
+        let (ptr, len) = self.parts();
+        std::slice::from_raw_parts(ptr, len)
+    }
+
     #[inline]
     unsafe fn slice_mut(&mut self) -> &mut [u8] {
         let (ptr, len) = self.parts();
@@ -227,6 +234,13 @@ impl ScaleBuf {
     #[inline]
     unsafe fn set(&self, idx: usize, v: f32) {
         *self.0.get_unchecked(idx).get() = v;
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    unsafe fn as_slice(&self) -> &[f32] {
+        let ptr = self.0.as_ptr().cast::<f32>();
+        std::slice::from_raw_parts(ptr, self.0.len())
     }
 
     #[inline]
@@ -276,6 +290,75 @@ pub(crate) fn compact_table_sizes(
         strat_bytes,
         meta_ram_bytes,
     })
+}
+
+/// Bit 31 marks variable-stride (`na != 2`) compact nodes in the GPU `d_off: CudaSlice<u32>` array.
+#[cfg(feature = "gpu")]
+pub(crate) const COMPACT_VAR_FLAG_U32: u32 = 1u32 << 31;
+
+/// Maximum per-bucket node index representable in the 31-bit GPU compact tag.
+#[cfg(feature = "gpu")]
+pub(crate) const COMPACT_MAX_GPU_IDX: usize = (COMPACT_VAR_FLAG_U32 - 1) as usize;
+
+/// Total floats in the concatenated GPU LUT buffer: W5 (32) + W8 (256) + REG6 (64) + REG7 (128).
+#[cfg(feature = "gpu")]
+pub(crate) const COMPACT_LUTS_LEN: usize = 32 + 256 + 64 + 128;
+
+#[cfg(feature = "gpu")]
+pub(crate) fn encode_gpu_tag(tag: usize) -> Result<u32, String> {
+    if tag & VAR_FLAG != 0 {
+        let idx = tag & !VAR_FLAG;
+        if idx > COMPACT_MAX_GPU_IDX {
+            return Err("compact variable-stride node index exceeds 31-bit GPU tag".into());
+        }
+        Ok(COMPACT_VAR_FLAG_U32 | (idx as u32))
+    } else {
+        if tag > COMPACT_MAX_GPU_IDX {
+            return Err("compact na==2 node index exceeds 31-bit GPU tag".into());
+        }
+        Ok(tag as u32)
+    }
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn luts_flat() -> Vec<f32> {
+    let mut out = Vec::with_capacity(COMPACT_LUTS_LEN);
+    out.extend_from_slice(&*W5_LUT);
+    out.extend_from_slice(&*W8_LUT);
+    out.extend_from_slice(&*REG6_LUT);
+    out.extend_from_slice(&*REG7_LUT);
+    out
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn compact_gpu_vram_bytes_exact(
+    reg_bytes: u64,
+    strat_bytes: u64,
+    action_nodes: u64,
+    var_nodes: u64,
+) -> Option<u64> {
+    let data = reg_bytes.max(1).checked_add(strat_bytes.max(1))?;
+    let scales = action_nodes
+        .max(1)
+        .checked_mul(3 * size_of::<f32>() as u64)?;
+    let var_offs = var_nodes.max(1).checked_mul(size_of::<u64>() as u64)?;
+    // LUTs (1920 B) + d_iter_seed (8 B) + 1-element dummy d_regrets/d_strat (8 B)
+    let fixed =
+        (COMPACT_LUTS_LEN * size_of::<f32>() + size_of::<u64>() + 2 * size_of::<f32>()) as u64;
+    data.checked_add(scales)?
+        .checked_add(var_offs)?
+        .checked_add(fixed)
+}
+
+#[cfg(feature = "gpu")]
+pub(crate) fn compact_gpu_vram_bytes_from_counts(
+    action_nodes: u64,
+    action_nodes_na2: u64,
+    arena_len: u64,
+) -> Option<u64> {
+    let sz = compact_table_sizes(action_nodes, action_nodes_na2, arena_len)?;
+    let var_nodes = action_nodes.checked_sub(action_nodes_na2)?;
+    compact_gpu_vram_bytes_exact(sz.reg_bytes, sz.strat_bytes, action_nodes, var_nodes)
 }
 
 pub(crate) struct CompactTables {
@@ -362,6 +445,118 @@ impl CompactTables {
     #[cfg(test)]
     pub(crate) fn on_disk(&self) -> bool {
         self.on_disk
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn na2_count(&self) -> usize {
+        self.na2_count
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn var_offsets(&self) -> &[u64] {
+        &self.var_offsets
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn reg_var_base(&self) -> u64 {
+        self.reg_var_base
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn strat_var_base(&self) -> u64 {
+        self.strat_var_base
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn action_nodes(&self) -> usize {
+        self.na2_count + self.var_offsets.len()
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn reg_len(&self) -> usize {
+        self.reg.parts().1
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn strat_len(&self) -> usize {
+        self.strat.parts().1
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(crate) fn fits_gpu_indices(&self) -> bool {
+        self.na2_count <= COMPACT_MAX_GPU_IDX && self.var_offsets.len() <= COMPACT_MAX_GPU_IDX
+    }
+
+    /// Exact device byte footprint of these compact tables on GPU (data + scales + offsets + LUTs + seed + dummy f32 placeholders).
+    #[cfg(feature = "gpu")]
+    pub(crate) fn gpu_vram_bytes(&self) -> Option<usize> {
+        let total = compact_gpu_vram_bytes_exact(
+            self.reg_len() as u64,
+            self.strat_len() as u64,
+            self.action_nodes() as u64,
+            self.var_offsets.len() as u64,
+        )?;
+        usize::try_from(total).ok()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) unsafe fn reg_bytes(&self) -> &[u8] {
+        self.reg.slice()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) unsafe fn reg_bytes_mut(&mut self) -> &mut [u8] {
+        self.reg.slice_mut()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) unsafe fn strat_bytes(&self) -> &[u8] {
+        self.strat.slice()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) unsafe fn strat_bytes_mut(&mut self) -> &mut [u8] {
+        self.strat.slice_mut()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) unsafe fn pos_scale_slice(&self) -> &[f32] {
+        self.pos_scale.as_slice()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) fn pos_scale_mut(&mut self) -> &mut [f32] {
+        self.pos_scale.as_mut_slice()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) unsafe fn neg_scale_slice(&self) -> &[f32] {
+        self.neg_scale.as_slice()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) fn neg_scale_mut(&mut self) -> &mut [f32] {
+        self.neg_scale.as_mut_slice()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) unsafe fn w_max_slice(&self) -> &[f32] {
+        self.w_max.as_slice()
+    }
+
+    #[cfg(feature = "gpu")]
+    #[inline]
+    pub(crate) fn w_max_mut(&mut self) -> &mut [f32] {
+        self.w_max.as_mut_slice()
     }
 
     #[inline]

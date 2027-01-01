@@ -543,7 +543,6 @@ impl Plan {
         words += 11 * n + 3 * n * np; // tree: kind..calib, inv, rw, reach_src
         words += s.children.len() + 3 * n; // children, src, foff, val_slot
         words += self.act_nodes.len() + lists.terms.len().max(1);
-        words += 2 * s.arena_len; // regrets and strategy sums
         words += nc + nc; // cbase, cprob
         words += eq_channels * nc * nc; // equity tables
         words += self.reach_blocks * (nc + 1); // reach and its totals
@@ -571,8 +570,11 @@ impl Plan {
             words += self.mw_capacity_max + share_table_len(self.mw_capacity_max);
             // equal reaches
         }
+        let tables_bytes = table_vram_bytes(s)
+            .ok_or_else(|| "large-game table allocation size overflow".to_string())?;
         words
             .checked_mul(4)
+            .and_then(|b| b.checked_add(tables_bytes))
             .and_then(|b| b.checked_add(SLACK_BYTES))
             .ok_or_else(|| "large-game allocation size overflow".to_string())
     }
@@ -784,14 +786,53 @@ pub fn large_policy_need_mb(s: &PreflopSolver) -> f64 {
 /// size walk: a fresh game with no locked strategies. Slightly generous (a
 /// percent or two), since the cut itself is only known once the tree is built.
 pub fn large_need_of(cfg: &super::super::PreflopConfig, est: &super::super::TreeEstimate) -> f64 {
+    large_need_of_inner(cfg, est, false)
+}
+
+/// Pre-build `large_need_mb` estimate when `CompactTables` storage is selected
+/// (`CompactHeap` / `CompactFile`). Uses 64-bit compact byte offsets and removes
+/// the 32-bit `arena_len` ceiling.
+pub fn large_need_of_compact(
+    cfg: &super::super::PreflopConfig,
+    est: &super::super::TreeEstimate,
+) -> f64 {
+    large_need_of_inner(cfg, est, true)
+}
+
+fn large_need_of_inner(
+    cfg: &super::super::PreflopConfig,
+    est: &super::super::TreeEstimate,
+    compact_tables: bool,
+) -> f64 {
     if cfg.icm.is_some() || cfg.unequal_stacks() {
         return f64::INFINITY;
     }
     let (nc, np) = (NUM_CLASSES as f64, cfg.positions.len() as f64);
     let (n, arena, g) = (est.nodes as f64, est.arena_len as f64, &est.gpu);
-    if n + np > u32::MAX as f64 || arena > u32::MAX as f64 {
+    if n + np > u32::MAX as f64 {
         return f64::INFINITY;
     }
+    let tables_bytes = if compact_tables {
+        let var_nodes = est.action_nodes.saturating_sub(est.gpu.action_nodes_na2);
+        if est.gpu.action_nodes_na2 > super::super::compact_arena::COMPACT_MAX_GPU_IDX as u64
+            || var_nodes > super::super::compact_arena::COMPACT_MAX_GPU_IDX as u64
+        {
+            return f64::INFINITY;
+        }
+        let Some(b) = super::super::compact_arena::compact_gpu_vram_bytes_from_counts(
+            est.action_nodes,
+            est.gpu.action_nodes_na2,
+            est.arena_len,
+        ) else {
+            return f64::INFINITY;
+        };
+        b as f64
+    } else {
+        if arena > u32::MAX as f64 {
+            return f64::INFINITY;
+        }
+        2.0 * arena * 4.0
+    };
     let actions = est.action_nodes as f64;
     let channels = if super::super::balanced_family(&cfg.realization) {
         3.0
@@ -803,7 +844,6 @@ pub fn large_need_of(cfg: &super::super::PreflopConfig, est: &super::super::Tree
     let hu = g.heads_up_terminals as f64;
     let mut words = 11.0 * n + 3.0 * n * np; // tree
     words += n + 3.0 * n + actions + (n - actions); // children, src, foff, val_slot, level and terminal lists
-    words += 2.0 * arena;
     words += 2.0 * nc + channels * nc * nc + 2.0 * np * nc;
     words += part * (nc + 1.0) + part * nc; // reach with totals, values
     words += 2.0 * np * 1000.0 * nc; // the parts' roots per evaluation pass
@@ -830,7 +870,7 @@ pub fn large_need_of(cfg: &super::super::PreflopConfig, est: &super::super::Tree
         words += part * nc + part * (nc + 1.0); // normalized reaches, one sample of CDFs
         words += static_cdf::TABLE_WORDS as f64 + 5.0 * part; // packed row tables, equal reaches
     }
-    (words * 4.0 + 4.0 + SLACK_BYTES as f64) / 1e6
+    (words * 4.0 + tables_bytes + 4.0 + SLACK_BYTES as f64) / 1e6
 }
 
 /// Large-game mode covers the default model: equal stacks, chip values, the
@@ -859,7 +899,11 @@ fn supported_tree(s: &PreflopSolver) -> Result<(), String> {
     if s.nodes.iter().any(|nd| nd.actions.len() > MAX_NA) {
         return Err("a node has more than 16 actions".into());
     }
-    if s.arena_len > u32::MAX as usize {
+    if let Some(ct) = s.compact.as_ref() {
+        if !ct.fits_gpu_indices() {
+            return Err("compact table action-node index exceeds 31-bit GPU tag".into());
+        }
+    } else if s.arena_len > u32::MAX as usize {
         return Err("arenas beyond the GPU engine's 32-bit arena indexing".into());
     }
     Ok(())
@@ -1443,34 +1487,7 @@ impl PreflopGpu {
 
     /// `down` for one level span.
     fn lg_down(&mut self, start: u32, count: u32, mode: i32) -> Result<(), String> {
-        if count == 0 {
-            return Ok(());
-        }
-        let (start, count) = (start as i32, count as i32);
-        unsafe {
-            self.stream
-                .launch_builder(&self.f_down)
-                .arg(&self.d_act_nodes)
-                .arg(&start)
-                .arg(&count)
-                .arg(&self.d_actor)
-                .arg(&self.d_na)
-                .arg(&self.d_off)
-                .arg(&self.d_cstart)
-                .arg(&self.d_children)
-                .arg(&self.d_regrets)
-                .arg(&self.d_strat)
-                .arg(&self.d_src)
-                .arg(&self.d_foff)
-                .arg(&self.d_forced)
-                .arg(&self.d_reach_src)
-                .arg(&mut self.d_reach)
-                .arg(&self.np)
-                .arg(&mode)
-                .launch(Self::cfg(count as u32))
-                .map_err(e)?;
-        }
-        Ok(())
+        self.launch_down_span(start, count, mode)
     }
 
     /// Reach totals (and the blockers' rank masses) of `count` blocks from
@@ -1879,37 +1896,7 @@ impl PreflopGpu {
 
     /// `up` for one level span.
     fn lg_up(&mut self, start: u32, count: u32, p: i32, mode: i32) -> Result<(), String> {
-        if count == 0 {
-            return Ok(());
-        }
-        let (start, count) = (start as i32, count as i32);
-        unsafe {
-            self.stream
-                .launch_builder(&self.f_up)
-                .arg(&self.d_act_nodes)
-                .arg(&start)
-                .arg(&count)
-                .arg(&p)
-                .arg(&self.np)
-                .arg(&mode)
-                .arg(&self.d_actor)
-                .arg(&self.d_na)
-                .arg(&self.d_off)
-                .arg(&self.d_cstart)
-                .arg(&self.d_children)
-                .arg(&self.d_src)
-                .arg(&self.d_foff)
-                .arg(&self.d_forced)
-                .arg(&self.d_reach_src)
-                .arg(&self.d_reach)
-                .arg(&mut self.d_regrets)
-                .arg(&mut self.d_strat)
-                .arg(&self.d_val_slot)
-                .arg(&mut self.d_val)
-                .launch(Self::cfg(count as u32))
-                .map_err(e)?;
-        }
-        Ok(())
+        self.launch_up_span(start, count, p, mode)
     }
 }
 

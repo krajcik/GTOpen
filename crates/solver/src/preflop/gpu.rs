@@ -27,6 +27,7 @@ const MAX_NA: usize = 16;
 
 mod adaptive_throughput;
 mod cohort_reuse;
+mod compact;
 #[cfg(feature = "preflop-research")]
 mod cv_research;
 mod exact_reuse;
@@ -41,8 +42,8 @@ mod rnr;
 mod terminal_unroll;
 pub use adaptive_throughput::ThroughputSelection;
 pub use large_game::{
-    large_need_mb, large_need_of, large_plan_report, large_policy_need_mb, large_tree_need_mb,
-    LargeGameInfo,
+    large_need_mb, large_need_of, large_need_of_compact, large_plan_report, large_policy_need_mb,
+    large_tree_need_mb, LargeGameInfo,
 };
 #[cfg(feature = "preflop-research")]
 mod average_opponents;
@@ -257,6 +258,8 @@ pub struct PreflopGpu {
     // mutable state
     d_regrets: CudaSlice<f32>,
     d_strat: CudaSlice<f32>,
+    /// Quantized compact tables on device when `PreflopSolver` uses `CompactHeap` / `CompactFile`.
+    compact: Option<compact::CompactGpu>,
     d_reach_src: CudaSlice<u32>,
     d_reach: CudaSlice<f32>,
     d_reach_mass: CudaSlice<f32>,
@@ -353,16 +356,26 @@ impl ValuePlan {
     }
 }
 
+pub(super) fn table_vram_bytes(s: &PreflopSolver) -> Option<usize> {
+    if let Some(ct) = s.compact.as_ref() {
+        ct.gpu_vram_bytes()
+    } else {
+        s.arena_len.checked_mul(2 * size_of::<f32>())
+    }
+}
+
 fn minimum_vram_mb(s: &PreflopSolver, value_blocks: usize) -> f64 {
     let n = s.nodes.len() as f64;
     let np = s.n as f64;
     let nc = NUM_CLASSES as f64;
-    let arena = s.arena_len as f64;
+    let Some(tables_bytes) = table_vram_bytes(s) else {
+        return f64::INFINITY;
+    };
     // One root reach per seat, then one actor reach per action edge.
     // Other seats alias their nearest written ancestor through reach_src.
     ((n + np - 1.0) * (nc + 1.0) * 4.0
         + value_blocks as f64 * nc * 4.0
-        + 2.0 * arena * 4.0
+        + tables_bytes as f64
         + n * (np * 12.0 + 44.0))
         / 1e6
         + 64.0
@@ -1120,6 +1133,9 @@ pub fn minimum_need_mb(s: &PreflopSolver) -> f64 {
 /// The part of `minimum_need_mb` that changes with the table: locked and
 /// profiled strategies and the trust dial. Cheap next to `tree_need_mb`.
 pub fn policy_need_mb(s: &PreflopSolver) -> f64 {
+    if s.compact.is_some() && s.rnr_active().is_some() {
+        return f64::INFINITY;
+    }
     match forced_policy_elements(s).and_then(forced_storage_bytes) {
         Ok(bytes) => (bytes + rnr::bytes(s)) as f64 / 1e6,
         Err(_) => f64::INFINITY,
@@ -1136,7 +1152,11 @@ pub fn tree_need_mb(s: &PreflopSolver) -> f64 {
     else {
         return f64::INFINITY;
     };
-    if s.arena_len > u32::MAX as usize || (s.cfg.card_removal && s.multiway.is_none()) {
+    let table_ok = match s.compact.as_ref() {
+        Some(ct) => ct.fits_gpu_indices() && ct.gpu_vram_bytes().is_some(),
+        None => s.arena_len <= u32::MAX as usize,
+    };
+    if !table_ok || (s.cfg.card_removal && s.multiway.is_none()) {
         return f64::INFINITY;
     }
     let mut bytes = 0;
@@ -1183,12 +1203,48 @@ pub fn tree_need_mb(s: &PreflopSolver) -> f64 {
 /// which the walk does not count, and the three-player net's corrections
 /// when only the research switch LEAF_NET_3P turns them on.
 pub fn minimum_need_of(cfg: &super::PreflopConfig, est: &super::TreeEstimate) -> f64 {
+    minimum_need_of_inner(cfg, est, false)
+}
+
+/// Pre-build `minimum_need_mb` estimate when `CompactTables` storage is selected
+/// (`CompactHeap` / `CompactFile`). Uses 64-bit compact byte offsets and removes
+/// the 32-bit `arena_len` ceiling.
+pub fn minimum_need_of_compact(cfg: &super::PreflopConfig, est: &super::TreeEstimate) -> f64 {
+    minimum_need_of_inner(cfg, est, true)
+}
+
+fn minimum_need_of_inner(
+    cfg: &super::PreflopConfig,
+    est: &super::TreeEstimate,
+    compact_tables: bool,
+) -> f64 {
     let (nc, np) = (NUM_CLASSES as f64, cfg.positions.len() as f64);
     let (n, arena, g) = (est.nodes as f64, est.arena_len as f64, &est.gpu);
     let reach_blocks = n + np - 1.0;
-    if reach_blocks > u32::MAX as f64 || arena > u32::MAX as f64 {
+    if reach_blocks > u32::MAX as f64 {
         return f64::INFINITY;
     }
+    let tables_bytes = if compact_tables {
+        let var_nodes = est.action_nodes.saturating_sub(est.gpu.action_nodes_na2);
+        if est.gpu.action_nodes_na2 > super::compact_arena::COMPACT_MAX_GPU_IDX as u64
+            || var_nodes > super::compact_arena::COMPACT_MAX_GPU_IDX as u64
+        {
+            return f64::INFINITY;
+        }
+        let Some(b) = super::compact_arena::compact_gpu_vram_bytes_from_counts(
+            est.action_nodes,
+            est.gpu.action_nodes_na2,
+            est.arena_len,
+        ) else {
+            return f64::INFINITY;
+        };
+        b as f64
+    } else {
+        if arena > u32::MAX as f64 {
+            return f64::INFINITY;
+        }
+        2.0 * arena * 4.0
+    };
     let balanced = super::balanced_family(&cfg.realization);
     let value_blocks = 1.0
         + (est.nodes - est.action_nodes) as f64
@@ -1196,7 +1252,7 @@ pub fn minimum_need_of(cfg: &super::PreflopConfig, est: &super::TreeEstimate) ->
     // reaches, values, both arenas and the tree, as minimum_vram_mb
     let mut bytes = reach_blocks * (nc + 1.0) * 4.0
         + value_blocks * nc * 4.0
-        + 2.0 * arena * 4.0
+        + tables_bytes
         + n * (np * 12.0 + 44.0)
         + 64e6;
     let eq_channels = if balanced { 3.0 } else { 1.0 };
@@ -1662,11 +1718,22 @@ impl PreflopGpu {
         if s.nodes.iter().any(|nd| nd.actions.len() > MAX_NA) {
             return Err("a node has more than 16 actions".into());
         }
-        // Per-node reach blocks are indexed with 64-bit math in the kernels,
-        // but arena offsets/lengths cross the launch boundary as u32: a tree
-        // whose arenas exceed 2^32 entries would silently alias wrapped
-        // indices inside the buffers (no CUDA error, garbage strategies).
-        if s.arena_len > u32::MAX as usize {
+        if let Some(ct) = s.compact.as_ref() {
+            if s.rnr_active().is_some() {
+                return Err(
+                    "compact tables do not support the trust dial on GPU; solving on CPU".into(),
+                );
+            }
+            if !ct.fits_gpu_indices() {
+                return Err(
+                    "compact table action-node index exceeds 31-bit GPU tag; solving on CPU".into(),
+                );
+            }
+        } else if s.arena_len > u32::MAX as usize {
+            // Per-node reach blocks are indexed with 64-bit math in the kernels,
+            // but f32 arena offsets/lengths cross the launch boundary as u32: a tree
+            // whose arenas exceed 2^32 entries would silently alias wrapped
+            // indices inside the buffers (no CUDA error, garbage strategies).
             return Err(format!(
                 "arenas have {} entries, beyond the GPU engine's 32-bit arena indexing; solving on CPU",
                 s.arena_len
@@ -1722,7 +1789,15 @@ impl PreflopGpu {
             kind[i] = nd.kind as i32;
             actor[i] = nd.actor as i32;
             na[i] = nd.actions.len() as i32;
-            off[i] = nd.data_off as u32;
+            off[i] = if s.compact.is_some() {
+                if nd.kind == KIND_ACTION {
+                    super::compact_arena::encode_gpu_tag(nd.data_off)?
+                } else {
+                    0
+                }
+            } else {
+                nd.data_off as u32
+            };
             cstart[i] = nd.child_start;
             live[i] = nd.live as i32;
             winner[i] = nd.winner as i32;
@@ -2072,8 +2147,16 @@ impl PreflopGpu {
         let cprob: Vec<f32> = (0..NUM_CLASSES).map(class_prob).collect();
 
         let arena_len = s.arena_len;
+        let compact_gpu = match s.compact.as_ref() {
+            Some(ct) => Some(compact::CompactGpu::new(&ctx, &stream, ct, arch)?),
+            None => None,
+        };
         // SAFETY: exclusive access (no solve is running while we construct)
-        let (regs, strat) = unsafe { (s.regrets.slice(), s.strat_sum.slice()) };
+        let (regs, strat) = if compact_gpu.is_some() {
+            (&[][..], &[][..])
+        } else {
+            unsafe { (s.regrets.slice(), s.strat_sum.slice()) }
+        };
         let (regs_dev, strat_dev) = match rnr_plan.as_ref() {
             Some(p) => ([regs, &p.regrets].concat(), [strat, &p.strat].concat()),
             None => (Vec::new(), Vec::new()),
@@ -2138,8 +2221,6 @@ impl PreflopGpu {
                 src.len(),
                 foff.len(),
                 forced.len().max(1),
-                regs.len(),
-                strat.len(),
                 reach_src.len(),
                 reach_blocks * NUM_CLASSES,
                 reach_blocks,
@@ -2149,11 +2230,13 @@ impl PreflopGpu {
             ]
             .iter()
             .sum::<usize>();
+            let tables_bytes =
+                table_vram_bytes(s).ok_or_else(|| "table allocation size overflow".to_string())?;
             let plan = cohort_reuse::Plan::build(
                 np,
                 &mw_plan,
                 compact.capacity,
-                base_elements * 4,
+                base_elements * 4 + tables_bytes,
                 values.blocks * NUM_CLASSES * 4,
                 mw_terms.len().max(1) * 4,
                 _cohort_limit_mb.unwrap_or(budget_mb).min(budget_mb),
@@ -2487,8 +2570,17 @@ impl PreflopGpu {
             },
             static_seats,
             constrained_br: (0..np).map(|p| s.constrained_br(p)).collect(),
-            d_regrets: stream.clone_htod(regs_dev).map_err(e)?,
-            d_strat: stream.clone_htod(strat_dev).map_err(e)?,
+            d_regrets: if compact_gpu.is_some() || regs_dev.is_empty() {
+                stream.alloc_zeros::<f32>(1).map_err(e)?
+            } else {
+                stream.clone_htod(regs_dev).map_err(e)?
+            },
+            d_strat: if compact_gpu.is_some() || strat_dev.is_empty() {
+                stream.alloc_zeros::<f32>(1).map_err(e)?
+            } else {
+                stream.clone_htod(strat_dev).map_err(e)?
+            },
+            compact: compact_gpu,
             d_reach_src: stream.clone_htod(&reach_src).map_err(e)?,
             d_reach: stream
                 .alloc_zeros::<f32>(reach_blocks * NUM_CLASSES)
@@ -2547,6 +2639,9 @@ impl PreflopGpu {
         &mut self,
         experiment: super::convergence_research::Experiment,
     ) -> Result<(), String> {
+        if self.compact.is_some() {
+            return Err("research experiments require f32 arenas, not compact tables".into());
+        }
         if self.icm.is_some() {
             return Err("research experiments do not support ICM games".into());
         }
@@ -2624,6 +2719,143 @@ impl PreflopGpu {
             .memcpy_htod(&rotate(&r.deck.upper), &mut self.d_mw_upper)
             .map_err(e)?;
         self.stream.synchronize().map_err(e)?;
+        Ok(())
+    }
+
+    /// True when this engine stores and iterates quantized `CompactTables` on device.
+    pub fn is_compact(&self) -> bool {
+        self.compact.is_some()
+    }
+
+    pub(super) fn launch_down_span(
+        &mut self,
+        start: u32,
+        count: u32,
+        mode: i32,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let cfg = Self::cfg(count);
+        let (start, count) = (start as i32, count as i32);
+        if let Some(cg) = self.compact.as_ref() {
+            return cg.launch_down(
+                &self.stream,
+                &self.d_act_nodes,
+                start,
+                count,
+                &self.d_actor,
+                &self.d_na,
+                &self.d_off,
+                &self.d_cstart,
+                &self.d_children,
+                &self.d_src,
+                &self.d_foff,
+                &self.d_forced,
+                &self.d_reach_src,
+                &mut self.d_reach,
+                self.np,
+                mode,
+                cfg,
+            );
+        }
+        let policy = &self.d_regrets;
+        #[cfg(feature = "preflop-research")]
+        let policy = if mode == 0 {
+            self.research_predictive
+                .as_ref()
+                .map_or(policy, |r| &r.policy)
+        } else {
+            policy
+        };
+        unsafe {
+            self.stream
+                .launch_builder(&self.f_down)
+                .arg(&self.d_act_nodes)
+                .arg(&start)
+                .arg(&count)
+                .arg(&self.d_actor)
+                .arg(&self.d_na)
+                .arg(&self.d_off)
+                .arg(&self.d_cstart)
+                .arg(&self.d_children)
+                .arg(policy)
+                .arg(&self.d_strat)
+                .arg(&self.d_src)
+                .arg(&self.d_foff)
+                .arg(&self.d_forced)
+                .arg(&self.d_reach_src)
+                .arg(&mut self.d_reach)
+                .arg(&self.np)
+                .arg(&mode)
+                .launch(cfg)
+                .map_err(e)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn launch_up_span(
+        &mut self,
+        start: u32,
+        count: u32,
+        p: i32,
+        mode: i32,
+    ) -> Result<(), String> {
+        if count == 0 {
+            return Ok(());
+        }
+        let cfg = Self::cfg(count);
+        let (start, count) = (start as i32, count as i32);
+        if let Some(cg) = self.compact.as_mut() {
+            return cg.launch_up(
+                &self.stream,
+                &self.d_act_nodes,
+                start,
+                count,
+                p,
+                self.np,
+                mode,
+                &self.d_actor,
+                &self.d_na,
+                &self.d_off,
+                &self.d_cstart,
+                &self.d_children,
+                &self.d_src,
+                &self.d_foff,
+                &self.d_forced,
+                &self.d_reach_src,
+                &self.d_reach,
+                &self.d_val_slot,
+                &mut self.d_val,
+                cfg,
+            );
+        }
+        unsafe {
+            self.stream
+                .launch_builder(&self.f_up)
+                .arg(&self.d_act_nodes)
+                .arg(&start)
+                .arg(&count)
+                .arg(&p)
+                .arg(&self.np)
+                .arg(&mode)
+                .arg(&self.d_actor)
+                .arg(&self.d_na)
+                .arg(&self.d_off)
+                .arg(&self.d_cstart)
+                .arg(&self.d_children)
+                .arg(&self.d_src)
+                .arg(&self.d_foff)
+                .arg(&self.d_forced)
+                .arg(&self.d_reach_src)
+                .arg(&self.d_reach)
+                .arg(&mut self.d_regrets)
+                .arg(&mut self.d_strat)
+                .arg(&self.d_val_slot)
+                .arg(&mut self.d_val)
+                .launch(cfg)
+                .map_err(e)?;
+        }
         Ok(())
     }
 
@@ -2764,45 +2996,14 @@ impl PreflopGpu {
             if count == 0 {
                 continue;
             }
-            let (start, count) = (start as i32, count as i32);
-            let policy = &self.d_regrets;
+            self.launch_down_span(start, count, mode)?;
             #[cfg(feature = "preflop-research")]
-            let policy = if mode == 0 {
-                self.research_predictive
-                    .as_ref()
-                    .map_or(policy, |r| &r.policy)
-            } else {
-                policy
-            };
-            unsafe {
-                self.stream
-                    .launch_builder(&self.f_down)
-                    .arg(&self.d_act_nodes)
-                    .arg(&start)
-                    .arg(&count)
-                    .arg(&self.d_actor)
-                    .arg(&self.d_na)
-                    .arg(&self.d_off)
-                    .arg(&self.d_cstart)
-                    .arg(&self.d_children)
-                    .arg(policy)
-                    .arg(&self.d_strat)
-                    .arg(&self.d_src)
-                    .arg(&self.d_foff)
-                    .arg(&self.d_forced)
-                    .arg(&self.d_reach_src)
-                    .arg(&mut self.d_reach)
-                    .arg(&self.np)
-                    .arg(&mode)
-                    .launch(Self::cfg(count as u32))
-                    .map_err(e)?;
+            {
+                let (start_i, count_i) = (start as i32, count as i32);
+                self.research_explore_reach(start_i, count_i, p, mode)?;
+                self.research_behavioral_reach(start_i, count_i, mode)?;
+                self.research_average_opponent_reach(start_i, count_i, p, mode)?;
             }
-            #[cfg(feature = "preflop-research")]
-            self.research_explore_reach(start, count, p, mode)?;
-            #[cfg(feature = "preflop-research")]
-            self.research_behavioral_reach(start, count, mode)?;
-            #[cfg(feature = "preflop-research")]
-            self.research_average_opponent_reach(start, count, p, mode)?;
         }
         let blocks = self.d_reach_mass.len() as u32;
         unsafe {
@@ -3260,36 +3461,7 @@ impl PreflopGpu {
                 continue;
             }
             let (start, count) = self.spans[li];
-            if count == 0 {
-                continue;
-            }
-            let (start, count) = (start as i32, count as i32);
-            unsafe {
-                self.stream
-                    .launch_builder(&self.f_up)
-                    .arg(&self.d_act_nodes)
-                    .arg(&start)
-                    .arg(&count)
-                    .arg(&p)
-                    .arg(&self.np)
-                    .arg(&mode)
-                    .arg(&self.d_actor)
-                    .arg(&self.d_na)
-                    .arg(&self.d_off)
-                    .arg(&self.d_cstart)
-                    .arg(&self.d_children)
-                    .arg(&self.d_src)
-                    .arg(&self.d_foff)
-                    .arg(&self.d_forced)
-                    .arg(&self.d_reach_src)
-                    .arg(&self.d_reach)
-                    .arg(&mut self.d_regrets)
-                    .arg(&mut self.d_strat)
-                    .arg(&self.d_val_slot)
-                    .arg(&mut self.d_val)
-                    .launch(Self::cfg(count as u32))
-                    .map_err(e)?;
-            }
+            self.launch_up_span(start, count, p, mode)?;
         }
         Ok(())
     }
@@ -3327,6 +3499,11 @@ impl PreflopGpu {
         let stopped = || stop.map_or(false, |f| f.load(Ordering::Relaxed));
         #[cfg(feature = "preflop-research")]
         self.research_exploration_schedule(*iteration)?;
+        if let Some(cg) = self.compact.as_mut() {
+            // CPU traverse uses `self.iteration as u64 + 1` as the deterministic unbiased rounding seed.
+            // Updating this 8-byte device slot before seat sweeps keeps CUDA graphs reusable every iteration.
+            cg.set_iter_seed(&self.stream, *iteration as u64 + 1)?;
+        }
         for p in 0..self.np {
             if self.static_seats[p as usize] {
                 continue; // frozen / fully ruled: its own pass writes nothing
@@ -3399,21 +3576,34 @@ impl PreflopGpu {
             .research_discount_nodes
             .as_ref()
             .map_or((discount_nodes, n_act), |nodes| (nodes, nodes.len() as i32));
-        unsafe {
-            self.stream
-                .launch_builder(&self.f_discount)
-                .arg(discount_nodes)
-                .arg(&n_act)
-                .arg(&self.d_na)
-                .arg(&self.d_off)
-                .arg(&self.d_src)
-                .arg(&mut self.d_regrets)
-                .arg(&mut self.d_strat)
-                .arg(&pos)
-                .arg(&neg)
-                .arg(&sd)
-                .launch(Self::cfg(n_act as u32))
-                .map_err(e)?;
+        if let Some(cg) = self.compact.as_mut() {
+            cg.launch_discount(
+                &self.stream,
+                discount_nodes,
+                n_act,
+                &self.d_off,
+                &self.d_src,
+                pos,
+                neg,
+                sd,
+            )?;
+        } else {
+            unsafe {
+                self.stream
+                    .launch_builder(&self.f_discount)
+                    .arg(discount_nodes)
+                    .arg(&n_act)
+                    .arg(&self.d_na)
+                    .arg(&self.d_off)
+                    .arg(&self.d_src)
+                    .arg(&mut self.d_regrets)
+                    .arg(&mut self.d_strat)
+                    .arg(&pos)
+                    .arg(&neg)
+                    .arg(&sd)
+                    .launch(Self::cfg(n_act as u32))
+                    .map_err(e)?;
+            }
         }
         #[cfg(test)]
         self.phase_mark("end", -1)?;
@@ -3537,8 +3727,18 @@ impl PreflopGpu {
         Ok(())
     }
 
-    /// Copy the arenas back so node_view/export/browse see the GPU solve.
+    /// Copy the tables back to the CPU solver so node_view/export/browse see the GPU solve.
+    /// Supports both `f32` arenas (`Heap`/`File`) and quantized `CompactTables` (`CompactHeap`/`CompactFile`).
     pub fn sync_to_cpu(&self, s: &mut PreflopSolver) -> Result<(), String> {
+        if let Some(cg) = self.compact.as_ref() {
+            let ct = s.compact.as_mut().ok_or_else(|| {
+                "GPU engine uses compact tables, but CPU solver uses f32 arenas".to_string()
+            })?;
+            return cg.sync_to_cpu(&self.stream, ct);
+        }
+        if s.compact.is_some() {
+            return Err("GPU engine uses f32 arenas, but CPU solver uses compact tables".into());
+        }
         if self.arena_len == 0 {
             return Ok(());
         }
@@ -3582,6 +3782,40 @@ impl PreflopGpu {
             s.regrets.slice_mut().copy_from_slice(regs);
             s.strat_sum.slice_mut().copy_from_slice(strat);
         }
+        Ok(())
+    }
+
+    /// Upload CPU solver tables (`f32` arenas or `CompactTables`) onto the GPU
+    /// without reconstructing the engine (e.g. after warm-start, reset, or host edits).
+    pub fn sync_from_cpu(&mut self, s: &PreflopSolver) -> Result<(), String> {
+        if let Some(cg) = self.compact.as_mut() {
+            let ct = s.compact.as_ref().ok_or_else(|| {
+                "GPU engine uses compact tables, but CPU solver uses f32 arenas".to_string()
+            })?;
+            return cg.sync_from_cpu(&self.stream, ct);
+        }
+        if s.compact.is_some() {
+            return Err("GPU engine uses f32 arenas, but CPU solver uses compact tables".into());
+        }
+        if self.rnr.is_some() {
+            return Err("sync_from_cpu does not support the trust dial".into());
+        }
+        if s.arena_len != self.arena_len {
+            return Err("CPU solver arena length changed under the GPU engine".into());
+        }
+        if self.arena_len == 0 {
+            return Ok(());
+        }
+        // SAFETY: exclusive host read while uploading to device.
+        let (regs, strat) = unsafe { (s.regrets.slice(), s.strat_sum.slice()) };
+        if regs.len() != self.arena_len || strat.len() != self.arena_len {
+            return Err("CPU solver arena backing length mismatch".into());
+        }
+        let mut d_reg = self.d_regrets.slice_mut(0..self.arena_len);
+        let mut d_st = self.d_strat.slice_mut(0..self.arena_len);
+        self.stream.memcpy_htod(regs, &mut d_reg).map_err(e)?;
+        self.stream.memcpy_htod(strat, &mut d_st).map_err(e)?;
+        self.stream.synchronize().map_err(e)?;
         Ok(())
     }
 

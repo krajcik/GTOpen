@@ -376,3 +376,28 @@ See `docs/preflop_modeling_fix.md`; the Data sample is online, not live casino.
   `cargo test --release -p solver --lib preflop::icm::tests`,
   `cargo test --release -p solver --lib preflop::leaf_model`,
   `cargo test --release -p server preflop_memory`.
+- CUDA `CompactTables` support (`crates/solver/src/preflop/gpu/compact.rs`,
+  `compact.cu`):
+  - `PreflopGpu` detects `CompactHeap` / `CompactFile` solvers automatically,
+    uploads the quantized byte tables + per-action-node `pos_scale`/`neg_scale`/`w_max`
+    + 64-bit `var_offsets` + exact CPU LUTs (`W5`/`W8`/`REG6`/`REG7`), and runs
+    `pf_down_compact`, `pf_up_compact`, and `pf_discount_compact` bit-identical
+    to `compact_arena.rs` (including unbiased SplitMix64 rounding via a device
+    `d_iter_seed` slot so CUDA graphs remain reusable across iterations).
+  - Supports normal mode (ICM + PKO bounties, side pots, LeafNet, blockers,
+    node locks/profiles) and `large_game` chunked mode, plus `sync_to_cpu` /
+    `sync_from_cpu` in 256 MiB chunks without duplicating gigabyte tables in RAM.
+    The trust dial (`rnr`) and `preflop-research` experiments require `f32`
+    arenas and return clean `Err` on compact solvers.
+  - RTX 5060 Ti 16 GB VRAM (~14.5 GB usable) thresholds for 8-max trees:
+    - PKO (ICM + bounties + side pots + LeafNet, normal mode): up to ~8.0M
+      nodes with `CompactTables` (~14.2 GB) vs ~5.0M nodes with `f32` (~14.2 GB).
+    - Cash/ChipEV (normal mode): up to ~9.0M nodes vs ~5.4M with `f32`.
+    - Cash/ChipEV (`large_game` 48-part mode): up to ~26M nodes (removing the
+      32-bit `arena_len` cap) vs ~9.0M with `f32`.
+    - 34.1M-node `seed 9001` exceeds 16 GB VRAM even with `CompactTables`
+      (~60.5 GB normal PKO; ~18.6 GB even without ICM/reach/val) because Tree
+      SoA (5.46 GB) + CompactTables (9.88 GB) + LeafNet (0.87 GB) alone total
+      16.21 GB; `PreflopGpu::new` rejects cleanly before touching CUDA and falls
+      back to CPU `CompactFile`.
+  - Relevant GPU tests: `cargo test -p solver --features gpu --lib preflop::gpu::compact::tests`.
