@@ -2203,6 +2203,7 @@ fn pf_estimate_body(
     let resident_mb = admission.resident_bytes.map(|b| b as f64 / 1e6);
     let limit_resident_mb = admission.resident_limit_bytes as f64 / 1e6;
     let disk_mb = admission.disk_bytes.map(|b| b as f64 / 1e6);
+    let disk_avail_mb = admission.disk_avail_bytes.map(|b| b as f64 / 1e6);
     let mut plan = pf_engine_plan(arena_mb, est.nodes as usize, gpu_need_mb, gpu_large_mb);
     if let Some(res_mb) = resident_mb.filter(|_| admission.file_backed) {
         plan.ram_mb = res_mb;
@@ -2219,6 +2220,8 @@ fn pf_estimate_body(
         "resident_mb": resident_mb,
         "limit_resident_mb": limit_resident_mb,
         "disk_mb": disk_mb,
+        "disk_avail_mb": disk_avail_mb,
+        "reason": admission.reason,
         "plan": plan,
     })
 }

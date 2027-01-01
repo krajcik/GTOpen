@@ -139,8 +139,49 @@ view = estimateView(estimate({
 assert.equal(view.state, 'warn');
 assert.match(view.lines[1], /only just fits/);
 
-// file-backed game rejected by admission stays bad and keeps resident limit terms
-view = estimateView(estimate({
+// sufficient RAM + insufficient temporary disk: admission fails on disk, not RAM
+const diskReason = 'preflop tree too large: file-backed solver tables need 43.46 GiB on the temporary volume (46127577912 bytes plus headroom) and only 18.33 GiB is free. Free temporary disk space or trim open sizes, raise multipliers, the raise cap, or limps.';
+const diskRejected = estimate({
+  ok: false,
+  nodes: 34_118_032,
+  arena_mb: 46_127.6,
+  limit_nodes: 45_000_000,
+  limit_arena_mb: 13_067,
+  file_backed: true,
+  resident_mb: 19_500,
+  limit_resident_mb: 30_923.8,
+  disk_mb: 46_664.45,
+  disk_avail_mb: 19_686.94,
+  reason: diskReason,
+  plan: { ...cpu, ram_mb: 19_500 },
+});
+view = estimateView(diskRejected);
+assert.equal(view.state, 'bad');
+assert.equal(view.lines[0], 'Game tree: 34,118,032 nodes');
+assert.equal(view.lines[1], `RAM: needs about ${sizeText(19_500)} — fits\u00a0✓`);
+assert.doesNotMatch(view.lines[1], /too big|✗/);
+assert.equal(view.lines[2], `Temporary disk: needs ${sizeText(46_664.45)}, ${sizeText(19_686.94)} free — no room\u00a0✗`);
+assert.equal(view.lines.length, 3, 'shows temporary disk shortage and omits card/engine lines');
+assert.ok(view.lines.every(line => line.length <= 58), 'disk rejection lines fit a narrow panel');
+assert.match(view.tip, /temporary disk space/i);
+assert.match(view.tip, new RegExp(sizeText(46_664.45).replace('.', '\\.')));
+assert.match(view.tip, new RegExp(sizeText(19_686.94).replace('.', '\\.')));
+assert.match(view.tip, /Free temporary disk space/);
+
+// sufficient (borderline) RAM + insufficient disk: RAM warns, disk fails
+view = estimateView({ ...diskRejected, resident_mb: 28_500, plan: { ...cpu, ram_mb: 28_500 } });
+assert.equal(view.state, 'bad');
+assert.match(view.lines[1], /only just fits\u00a0⚠/);
+assert.match(view.lines[2], /^Temporary disk:.*no room\u00a0✗$/);
+
+// disk rejection also works from disk_mb/disk_avail_mb when reason is omitted, and shows 0 MB free cleanly
+view = estimateView({ ...diskRejected, reason: null, disk_avail_mb: 0 });
+assert.equal(view.state, 'bad');
+assert.match(view.lines[1], /fits\u00a0✓/);
+assert.equal(view.lines[2], `Temporary disk: needs ${sizeText(46_664.45)}, 0 MB free — no room\u00a0✗`);
+
+// inverse: insufficient RAM + sufficient temporary disk (resident RAM limit) reports RAM, not disk
+const ramRejected = estimate({
   ok: false,
   nodes: 34_118_032,
   arena_mb: 46_127.6,
@@ -149,16 +190,35 @@ view = estimateView(estimate({
   file_backed: true,
   resident_mb: 20_000,
   limit_resident_mb: 18_500,
+  disk_mb: 46_664.45,
+  disk_avail_mb: 107_374.18,
+  reason: 'preflop tree too large: file-backed solve needs 19073 MB of resident RAM and the safe resident budget is 17643 MB.',
   plan: { ...cpu, ram_mb: 20_000 },
-}));
+});
+view = estimateView(ramRejected);
 assert.equal(view.state, 'bad');
-assert.match(view.lines[1], /too big for this computer right now/);
+assert.match(view.lines[1], /too big for this computer right now\u00a0✗/);
 assert.equal(view.lines.length, 2);
+assert.doesNotMatch(view.lines.join(' '), /disk/i);
 assert.match(view.tip, new RegExp(sizeText(18_500).replace('.', '\\.')));
+assert.doesNotMatch(view.tip, /Free temporary disk space/);
+
+// inverse: insufficient RAM via node limit + sufficient temporary disk also reports RAM, not disk
+view = estimateView({
+  ...ramRejected,
+  limit_nodes: 20_000_000,
+  resident_mb: 16_000,
+  limit_resident_mb: 18_500,
+  reason: 'preflop tree too large: ~34118032 nodes exceeds the 20000000-node limit.',
+});
+assert.equal(view.state, 'bad');
+assert.match(view.lines[1], /too big for this computer right now\u00a0✗/);
+assert.equal(view.lines.length, 2);
+assert.doesNotMatch(view.lines.join(' '), /disk/i);
 
 // nothing a player reads uses the engine's own words
-for (const v of [estimateView(estimate()), estimateView(estimate({ plan: cpu })), estimateView(estimate({ ok: false }))]) {
-  assert.doesNotMatch(v.lines.join(' ') + v.tip, /arena|VRAM|CUDA|env var/i);
+for (const v of [estimateView(estimate()), estimateView(estimate({ plan: cpu })), estimateView(estimate({ ok: false })), estimateView(diskRejected), estimateView(ramRejected)]) {
+  assert.doesNotMatch(v.lines.join(' ') + v.tip, /arena|VRAM|CUDA|env var|PREFLOP_MAX/i);
 }
 console.log('preflop memory: ok');
 

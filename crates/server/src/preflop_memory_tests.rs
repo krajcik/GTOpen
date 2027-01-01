@@ -258,14 +258,54 @@ fn preflight_estimate_uses_constructor_admission_model() {
     assert_eq!(reply["limit_nodes"], 45_000_000);
     assert!((reply["resident_mb"].as_f64().unwrap() - 20_300.0).abs() < 1e-6);
     assert!((reply["limit_resident_mb"].as_f64().unwrap() - 21_500.0).abs() < 1e-6);
+    assert!((reply["disk_mb"].as_f64().unwrap() - 46_664.448_824).abs() < 1e-6);
+    assert!((reply["disk_avail_mb"].as_f64().unwrap() - 68_719.476_736).abs() < 1e-6);
+    assert!(reply["reason"].is_null());
     assert!((reply["plan"]["ram_mb"].as_f64().unwrap() - 20_300.0).abs() < 1e-6);
 
-    let rejected = solver::preflop::TreeAdmission {
+    // Sufficient RAM, insufficient temporary disk: exposes disk_avail_mb and disk rejection reason.
+    let disk_reason = "preflop tree too large: file-backed solver tables need 43.46 GiB on \
+        the temporary volume (46127577912 bytes plus headroom) and only 18.33 GiB is free. \
+        Free temporary disk space or trim open sizes, raise multipliers, the raise cap, or limps.";
+    let disk_rejected = solver::preflop::TreeAdmission {
         ok: false,
-        reason: Some("preflop tree too large: file-backed solve needs ...".into()),
+        resident_bytes: Some(20_300_000_000),
+        resident_limit_bytes: 30_923_764_531,
+        disk_bytes: Some(46_664_448_824),
+        disk_avail_bytes: Some(19_686_940_672),
+        reason: Some(disk_reason.into()),
+        ..admitted.clone()
+    };
+    let bad_disk = pf_estimate_body(&est, &disk_rejected, f64::INFINITY, f64::INFINITY);
+    assert_eq!(bad_disk["ok"], false);
+    assert_eq!(bad_disk["file_backed"], true);
+    assert!(
+        bad_disk["resident_mb"].as_f64().unwrap()
+            <= bad_disk["limit_resident_mb"].as_f64().unwrap()
+    );
+    assert!(bad_disk["disk_mb"].as_f64().unwrap() > bad_disk["disk_avail_mb"].as_f64().unwrap());
+    assert!((bad_disk["disk_avail_mb"].as_f64().unwrap() - 19_686.940_672).abs() < 1e-6);
+    assert_eq!(bad_disk["reason"].as_str(), Some(disk_reason));
+
+    // Inverse: insufficient RAM, sufficient temporary disk: exposes RAM rejection reason and disk_avail_mb.
+    let ram_reason = "preflop tree too large: file-backed solve needs 19360 MB of resident RAM \
+        and the safe resident budget is 17643 MB.";
+    let ram_rejected = solver::preflop::TreeAdmission {
+        ok: false,
+        resident_bytes: Some(20_300_000_000),
+        resident_limit_bytes: 18_500_000_000,
+        disk_bytes: Some(46_664_448_824),
+        disk_avail_bytes: Some(107_374_182_400),
+        reason: Some(ram_reason.into()),
         ..admitted
     };
-    let bad = pf_estimate_body(&est, &rejected, f64::INFINITY, f64::INFINITY);
-    assert_eq!(bad["ok"], false);
-    assert_eq!(bad["file_backed"], true);
+    let bad_ram = pf_estimate_body(&est, &ram_rejected, f64::INFINITY, f64::INFINITY);
+    assert_eq!(bad_ram["ok"], false);
+    assert_eq!(bad_ram["file_backed"], true);
+    assert!(
+        bad_ram["resident_mb"].as_f64().unwrap() > bad_ram["limit_resident_mb"].as_f64().unwrap()
+    );
+    assert!(bad_ram["disk_mb"].as_f64().unwrap() <= bad_ram["disk_avail_mb"].as_f64().unwrap());
+    assert!((bad_ram["disk_avail_mb"].as_f64().unwrap() - 107_374.182_4).abs() < 1e-6);
+    assert_eq!(bad_ram["reason"].as_str(), Some(ram_reason));
 }

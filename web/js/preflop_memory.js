@@ -81,11 +81,44 @@ export function planChip(plan, running = false) {
     : { label: 'GPU', tip: 'The next solve will run on the GPU.' };
 }
 
+/** True when admission failed on temporary disk space rather than RAM. */
+function isDiskRejection(e) {
+  if (e.ok) return false;
+  if (typeof e.reason === 'string' && e.reason.length > 0) {
+    return /temporary (volume|disk)|disk space/i.test(e.reason);
+  }
+  const fileBacked = Boolean(e.file_backed);
+  const ramFits = !e.truncated
+    && !(Number.isFinite(e.limit_nodes) && e.nodes > e.limit_nodes)
+    && !(Number.isFinite(e.resident_mb) && Number.isFinite(e.limit_resident_mb) && e.resident_mb > e.limit_resident_mb);
+  return fileBacked
+    && ramFits
+    && Number.isFinite(e.disk_mb)
+    && Number.isFinite(e.disk_avail_mb)
+    && e.disk_mb > e.disk_avail_mb;
+}
+
+/** Format free temporary disk space without rounding zero up to 1 MB. */
+function freeDiskText(mb) {
+  return mb > 0 ? sizeText(mb) : '0 MB';
+}
+
+/** Temporary disk line when a file-backed game does not fit in free temp disk space. */
+function diskLine(e) {
+  const hasNeed = Number.isFinite(e.disk_mb);
+  const hasAvail = Number.isFinite(e.disk_avail_mb);
+  if (hasNeed && hasAvail) {
+    return `Temporary disk: needs ${sizeText(e.disk_mb)}, ${freeDiskText(e.disk_avail_mb)} free \u2014 no room\u00a0\u2717`;
+  }
+  if (hasNeed) return `Temporary disk: needs ${sizeText(e.disk_mb)} \u2014 not enough free space\u00a0\u2717`;
+  return 'Temporary disk: not enough free space\u00a0\u2717';
+}
+
 /**
  * The size lines of the game on the form, from an estimate reply: the game
- * tree, RAM, GPU memory and where it solves, one fact a line.
- * Returns the lines, the "?" popup text and the state of the RAM line
- * ('ok' | 'warn' | 'bad').
+ * tree, RAM, any limiting temporary disk shortage, GPU memory and where it
+ * solves, one fact a line. Returns the lines, the "?" popup text and the
+ * overall estimate state ('ok' | 'warn' | 'bad').
  */
 export function estimateView(e) {
   // A server from before the plan (pulled but not restarted) sends only the
@@ -99,10 +132,13 @@ export function estimateView(e) {
     && Number.isFinite(e.limit_resident_mb)
     && e.limit_resident_mb > 0
     && e.resident_mb > 0.9 * e.limit_resident_mb;
-  const borderline = e.ok && (e.nodes > 0.9 * e.limit_nodes || nearArena || nearResident);
+  const nearRam = e.nodes > 0.9 * e.limit_nodes || nearArena || nearResident;
+  const diskShortage = isDiskRejection(e);
+  const borderline = e.ok && nearRam;
   const state = !e.ok ? 'bad' : borderline ? 'warn' : 'ok';
+  const ramState = !e.ok && !diskShortage ? 'bad' : nearRam ? 'warn' : 'ok';
   // the mark stays on the line with its word
-  const verdict = { ok: 'fits\u00a0\u2713', warn: 'only just fits\u00a0\u26a0', bad: 'too big for this computer right now\u00a0\u2717' }[state];
+  const verdict = { ok: 'fits\u00a0\u2713', warn: 'only just fits\u00a0\u26a0', bad: 'too big for this computer right now\u00a0\u2717' }[ramState];
   // the RAM limit in the same terms as the figure shown
   const limit = fileBacked && Number.isFinite(e.limit_resident_mb)
     ? e.limit_resident_mb
@@ -111,10 +147,22 @@ export function estimateView(e) {
     `Game tree: ${nodes} nodes`,
     `RAM: needs ${e.truncated ? 'more than' : 'about'} ${sizeText(ramMb)} \u2014 ${verdict}`,
   ];
+  if (diskShortage) lines.push(diskLine(e));
   if (e.ok && plan.engine) lines.push(cardText(plan), engineText(plan));
   else if (e.ok) lines.push(UNKNOWN_ENGINE);
   const smaller = 'fewer sizes, fewer raises, no limps or no all-in as a raise size';
   const card = plan.engine ? cardState(plan) : null;
+  const diskTip = !diskShortage ? ''
+    : Number.isFinite(e.disk_mb) && Number.isFinite(e.disk_avail_mb)
+      ? `Large games keep the solver's tables in temporary files on disk. This game needs about ` +
+        `${sizeText(e.disk_mb)} of temporary disk space, and only ${freeDiskText(e.disk_avail_mb)} ` +
+        `is free right now. Free temporary disk space, or make the game smaller: ${smaller}.`
+      : Number.isFinite(e.disk_mb)
+        ? `Large games keep the solver's tables in temporary files on disk. This game needs about ` +
+          `${sizeText(e.disk_mb)} of temporary disk space. Free temporary disk space, or make the ` +
+          `game smaller: ${smaller}.`
+        : `Large games keep the solver's tables in temporary files on disk, and there is not enough ` +
+          `temporary disk space free right now. Free temporary disk space, or make the game smaller: ${smaller}.`;
   const tip = !plan.engine ? RESTART_TIP : [
     `RAM is this computer's normal memory; every game has to fit there. Right now it can take ` +
       `a game like this up to about ${sizeText(limit)}.`,
@@ -126,8 +174,9 @@ export function estimateView(e) {
       `the game solves on the CPU, in RAM only: same answer, slower.`,
     plan.engine && largeGame(plan)
       ? 'This game is in large-game mode: it is too big for the GPU all at once, so the GPU takes it a part at a time.' : '',
+    diskTip,
     state === 'warn' ? 'Only just fits: the build may still be refused if memory gets tighter.' : '',
-    state === 'bad' ? `To make the game smaller: ${smaller}.` : '',
+    state === 'bad' && !diskShortage ? `To make the game smaller: ${smaller}.` : '',
     e.ok && card === 'too_big' ? `To fit the GPU, make the game smaller: ${smaller}.` : '',
     e.ok && card === 'busy' ? 'To fit the GPU, close whatever else is using it, or make the game smaller.' : '',
   ].filter(Boolean).join(' ');

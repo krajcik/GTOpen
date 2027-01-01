@@ -2,6 +2,10 @@
 
 What changed in GTOpen, newest first, in plain words. The version you are running shows at the right end of the app's top bar.
 
+## 1.71.16 - 2027-01-01
+
+- Preflop Lab: when a large game fits in RAM but does not have enough free temporary disk space, the size estimate now reports the temporary disk shortage and free space instead of a RAM failure.
+
 ## 1.71.15 - 2027-01-01
 
 - Preflop Lab: memory checks now include the full size and refresh peak of learned postflop models, and the live size estimate uses the same memory check as building a game so large file-backed games are no longer shown as too big when they fit.

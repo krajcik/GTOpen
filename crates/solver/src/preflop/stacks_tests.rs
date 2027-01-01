@@ -430,6 +430,18 @@ fn seed_9001_storage_and_admission_budgets() {
         .admit(TableStorage::File, profile, &tight_ram)
         .unwrap_err();
     assert!(err_tight.contains("resident RAM"), "{err_tight}");
+    let preflight_tight_ram = est.evaluate_admission(profile, &tight_ram);
+    assert!(!preflight_tight_ram.ok);
+    assert!(preflight_tight_ram.file_backed);
+    assert!(preflight_tight_ram.resident_bytes.unwrap() > preflight_tight_ram.resident_limit_bytes);
+    assert!(
+        preflight_tight_ram.disk_bytes.unwrap() <= preflight_tight_ram.disk_avail_bytes.unwrap()
+    );
+    assert_eq!(preflight_tight_ram.disk_avail_bytes, Some(100 * GIB));
+    assert_eq!(
+        preflight_tight_ram.reason.as_deref(),
+        Some(err_tight.as_str())
+    );
 
     // 4. Sufficient RAM (48 GiB) but insufficient temporary disk (e.g. 18.33 GiB free):
     //    rejected before reserving the tree or touching the disk.
@@ -438,6 +450,16 @@ fn seed_9001_storage_and_admission_budgets() {
         .admit(TableStorage::File, profile, &low_disk)
         .unwrap_err();
     assert!(err_disk.contains("temporary volume"), "{err_disk}");
+    let preflight_low_disk = est.evaluate_admission(profile, &low_disk);
+    assert!(!preflight_low_disk.ok);
+    assert!(preflight_low_disk.file_backed);
+    assert!(preflight_low_disk.resident_bytes.unwrap() <= preflight_low_disk.resident_limit_bytes);
+    assert!(preflight_low_disk.disk_bytes.unwrap() > preflight_low_disk.disk_avail_bytes.unwrap());
+    assert_eq!(preflight_low_disk.disk_avail_bytes, Some(19_686_940_672));
+    assert_eq!(
+        preflight_low_disk.reason.as_deref(),
+        Some(err_disk.as_str())
+    );
 
     // 5. Truncated count is never admitted and reports unknown temporary bytes.
     est.truncated = true;
