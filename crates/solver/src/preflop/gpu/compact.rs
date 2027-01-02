@@ -606,6 +606,96 @@ mod tests {
         );
     }
 
+    /// CPU-only regression test (runs without CUDA, including on macOS) reproducing the
+    /// exact ~0.0041 EV divergence observed when comparing pruned CPU (`prune = true`, default)
+    /// against `PreflopGpu`'s unpruned level-synchronous traversal (`prune = false`).
+    ///
+    /// When an opponent action has `sigma == 0` across all 169 hands, CPU pruning skips
+    /// descending into that subtree (leaving `w_max == 0` at descendant nodes on iteration 1),
+    /// whereas `PreflopGpu` visits every action node and adds `reach[p] * sigma` to the
+    /// strategy sums — identical to `cpu.prune = false` (matching `tests/preflop_gpu.rs`).
+    #[test]
+    fn compact_pruning_diverges_from_unpruned_gpu_baseline_on_cpu() {
+        let eq = test_eq();
+        let cfg = test_cfg(3, "raw", 2);
+
+        let mut pruned =
+            PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), false).unwrap();
+        let mut unpruned_heap =
+            PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), false).unwrap();
+        let mut unpruned_file =
+            PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), true).unwrap();
+        let mut f32_unpruned = PreflopSolver::new(cfg, eq).unwrap();
+
+        assert!(pruned.prune, "default raw solver should have pruning on");
+        unpruned_heap.prune = false;
+        unpruned_file.prune = false;
+        f32_unpruned.prune = false;
+
+        // Iteration 1: regrets are bit-identical between pruned and unpruned compact CPU,
+        // while pruned leaves w_max == 0 on opponent-zero subtrees where unpruned/GPU writes mass.
+        pruned.iterate();
+        unpruned_heap.iterate();
+        unpruned_file.iterate();
+        f32_unpruned.iterate();
+
+        {
+            let ct_p = pruned.compact.as_ref().unwrap();
+            let ct_u = unpruned_heap.compact.as_ref().unwrap();
+            let ct_f = unpruned_file.compact.as_ref().unwrap();
+            unsafe {
+                assert_eq!(ct_p.pos_scale_slice(), ct_u.pos_scale_slice());
+                assert_eq!(ct_p.neg_scale_slice(), ct_u.neg_scale_slice());
+                assert_eq!(ct_p.reg_bytes(), ct_u.reg_bytes());
+                let pruned_zero_wm_nodes = ct_p
+                    .w_max_slice()
+                    .iter()
+                    .zip(ct_u.w_max_slice().iter())
+                    .filter(|&(&wp, &wu)| wp == 0.0 && wu > 0.0)
+                    .count();
+                assert!(
+                    pruned_zero_wm_nodes > 0,
+                    "expected pruned CPU to skip strategy accumulation on opponent-zero nodes"
+                );
+                // Heap and File unpruned compact tables are bit-for-bit identical.
+                assert_eq!(ct_u.pos_scale_slice(), ct_f.pos_scale_slice());
+                assert_eq!(ct_u.neg_scale_slice(), ct_f.neg_scale_slice());
+                assert_eq!(ct_u.w_max_slice(), ct_f.w_max_slice());
+                assert_eq!(ct_u.reg_bytes(), ct_f.reg_bytes());
+                assert_eq!(ct_u.strat_bytes(), ct_f.strat_bytes());
+            }
+        }
+
+        for _ in 1..6 {
+            pruned.iterate();
+            unpruned_heap.iterate();
+            unpruned_file.iterate();
+            f32_unpruned.iterate();
+        }
+
+        let (_, ev_pruned) = pruned.gaps_and_evs();
+        let (gap_heap, ev_heap) = unpruned_heap.gaps_and_evs();
+        let (gap_file, ev_file) = unpruned_file.gaps_and_evs();
+        let (_, ev_f32) = f32_unpruned.gaps_and_evs();
+
+        assert!(
+            (ev_pruned[0] - ev_heap[0]).abs() > 3e-3,
+            "expected prune=true vs prune=false seat 0 EV divergence (>3e-3), got pruned={} unpruned={}",
+            ev_pruned[0],
+            ev_heap[0]
+        );
+        for p in 0..3 {
+            assert_eq!(ev_heap[p].to_bits(), ev_file[p].to_bits());
+            assert_eq!(gap_heap[p].to_bits(), gap_file[p].to_bits());
+            assert!(
+                (ev_heap[p] - ev_f32[p]).abs() < 2e-3,
+                "unpruned compact vs f32 seat {p} EV mismatch: compact={} f32={}",
+                ev_heap[p],
+                ev_f32[p]
+            );
+        }
+    }
+
     #[test]
     fn compact_gpu_matches_cpu_when_cuda_present() {
         if !matches!(std::panic::catch_unwind(|| CudaContext::new(0)), Ok(Ok(_))) {
@@ -618,10 +708,45 @@ mod tests {
                 PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), on_disk).unwrap();
             let mut gpu_host =
                 PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), on_disk).unwrap();
+            // PreflopGpu never prunes opponent-zero subtrees (level-synchronous kernels always
+            // visit every node, matching tests/preflop_gpu.rs and docs/technical_reference.md).
+            cpu.prune = false;
+            gpu_host.prune = false;
             let mut gpu = PreflopGpu::new(&gpu_host, 2048).expect("compact GPU init");
             assert!(gpu.is_compact());
 
-            for _ in 0..6 {
+            // Iteration 1: verify compact table scales match to float-order noise (1e-5)
+            // and quantized regret/strategy bytes match without pruned-subtree drift.
+            cpu.iterate();
+            gpu.iterate(&mut gpu_host).expect("compact GPU iterate 1");
+            gpu.sync_to_cpu(&mut gpu_host)
+                .expect("compact sync_to_cpu iter 1");
+            {
+                let ct_c = cpu.compact.as_ref().unwrap();
+                let ct_g = gpu_host.compact.as_ref().unwrap();
+                unsafe {
+                    for (name, cs, gs) in [
+                        ("pos_scale", ct_c.pos_scale_slice(), ct_g.pos_scale_slice()),
+                        ("neg_scale", ct_c.neg_scale_slice(), ct_g.neg_scale_slice()),
+                        ("w_max", ct_c.w_max_slice(), ct_g.w_max_slice()),
+                    ] {
+                        let max_diff = cs
+                            .iter()
+                            .zip(gs.iter())
+                            .map(|(&a, &b)| (a - b).abs())
+                            .fold(0.0f32, f32::max);
+                        assert!(
+                            max_diff < 1e-5,
+                            "on_disk={on_disk} iter 1 {name} max diff={max_diff:.3e}"
+                        );
+                    }
+                    assert_eq!(ct_c.reg_bytes(), ct_g.reg_bytes());
+                    assert_eq!(ct_c.strat_bytes(), ct_g.strat_bytes());
+                }
+            }
+
+            // Iterations 2..=6: exercises CUDA Graph capture/replay with device iter_seed.
+            for _ in 1..6 {
                 cpu.iterate();
                 gpu.iterate(&mut gpu_host).expect("compact GPU iterate");
             }
@@ -657,6 +782,42 @@ mod tests {
                 assert!((re_evs[p] - cpu_evs[p]).abs() < 1e-4);
                 assert!((re_gaps[p] - cpu_gaps[p]).abs() < 1e-4);
             }
+        }
+
+        // Also verify compact large-game chunked mode parity against unpruned CPU.
+        let mut cpu_lg =
+            PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), false).unwrap();
+        let mut gpu_lg_host = PreflopSolver::new_compact_for_test(cfg, eq, false).unwrap();
+        cpu_lg.prune = false;
+        gpu_lg_host.prune = false;
+        let mut gpu_lg = PreflopGpu::new_large(&gpu_lg_host, 2048).expect("large compact GPU init");
+        assert!(gpu_lg.is_compact());
+        for _ in 0..6 {
+            cpu_lg.iterate();
+            gpu_lg
+                .iterate(&mut gpu_lg_host)
+                .expect("large compact GPU iterate");
+        }
+        gpu_lg
+            .sync_to_cpu(&mut gpu_lg_host)
+            .expect("large compact sync_to_cpu");
+        let (cpu_gaps, cpu_evs) = cpu_lg.gaps_and_evs();
+        let (gpu_gaps, gpu_evs) = gpu_lg
+            .gaps_and_evs()
+            .expect("large compact GPU gaps_and_evs");
+        for p in 0..3 {
+            assert!(
+                (cpu_evs[p] - gpu_evs[p]).abs() < 1e-3,
+                "large_game seat {p} EV mismatch: cpu={} gpu={}",
+                cpu_evs[p],
+                gpu_evs[p]
+            );
+            assert!(
+                (cpu_gaps[p] - gpu_gaps[p]).abs() < 1e-3,
+                "large_game seat {p} gap mismatch: cpu={} gpu={}",
+                cpu_gaps[p],
+                gpu_gaps[p]
+            );
         }
     }
 }
