@@ -1173,23 +1173,185 @@ fn convert_to_compact_heap_rejects_after_iterations_and_unsafe_states() {
     assert!(!compact_file.try_convert_to_compact_heap().unwrap());
     assert!(compact_file.compact.as_ref().unwrap().on_disk());
 
-    // 3. File-backed f32 tables are rejected cleanly without mutating.
-    let mut file_f32 = PreflopSolver::with_storage(c.clone(), eq.clone(), |_| true).unwrap();
-    assert!(!file_f32.is_compact_tables());
-    assert!(matches!(file_f32.regrets, Arena::File(_)));
-    let err = file_f32.try_convert_to_compact_heap().unwrap_err();
+    // 3. File-backed f32 tables after iteration > 0 are rejected cleanly without mutating.
+    let mut trained_file = PreflopSolver::with_storage(c.clone(), eq.clone(), |_| true).unwrap();
+    trained_file.iterate();
+    let before_file_evs = trained_file.evs();
+    let err = trained_file.try_convert_to_compact_heap().unwrap_err();
     assert!(
-        err.contains("file-backed"),
-        "expected file-backed error, got: {err}"
+        err.contains("iteration 0"),
+        "expected iteration-0 error for Arena::File, got: {err}"
     );
-    assert!(!file_f32.is_compact_tables());
-    assert!(matches!(file_f32.regrets, Arena::File(_)));
+    assert!(!trained_file.is_compact_tables());
+    assert!(matches!(trained_file.regrets, Arena::File(_)));
+    assert!(matches!(trained_file.strat_sum, Arena::File(_)));
+    assert_eq!(trained_file.evs(), before_file_evs);
 
     // 4. Frozen seat at iteration 0 is rejected cleanly without mutating.
-    let mut frozen = PreflopSolver::new(c, eq).unwrap();
+    let mut frozen = PreflopSolver::new(c.clone(), eq.clone()).unwrap();
     frozen.seat_frozen[0] = true;
     let err = frozen.try_convert_to_compact_heap().unwrap_err();
     assert!(err.contains("frozen"), "expected frozen error, got: {err}");
     assert!(!frozen.is_compact_tables());
     assert!(!frozen.regrets.is_empty());
+
+    // 5. AdmissionPolicy RAM budget enforcement for Arena::File -> CompactHeap / CompactFile.
+    let mut tight_file = PreflopSolver::with_storage(c.clone(), eq.clone(), |_| true).unwrap();
+    let sz = compact_arena::CompactTables::validate_layout_sizes(&tight_file.nodes).unwrap();
+    let data_bytes = sz.total_data_bytes().unwrap();
+    let compact_heap_ram = data_bytes + sz.meta_ram_bytes;
+    // Choose a RAM budget strictly between meta_ram_bytes and compact_heap_ram.
+    assert!(
+        sz.meta_ram_bytes < compact_heap_ram,
+        "expected compact data bytes > 0"
+    );
+    let tight_avail_ram = ((sz.meta_ram_bytes + compact_heap_ram) / 2) * 100 / 60;
+    let tight_policy = AdmissionPolicy::for_test(tight_avail_ram, Some(0));
+    assert!(
+        tight_policy.resident_budget_bytes(TableStorage::CompactHeap) < compact_heap_ram,
+        "tight policy must reject CompactHeap"
+    );
+    assert!(
+        tight_policy.resident_budget_bytes(TableStorage::CompactFile) >= sz.meta_ram_bytes,
+        "tight policy must admit CompactFile metadata"
+    );
+
+    // CompactHeap-only conversion must reject without freeing Arena::File.
+    let orig_reg_bytes = tight_file.regrets.file_bytes();
+    let orig_strat_bytes = tight_file.strat_sum.file_bytes();
+    assert!(orig_reg_bytes > 0 && orig_strat_bytes > 0);
+    let err = tight_file
+        .try_convert_to_compact_with_policy(&tight_policy, false)
+        .unwrap_err();
+    assert!(
+        err.contains("budget"),
+        "expected RAM budget error, got: {err}"
+    );
+    assert!(!tight_file.is_compact_tables());
+    assert!(matches!(tight_file.regrets, Arena::File(_)));
+    assert!(matches!(tight_file.strat_sum, Arena::File(_)));
+    assert_eq!(tight_file.regrets.file_bytes(), orig_reg_bytes);
+    assert_eq!(tight_file.strat_sum.file_bytes(), orig_strat_bytes);
+
+    // With file fallback enabled (used by GPU fallback), the same tight RAM
+    // policy converts Arena::File -> CompactFile even with 0 extra free disk
+    // because dropping Arena::File frees ~4.7x more disk than CompactFile needs.
+    assert!(tight_file
+        .try_convert_to_compact_with_policy(&tight_policy, true)
+        .unwrap());
+    assert!(tight_file.is_compact_tables());
+    assert!(tight_file.compact.as_ref().unwrap().on_disk());
+    assert!(matches!(tight_file.regrets, Arena::Heap(_)));
+    assert!(matches!(tight_file.strat_sum, Arena::Heap(_)));
+    assert!(tight_file.regrets.is_empty());
+    assert!(tight_file.strat_sum.is_empty());
+    assert_eq!(tight_file.regrets.file_bytes(), 0);
+    assert_eq!(tight_file.strat_sum.file_bytes(), 0);
+
+    let mut direct_file = PreflopSolver::new_compact_for_test(c.clone(), eq.clone(), true).unwrap();
+    for _ in 0..8 {
+        tight_file.iterate();
+        direct_file.iterate();
+    }
+    let (g_conv, e_conv) = tight_file.gaps_and_evs();
+    let (g_dir, e_dir) = direct_file.gaps_and_evs();
+    for p in 0..3 {
+        assert!((e_conv[p] - e_dir[p]).abs() < 1e-6);
+        assert!((g_conv[p] - g_dir[p]).abs() < 1e-6);
+    }
+
+    // Impossibly tiny RAM budget (< meta_ram_bytes) rejects even CompactFile without mutating.
+    let mut impossible_file = PreflopSolver::with_storage(c, eq, |_| true).unwrap();
+    let tiny_policy = AdmissionPolicy::for_test(0, Some(0));
+    let err = impossible_file
+        .try_convert_to_compact_with_policy(&tiny_policy, true)
+        .unwrap_err();
+    assert!(err.contains("budget"), "expected budget error, got: {err}");
+    assert!(!impossible_file.is_compact_tables());
+    assert!(matches!(impossible_file.regrets, Arena::File(_)));
+    assert!(matches!(impossible_file.strat_sum, Arena::File(_)));
+}
+
+#[test]
+fn convert_file_to_compact_heap_parity_and_file_release() {
+    let eq = table();
+    let c = cfg(serde_json::json!({
+        "positions": ["CO", "BTN", "SB", "BB"],
+        "stack": 40.0,
+        "posts": [0.0, 0.0, 0.5, 1.0],
+        "limp": true,
+        "open_raises": [2.5],
+        "raise_mults": [3.0],
+        "max_raises": 3,
+        "add_allin": true,
+        "realization": "raw"
+    }));
+
+    let mut converted = PreflopSolver::with_storage(c.clone(), eq.clone(), |_| true).unwrap();
+    assert!(!converted.is_compact_tables());
+    assert!(matches!(converted.regrets, Arena::File(_)));
+    assert!(matches!(converted.strat_sum, Arena::File(_)));
+    assert!(!converted.regrets.is_empty());
+    assert!(!converted.strat_sum.is_empty());
+    assert!(converted.regrets.file_bytes() > 0);
+    assert!(converted.strat_sum.file_bytes() > 0);
+
+    // Convert Arena::File -> CompactHeap at iteration 0; must release both old
+    // Arena::File mmaps / anonymous temporary files before allocating CompactHeap.
+    assert!(converted.try_convert_to_compact_heap().unwrap());
+    assert!(converted.is_compact_tables());
+    assert!(!converted.compact.as_ref().unwrap().on_disk());
+    assert!(matches!(converted.regrets, Arena::Heap(_)));
+    assert!(matches!(converted.strat_sum, Arena::Heap(_)));
+    assert!(converted.regrets.is_empty());
+    assert!(converted.strat_sum.is_empty());
+    assert_eq!(converted.regrets.file_bytes(), 0);
+    assert_eq!(converted.strat_sum.file_bytes(), 0);
+
+    // Second call is a clean no-op.
+    assert!(!converted.try_convert_to_compact_heap().unwrap());
+
+    // Direct CompactHeap reference solver.
+    let mut direct = PreflopSolver::new_compact_for_test(c, eq, false).unwrap();
+    assert!(direct.is_compact_tables());
+
+    for _ in 0..16 {
+        converted.iterate();
+        direct.iterate();
+    }
+
+    let (gaps_conv, evs_conv) = converted.gaps_and_evs();
+    let (gaps_dir, evs_dir) = direct.gaps_and_evs();
+    for p in 0..4 {
+        assert!(
+            (evs_conv[p] - evs_dir[p]).abs() < 1e-6,
+            "seat {p} EV mismatch: converted={} direct={}",
+            evs_conv[p],
+            evs_dir[p]
+        );
+        assert!(
+            (gaps_conv[p] - gaps_dir[p]).abs() < 1e-6,
+            "seat {p} gap mismatch: converted={} direct={}",
+            gaps_conv[p],
+            gaps_dir[p]
+        );
+    }
+
+    for (u, nd) in converted.nodes.iter().enumerate() {
+        if nd.kind != KIND_ACTION {
+            continue;
+        }
+        let s_conv = converted.average_strategy(u);
+        let s_dir = direct.average_strategy(u);
+        assert_eq!(s_conv.len(), s_dir.len());
+        let max_diff = s_conv
+            .iter()
+            .zip(&s_dir)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "node {u} strategy mismatch vs direct CompactHeap: {max_diff}"
+        );
+    }
 }

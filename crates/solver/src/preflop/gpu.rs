@@ -1575,16 +1575,16 @@ pub(super) fn try_with_compact_fallback<T>(
     match build(s, budget_mb) {
         Ok(gpu) => Ok(gpu),
         Err(f32_err) => {
-            let compact_fits = compact_minimum_need_mb(s) <= budget_mb as f64
-                || (allow_large_game && compact_large_need_mb(s) <= budget_mb as f64);
-            if s.is_compact_tables()
-                || s.iteration != 0
-                || !is_vram_or_arena_limit_error(&f32_err)
-                || !compact_fits
+            if s.is_compact_tables() || s.iteration != 0 || !is_vram_or_arena_limit_error(&f32_err)
             {
                 return Err(f32_err);
             }
-            if let Err(conv_err) = s.try_convert_to_compact_heap() {
+            let compact_fits = compact_minimum_need_mb(s) <= budget_mb as f64
+                || (allow_large_game && compact_large_need_mb(s) <= budget_mb as f64);
+            if !compact_fits {
+                return Err(f32_err);
+            }
+            if let Err(conv_err) = s.try_convert_to_compact() {
                 return Err(format!(
                     "{f32_err}; compact fallback unavailable: {conv_err}"
                 ));
@@ -1600,7 +1600,8 @@ impl PreflopGpu {
     }
 
     /// Construct a GPU engine for `s`, automatically converting an unstarted
-    /// (`iteration == 0`) `f32` `Heap` solver to `CompactHeap` (~4x smaller
+    /// (`iteration == 0`) `f32` (`Heap` or `File`) solver to `CompactTables`
+    /// (`CompactHeap`, or `CompactFile` when host RAM is tight; ~4x smaller
     /// table VRAM) only when `f32` does not fit `budget_mb` (or exceeds 32-bit
     /// arena indexing) AND compact tables fit `budget_mb`.
     ///

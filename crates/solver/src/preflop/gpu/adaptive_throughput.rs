@@ -113,13 +113,17 @@ impl PreflopGpu {
     }
 
     /// `new_throughput` with automatic fallback from unstarted (`iteration == 0`)
-    /// `f32` `Heap` tables to `CompactHeap` when `f32` exceeds `budget_mb` (or
+    /// `f32` (`Heap` or `File`) tables to `CompactTables` (`CompactHeap`, or
+    /// `CompactFile` when host RAM is tight) when `f32` exceeds `budget_mb` (or
     /// 32-bit arena indexing) AND compact tables fit `budget_mb` in either
     /// single-piece or large-game GPU mode.
     ///
-    /// When `f32` fits `budget_mb` (or `s` is already compact, or `iteration > 0`,
-    /// or compact tables still do not fit `budget_mb`), behavior is identical to
-    /// `new_throughput` and `s` is left untouched.
+    /// When `s` is already `CompactHeap` or `CompactFile` (e.g. chosen by
+    /// `PreflopSolver::new`) and single-piece exceeds `budget_mb`, `new_throughput`
+    /// transitions directly to `large_game` streaming mode on `CompactGpu`.
+    /// When `f32` fits `budget_mb` (or `iteration > 0`, or compact tables still
+    /// do not fit `budget_mb`), behavior is identical to `new_throughput` and
+    /// `s` is left untouched.
     pub fn new_throughput_or_compact(
         s: &mut PreflopSolver,
         budget_mb: u64,

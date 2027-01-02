@@ -953,4 +953,203 @@ mod tests {
             assert!(!cuda_f32.is_compact_tables());
         }
     }
+
+    #[test]
+    fn compact_large_need_vs_minimum_need_and_file_or_compact_streaming_fallback() {
+        let eq = test_eq();
+        // Multi-node 4-way equal-stack tree large enough that large-game streaming
+        // saves >5 MB over one-piece even after compact table compression.
+        let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+            "positions": ["CO", "BTN", "SB", "BB"],
+            "stack": 40.0,
+            "posts": [0.0, 0.0, 0.5, 1.0],
+            "limp": true,
+            "open_raises": [2.5, 4.0],
+            "raise_mults": [3.0, 5.0],
+            "max_raises": 3,
+            "add_allin": true,
+            "rake_pct": 0.0,
+            "rake_cap": 0.0,
+            "no_flop_no_drop": true,
+            "realization": "raw"
+        }))
+        .unwrap();
+
+        let mut file_s = PreflopSolver::with_storage(cfg.clone(), eq.clone(), |_| true).unwrap();
+        let mut cmp_heap =
+            PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), false).unwrap();
+        let mut cmp_file =
+            PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), true).unwrap();
+
+        let f32_one_piece = minimum_need_mb(&file_s);
+        let f32_large = large_need_mb(&file_s);
+        let cmp_one_piece = compact_minimum_need_mb(&file_s);
+        let cmp_large = compact_large_need_mb(&file_s);
+
+        assert!((cmp_one_piece - minimum_need_mb(&cmp_heap)).abs() < 1e-9);
+        assert!((cmp_one_piece - minimum_need_mb(&cmp_file)).abs() < 1e-9);
+        assert!((cmp_large - large_need_mb(&cmp_heap)).abs() < 1e-9);
+        assert!((cmp_large - large_need_mb(&cmp_file)).abs() < 1e-9);
+        assert!(
+            cmp_large + 2.0 < cmp_one_piece && cmp_one_piece + 2.0 < f32_one_piece,
+            "expected cmp_large ({cmp_large:.2}) < cmp_one_piece ({cmp_one_piece:.2}) < f32_one_piece ({f32_one_piece:.2}) (f32_large={f32_large:.2})"
+        );
+        assert!(
+            cmp_large + 2.0 < f32_large,
+            "expected cmp_large ({cmp_large:.2}) < f32_large ({f32_large:.2})"
+        );
+
+        // Budget strictly between compact large_game and compact one-piece
+        // (so only large_game + CompactTables fits).
+        let streaming_budget = (cmp_large.ceil() as u64) + 1;
+        assert!(
+            (streaming_budget as f64) < cmp_one_piece && (streaming_budget as f64) < f32_large,
+            "streaming_budget={streaming_budget} must sit below cmp_one_piece={cmp_one_piece:.2} and f32_large={f32_large:.2}"
+        );
+
+        // Pure-Rust mirror of `PreflopGpu::new_throughput` (`in_one_piece_or_parts`):
+        // tries one-piece first, then falls back to large-game streaming mode.
+        let mock_throughput = |s: &PreflopSolver,
+                               budget_mb: u64|
+         -> Result<(&'static str, bool), String> {
+            let one_piece = minimum_need_mb(s);
+            if one_piece <= budget_mb as f64 {
+                return Ok(("one_piece", s.is_compact_tables()));
+            }
+            let large = large_need_mb(s);
+            if crate::preflop::gpu::large_game::supported(s).is_ok() && large <= budget_mb as f64 {
+                return Ok(("large_game", s.is_compact_tables()));
+            }
+            Err(format!(
+                "needs ~{one_piece:.0} MB VRAM (budget {budget_mb} MB); large-game mode: needs ~{large:.0} MB VRAM even in large-game mode (budget {budget_mb} MB)"
+                ))
+        };
+
+        // 1. Arena::File at iteration 0: f32 exceeds budget in both one-piece and
+        //    large-game; fallback converts Arena::File -> CompactHeap, releases the
+        //    old Arena::File mappings, and transitions to large_game on CompactGpu.
+        assert!(file_s.regrets.file_bytes() > 0 && file_s.strat_sum.file_bytes() > 0);
+        let (mode, used_compact) =
+            try_with_compact_fallback(&mut file_s, streaming_budget, true, mock_throughput)
+                .unwrap();
+        assert_eq!(mode, "large_game");
+        assert!(used_compact);
+        assert!(file_s.is_compact_tables());
+        assert!(!file_s.compact.as_ref().unwrap().on_disk());
+        assert!(file_s.regrets.is_empty() && file_s.strat_sum.is_empty());
+        assert_eq!(file_s.regrets.file_bytes(), 0);
+        assert_eq!(file_s.strat_sum.file_bytes(), 0);
+
+        // 2. Solver already built as CompactHeap: one-piece > budget, immediately
+        //    transitions to large_game streaming mode on CompactGpu without mutating.
+        let (mode_h, used_compact_h) =
+            try_with_compact_fallback(&mut cmp_heap, streaming_budget, true, mock_throughput)
+                .unwrap();
+        assert_eq!(mode_h, "large_game");
+        assert!(used_compact_h);
+        assert!(!cmp_heap.compact.as_ref().unwrap().on_disk());
+
+        // 3. Solver already built as CompactFile: one-piece > budget, immediately
+        //    transitions to large_game streaming mode on CompactGpu while staying on disk.
+        let (mode_f, used_compact_f) =
+            try_with_compact_fallback(&mut cmp_file, streaming_budget, true, mock_throughput)
+                .unwrap();
+        assert_eq!(mode_f, "large_game");
+        assert!(used_compact_f);
+        assert!(cmp_file.compact.as_ref().unwrap().on_disk());
+
+        // 4. Arena::File after iteration > 0: never discards training state.
+        let mut trained_file = PreflopSolver::with_storage(cfg.clone(), eq, |_| true).unwrap();
+        trained_file.iterate();
+        let err =
+            try_with_compact_fallback(&mut trained_file, streaming_budget, true, mock_throughput)
+                .unwrap_err();
+        assert!(err.contains("VRAM"), "expected VRAM error, got: {err}");
+        assert!(!trained_file.is_compact_tables());
+        assert!(trained_file.regrets.file_bytes() > 0);
+
+        // 5. Multi-node 10.19M-node (pair_5007_A Hand 7 scale) and 13M-node RTX 5060 Ti
+        //    16 GB budget (14,872 MB) proof: one-piece > 18,000 MB while
+        //    large_game + CompactTables fits comfortably under 14,872 MB.
+        const RTX_5060_TI_BUDGET_MB: f64 = 14_872.0;
+        let cfg_8max = test_cfg(8, "leafnet", 5);
+
+        let est_10_19m = TreeEstimate {
+            nodes: 10_190_000,
+            action_nodes: 4_850_000,
+            arena_len: 10_189_999 * 169,
+            truncated: false,
+            gpu: GpuCounts {
+                level_widths: [760_000, 760_000],
+                heads_up_terminals: 430_000,
+                leaf_terminals: 190_000,
+                leaf3_terminals: 0,
+                side_pot_terminals: 0,
+                side_pots: 0,
+                side_pot_multiway: 0,
+                multiway_terminals: 1_000_000,
+                multiway_tables: 250_000,
+                multiway_seat_tables: 750_000,
+                multiway_max_seat_tables: 125_000,
+                action_nodes_na2: 4_400_000,
+                ..GpuCounts::default()
+            },
+        };
+        let one_piece_f32_10m = minimum_need_of(&cfg_8max, &est_10_19m);
+        let large_f32_10m = large_need_of(&cfg_8max, &est_10_19m);
+        let one_piece_cmp_10m = minimum_need_of_compact(&cfg_8max, &est_10_19m);
+        let large_cmp_10m = large_need_of_compact(&cfg_8max, &est_10_19m);
+
+        assert!(
+            one_piece_f32_10m > 18_000.0,
+            "expected 10.19M f32 one-piece > 18,000 MB, got {one_piece_f32_10m:.0} MB"
+        );
+        assert!(
+            large_f32_10m > RTX_5060_TI_BUDGET_MB,
+            "expected 10.19M f32 large_game > 14,872 MB, got {large_f32_10m:.0} MB"
+        );
+        assert!(
+            one_piece_cmp_10m > RTX_5060_TI_BUDGET_MB,
+            "expected 10.19M compact one-piece > 14,872 MB, got {one_piece_cmp_10m:.0} MB"
+        );
+        assert!(
+            large_cmp_10m < RTX_5060_TI_BUDGET_MB,
+            "expected 10.19M compact large_game < 14,872 MB, got {large_cmp_10m:.0} MB"
+        );
+        assert!(large_cmp_10m < one_piece_cmp_10m);
+
+        // Even at 13M nodes where compact one-piece itself exceeds 18,000 MB,
+        // large_game + CompactTables still fits well under 14,872 MB.
+        let est_13m = TreeEstimate {
+            nodes: 13_000_000,
+            action_nodes: 6_180_000,
+            arena_len: 12_999_999 * 169,
+            truncated: false,
+            gpu: GpuCounts {
+                level_widths: [975_000, 975_000],
+                heads_up_terminals: 540_000,
+                leaf_terminals: 245_000,
+                leaf3_terminals: 0,
+                side_pot_terminals: 0,
+                side_pots: 0,
+                side_pot_multiway: 0,
+                multiway_terminals: 1_300_000,
+                multiway_tables: 325_000,
+                multiway_seat_tables: 975_000,
+                multiway_max_seat_tables: 162_500,
+                action_nodes_na2: 5_610_000,
+                ..GpuCounts::default()
+            },
+        };
+        let one_piece_cmp_13m = minimum_need_of_compact(&cfg_8max, &est_13m);
+        let large_cmp_13m = large_need_of_compact(&cfg_8max, &est_13m);
+        assert!(
+            one_piece_cmp_13m > 18_000.0,
+            "expected 13M compact one-piece > 18,000 MB, got {one_piece_cmp_13m:.0} MB"
+        );
+        assert!(
+            large_cmp_13m < RTX_5060_TI_BUDGET_MB,
+            "expected 13M compact large_game < 14,872 MB, got {large_cmp_13m:.0} MB"
+        );
+    }
 }

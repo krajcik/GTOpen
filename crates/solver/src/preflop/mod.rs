@@ -1432,6 +1432,25 @@ impl Arena {
     pub(crate) fn is_empty(&self) -> bool {
         self.parts().1 == 0
     }
+    #[inline]
+    pub(crate) fn heap_bytes(&self) -> u64 {
+        match self {
+            Self::Heap(cells) => (cells.len() as u64).saturating_mul(size_of::<f32>() as u64),
+            Self::File(_) => 0,
+        }
+    }
+    #[inline]
+    pub(crate) fn file_bytes(&self) -> u64 {
+        match self {
+            Self::Heap(_) => 0,
+            Self::File(map) => map.len() as u64,
+        }
+    }
+}
+impl Default for Arena {
+    fn default() -> Self {
+        Self::new(0)
+    }
 }
 
 /// Fan subtrees across threads down to this depth; below it recursion is
@@ -1734,7 +1753,7 @@ impl PreflopSolver {
     }
 
     #[cfg(test)]
-    fn with_storage(
+    pub(crate) fn with_storage(
         cfg: PreflopConfig,
         eq: Arc<EquityTable>,
         use_disk: impl FnOnce(&TreeEstimate) -> bool,
@@ -5693,31 +5712,54 @@ impl PreflopSolver {
         self.compact.is_some()
     }
 
-    /// Convert an unstarted in-RAM `f32` (`Heap`) solver to in-RAM quantized
-    /// `CompactTables` (`CompactHeap`), freeing both `f32` arenas BEFORE
-    /// allocating the ~4x smaller compact buffers so host RAM does not peak
-    /// at `f32 + compact`.
+    /// Convert an unstarted (`iteration == 0`) `f32` (`Heap` or `File`) solver
+    /// to in-RAM quantized `CompactTables` (`CompactHeap`), validating host RAM
+    /// admission (`AdmissionPolicy`) and freeing both `f32` arenas (including
+    /// anonymous temporary files / mmaps for `Arena::File`) BEFORE allocating
+    /// the ~4x smaller compact buffers so host RAM and temporary disk do not
+    /// peak at `f32 + compact`.
     ///
     /// - Returns `Ok(false)` (no-op) if the solver already uses `CompactHeap`
     ///   or `CompactFile`.
-    /// - Returns `Ok(true)` if the solver was converted from `Heap` to
-    ///   `CompactHeap`.
+    /// - Returns `Ok(true)` if the solver was converted from `Heap` or `File`
+    ///   to `CompactHeap`.
     /// - Returns `Err(...)` without modifying `self` if `self.iteration > 0`
     ///   (to avoid discarding or lossily quantizing in-progress training
-    ///   state), if the solver uses file-backed `f32` tables, or if hero
+    ///   state), if `CompactHeap` exceeds the host RAM budget, or if hero
     ///   mode, the trust dial, or any frozen seat is active.
     pub fn try_convert_to_compact_heap(&mut self) -> Result<bool, String> {
+        let policy = AdmissionPolicy::from_host();
+        self.try_convert_to_compact_with_policy(&policy, false)
+    }
+
+    /// Convert an unstarted (`iteration == 0`) `f32` (`Heap` or `File`) solver
+    /// to quantized `CompactTables`, preferring `CompactHeap` in RAM when it
+    /// fits `AdmissionPolicy` and falling back to `CompactFile` (anonymous
+    /// temporary mmap, ~4.7x smaller than `Arena::File`, supported directly by
+    /// `CompactGpu` via 256 MiB chunked transfers) when host RAM is too tight
+    /// for `CompactHeap`.
+    ///
+    /// Frees both `f32` arenas before allocating `CompactTables`. Returns
+    /// `Ok(false)` if already compact, `Ok(true)` if converted, or `Err(...)`
+    /// without mutating `self` if unsafe or neither compact layout fits.
+    pub fn try_convert_to_compact(&mut self) -> Result<bool, String> {
+        let policy = AdmissionPolicy::from_host();
+        self.try_convert_to_compact_with_policy(&policy, true)
+    }
+
+    fn try_convert_to_compact_with_policy(
+        &mut self,
+        policy: &AdmissionPolicy,
+        allow_file_fallback: bool,
+    ) -> Result<bool, String> {
         if self.compact.is_some() {
             return Ok(false);
         }
         if self.iteration != 0 {
             return Err(format!(
-                "cannot convert f32 tables to compact heap after {} iteration(s); conversion is only supported at iteration 0",
+                "cannot convert f32 tables to compact tables after {} iteration(s); conversion is only supported at iteration 0",
                 self.iteration
             ));
-        }
-        if matches!(self.regrets, Arena::File(_)) || matches!(self.strat_sum, Arena::File(_)) {
-            return Err("cannot convert file-backed f32 tables to compact heap in RAM".into());
         }
         if self.hero.is_some() || self.hero_backup.is_some() {
             return Err("cannot convert to compact tables while hero mode is active".into());
@@ -5729,16 +5771,80 @@ impl PreflopSolver {
             return Err("cannot convert to compact tables while any seat is frozen".into());
         }
 
-        // Validate compact layout sizes before releasing the f32 arenas so any
-        // overflow error leaves `self` completely intact.
-        compact_arena::CompactTables::validate_heap_layout(&self.nodes)?;
+        // Validate compact layout sizes and host RAM/disk admission before
+        // releasing the f32 arenas so any rejection leaves `self` intact.
+        let sz = compact_arena::CompactTables::validate_layout_sizes(&self.nodes)?;
+        let data_bytes = sz
+            .total_data_bytes()
+            .ok_or_else(|| "compact table size overflow".to_string())?;
+        let compact_heap_ram = data_bytes
+            .checked_add(sz.meta_ram_bytes)
+            .ok_or_else(|| "compact table size overflow".to_string())?;
 
-        // Release both f32 Heap arenas before allocating CompactTables so peak
-        // RAM drops rather than temporarily doubling.
-        self.regrets = Arena::new(0);
-        self.strat_sum = Arena::new(0);
+        let old_heap_bytes = self
+            .regrets
+            .heap_bytes()
+            .saturating_add(self.strat_sum.heap_bytes());
+        let old_file_bytes = self
+            .regrets
+            .file_bytes()
+            .saturating_add(self.strat_sum.file_bytes());
 
-        self.compact = Some(compact_arena::CompactTables::new(&mut self.nodes, false)?);
+        // Dropping `Arena::Heap` returns `old_heap_bytes` to host RAM before
+        // `CompactTables` is allocated, so only the net increase (0 for
+        // Heap -> CompactHeap, full compact size for File -> CompactHeap) draws
+        // from currently available RAM.
+        let heap_ram_budget = policy.resident_budget_bytes(TableStorage::CompactHeap);
+        let additional_heap_ram = compact_heap_ram.saturating_sub(old_heap_bytes);
+        let on_disk = if additional_heap_ram <= heap_ram_budget {
+            false
+        } else if !allow_file_fallback {
+            return Err(format!(
+                "cannot convert to compact heap: compact tables need {:.0} MB of RAM and the safe resident budget is {:.0} MB",
+                compact_heap_ram as f64 / MIB as f64,
+                heap_ram_budget as f64 / MIB as f64,
+            ));
+        } else {
+            let profile = MemoryProfile::for_config(&self.cfg, self.n);
+            let file_ram_budget = policy.resident_budget_bytes(TableStorage::CompactFile);
+            let compact_file_resident = profile
+                .resident_file_pages_bytes(data_bytes)
+                .checked_add(sz.meta_ram_bytes)
+                .ok_or_else(|| "compact table size overflow".to_string())?;
+            let old_resident =
+                old_heap_bytes.saturating_add(profile.resident_file_pages_bytes(old_file_bytes));
+            let additional_file_ram = compact_file_resident.saturating_sub(old_resident);
+            let additional_meta_ram = sz.meta_ram_bytes.saturating_sub(old_heap_bytes);
+            if additional_meta_ram > file_ram_budget || additional_file_ram > file_ram_budget {
+                return Err(format!(
+                    "cannot convert to compact tables: compact heap needs {:.0} MB RAM and compact file metadata/pages exceed the {:.0} MB safe budget",
+                    compact_heap_ram as f64 / MIB as f64,
+                    file_ram_budget as f64 / MIB as f64,
+                ));
+            }
+            let req_disk = disk_bytes_with_headroom(data_bytes)
+                .ok_or_else(|| "compact table disk size overflow".to_string())?;
+            if let Some(avail_disk) = policy.temp_disk_avail_bytes {
+                // Dropping `Arena::File` releases `old_file_bytes` on the temp
+                // volume before `CompactFile` writes its ~4.7x smaller files.
+                if req_disk > avail_disk.saturating_add(old_file_bytes) {
+                    return Err(format!(
+                        "cannot convert to compact file: needs {:.2} GiB on temporary volume and only {:.2} GiB will be free after releasing f32 tables",
+                        req_disk as f64 / GIB as f64,
+                        avail_disk.saturating_add(old_file_bytes) as f64 / GIB as f64,
+                    ));
+                }
+            }
+            true
+        };
+
+        // Release both f32 arenas (Heap buffers or File mmaps + anonymous temp
+        // files) BEFORE allocating CompactTables so peak RAM and temp disk drop
+        // instead of temporarily overlapping.
+        drop(std::mem::take(&mut self.regrets));
+        drop(std::mem::take(&mut self.strat_sum));
+
+        self.compact = Some(compact_arena::CompactTables::new(&mut self.nodes, on_disk)?);
         Ok(true)
     }
 }
@@ -6587,6 +6693,17 @@ impl MemoryProfile {
     }
 }
 
+fn disk_bytes_with_headroom(table_disk_bytes: u64) -> Option<u64> {
+    if table_disk_bytes == 0 {
+        return Some(0);
+    }
+    // Keep headroom so temporary tables cannot fill the OS temp volume to zero bytes.
+    let headroom = (table_disk_bytes / 20)
+        .clamp(16 * MIB, 512 * MIB)
+        .min(table_disk_bytes);
+    table_disk_bytes.checked_add(headroom)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct MemoryRequirements {
     storage: TableStorage,
@@ -6614,14 +6731,7 @@ impl MemoryRequirements {
     }
 
     fn required_disk_bytes(&self) -> Option<u64> {
-        if self.table_disk_bytes == 0 {
-            return Some(0);
-        }
-        // Keep headroom so temporary tables cannot fill the OS temp volume to zero bytes.
-        let headroom = (self.table_disk_bytes / 20)
-            .clamp(16 * MIB, 512 * MIB)
-            .min(self.table_disk_bytes);
-        self.table_disk_bytes.checked_add(headroom)
+        disk_bytes_with_headroom(self.table_disk_bytes)
     }
 }
 

@@ -461,10 +461,25 @@ impl CompactTables {
         })
     }
 
-    /// Validate that `nodes` can be laid out in compact heap tables without
-    /// mutating `nodes` or allocating buffers.
-    pub(crate) fn validate_heap_layout(nodes: &[PNode]) -> Result<(), String> {
-        Self::plan_layout(nodes).map(|_| ())
+    /// Validate that `nodes` can be laid out in compact tables without
+    /// mutating `nodes` or allocating buffers, returning exact table and
+    /// metadata byte sizes for host RAM/disk admission checks.
+    pub(crate) fn validate_layout_sizes(nodes: &[PNode]) -> Result<CompactTableSizes, String> {
+        let layout = Self::plan_layout(nodes)?;
+        let scales = (layout.action_nodes as u64)
+            .checked_mul(3 * size_of::<f32>() as u64)
+            .ok_or_else(|| "compact scale table size overflow".to_string())?;
+        let var_offs = (layout.var_count as u64)
+            .checked_mul(size_of::<u64>() as u64)
+            .ok_or_else(|| "compact offset table size overflow".to_string())?;
+        let meta_ram_bytes = scales
+            .checked_add(var_offs)
+            .ok_or_else(|| "compact metadata size overflow".to_string())?;
+        Ok(CompactTableSizes {
+            reg_bytes: layout.reg_total as u64,
+            strat_bytes: layout.strat_total as u64,
+            meta_ram_bytes,
+        })
     }
 
     pub(crate) fn new(nodes: &mut [PNode], on_disk: bool) -> Result<Self, String> {
