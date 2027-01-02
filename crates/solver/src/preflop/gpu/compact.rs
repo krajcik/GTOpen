@@ -432,8 +432,9 @@ mod tests {
     use super::*;
     use crate::preflop::equity::EquityTable;
     use crate::preflop::gpu::{
-        large_need_mb, large_need_of, large_need_of_compact, minimum_need_mb, minimum_need_of,
-        minimum_need_of_compact, table_vram_bytes, PreflopGpu,
+        compact_large_need_mb, compact_minimum_need_mb, large_need_mb, large_need_of,
+        large_need_of_compact, minimum_need_mb, minimum_need_of, minimum_need_of_compact,
+        table_vram_bytes, try_with_compact_fallback, PreflopGpu,
     };
     use crate::preflop::{estimate_tree, GpuCounts, PreflopConfig, PreflopSolver, TreeEstimate};
 
@@ -818,6 +819,138 @@ mod tests {
                 cpu_gaps[p],
                 gpu_gaps[p]
             );
+        }
+    }
+
+    #[test]
+    fn compact_vram_estimate_and_new_or_compact_fallback_logic() {
+        let eq = test_eq();
+        // 4-way tree with enough action nodes that f32 vs compact VRAM differs by >5 MB.
+        let cfg: PreflopConfig = serde_json::from_value(serde_json::json!({
+            "positions": ["CO", "BTN", "SB", "BB"],
+            "stack": 40.0,
+            "posts": [0.0, 0.0, 0.5, 1.0],
+            "limp": true,
+            "open_raises": [2.5, 4.0],
+            "raise_mults": [3.0],
+            "max_raises": 3,
+            "add_allin": true,
+            "rake_pct": 0.0,
+            "rake_cap": 0.0,
+            "no_flop_no_drop": true,
+            "realization": "raw"
+        }))
+        .unwrap();
+
+        let f32_s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+        let direct_cmp =
+            PreflopSolver::new_compact_for_test(cfg.clone(), eq.clone(), false).unwrap();
+
+        let f32_tbl = table_vram_bytes(&f32_s).unwrap();
+        let cmp_tbl = table_vram_bytes(&direct_cmp).unwrap();
+        assert!(
+            cmp_tbl * 3 < f32_tbl,
+            "expected >=3x table VRAM savings: compact={cmp_tbl} vs f32={f32_tbl}"
+        );
+
+        let f32_need_mb = minimum_need_mb(&f32_s);
+        let compact_need_mb = compact_minimum_need_mb(&f32_s);
+        let direct_compact_need_mb = minimum_need_mb(&direct_cmp);
+        assert!(
+            (compact_need_mb - direct_compact_need_mb).abs() < 1e-9,
+            "compact_minimum_need_mb mismatch: estimated={compact_need_mb} vs direct={direct_compact_need_mb}"
+        );
+        assert!(
+            compact_need_mb + 2.0 < f32_need_mb,
+            "expected meaningful VRAM gap: compact={compact_need_mb:.2} MB vs f32={f32_need_mb:.2} MB"
+        );
+
+        // Large-game compact estimator also matches a built CompactHeap solver exactly.
+        let lg_f32 = large_need_mb(&f32_s);
+        let lg_est_cmp = compact_large_need_mb(&f32_s);
+        let lg_dir_cmp = large_need_mb(&direct_cmp);
+        assert!((lg_est_cmp - lg_dir_cmp).abs() < 1e-9);
+        assert!(lg_est_cmp < lg_f32);
+
+        // 1. Budget below even compact minimum: real `PreflopGpu::new_or_compact`
+        //    rejects before touching CUDA and must NOT mutate the f32 Heap solver.
+        let mut tiny_s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+        let err = PreflopGpu::new_or_compact(&mut tiny_s, 1).err().unwrap();
+        assert!(err.contains("VRAM"), "expected VRAM error, got: {err}");
+        assert!(!tiny_s.is_compact_tables());
+        assert!(!tiny_s.regrets.is_empty());
+
+        // Pick a budget strictly between compact_need_mb and f32_need_mb.
+        let tight_budget = (compact_need_mb.ceil() as u64) + 1;
+        assert!(
+            (tight_budget as f64) < f32_need_mb,
+            "tight_budget={tight_budget} must stay below f32_need_mb={f32_need_mb}"
+        );
+
+        // 2. Tight budget with iteration > 0: real `PreflopGpu::new_or_compact`
+        //    rejects before touching CUDA and must NOT discard f32 progress.
+        let mut trained_s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+        trained_s.iterate();
+        let err = PreflopGpu::new_or_compact(&mut trained_s, tight_budget)
+            .err()
+            .unwrap();
+        assert!(err.contains("VRAM"), "expected VRAM error, got: {err}");
+        assert!(!trained_s.is_compact_tables());
+        assert!(!trained_s.regrets.is_empty());
+
+        // Pure-Rust budget-checking mock mirroring `PreflopGpu::new`'s VRAM gate so
+        // every fallback branch is verified without requiring a CUDA driver.
+        let mock_gpu_new = |s: &PreflopSolver, budget_mb: u64| -> Result<bool, String> {
+            let need = minimum_need_mb(s);
+            if need > budget_mb as f64 {
+                return Err(format!("needs ~{need:.0} MB VRAM (budget {budget_mb} MB)"));
+            }
+            Ok(s.is_compact_tables())
+        };
+
+        // 3. Tight budget with iteration == 0: automatically converts Heap -> CompactHeap,
+        //    frees f32 arenas, and succeeds on the compact retry.
+        let mut auto_s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+        let used_compact =
+            try_with_compact_fallback(&mut auto_s, tight_budget, false, mock_gpu_new).unwrap();
+        assert!(used_compact);
+        assert!(auto_s.is_compact_tables());
+        assert!(auto_s.regrets.is_empty());
+        assert!(auto_s.strat_sum.is_empty());
+
+        // 4. Generous budget (f32 fits): stays on f32 Heap without mutating `s` (0% change).
+        let generous_budget = (f32_need_mb.ceil() as u64) + 512;
+        let mut ok_s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+        let used_compact =
+            try_with_compact_fallback(&mut ok_s, generous_budget, false, mock_gpu_new).unwrap();
+        assert!(!used_compact);
+        assert!(!ok_s.is_compact_tables());
+        assert!(!ok_s.regrets.is_empty());
+
+        // 5. Non-VRAM error (e.g. driver/config failure): never converts `s`.
+        let mut non_vram_s = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+        let err = try_with_compact_fallback(&mut non_vram_s, tight_budget, false, |_, _| {
+            Err::<(), String>("a node has more than 16 actions".into())
+        })
+        .unwrap_err();
+        assert_eq!(err, "a node has more than 16 actions");
+        assert!(!non_vram_s.is_compact_tables());
+        assert!(!non_vram_s.regrets.is_empty());
+
+        // 6. Live CUDA end-to-end check when a GPU is available on the host.
+        if matches!(std::panic::catch_unwind(|| CudaContext::new(0)), Ok(Ok(_))) {
+            let mut cuda_auto = PreflopSolver::new(cfg.clone(), eq.clone()).unwrap();
+            let gpu = PreflopGpu::new_or_compact(&mut cuda_auto, tight_budget)
+                .expect("compact auto-fallback should fit tight CUDA budget");
+            assert!(gpu.is_compact());
+            assert!(cuda_auto.is_compact_tables());
+            assert!(cuda_auto.regrets.is_empty());
+
+            let mut cuda_f32 = PreflopSolver::new(cfg, eq).unwrap();
+            let gpu_f32 = PreflopGpu::new_or_compact(&mut cuda_f32, generous_budget)
+                .expect("generous CUDA budget should stay f32");
+            assert!(!gpu_f32.is_compact());
+            assert!(!cuda_f32.is_compact_tables());
         }
     }
 }

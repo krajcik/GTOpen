@@ -1060,3 +1060,136 @@ fn compact_tables_pko_leafnet_accuracy_and_solver_api_paths() {
     assert_eq!(cmp_s.iteration, 0);
     assert!(cmp_s.node_view(&[]).unwrap().strategy.is_none());
 }
+
+#[test]
+fn convert_heap_to_compact_heap_parity_and_arena_release() {
+    let eq = table();
+    let c = cfg(serde_json::json!({
+        "positions": ["CO", "BTN", "SB", "BB"],
+        "stack": 40.0,
+        "posts": [0.0, 0.0, 0.5, 1.0],
+        "limp": true,
+        "open_raises": [2.5],
+        "raise_mults": [3.0],
+        "max_raises": 3,
+        "add_allin": true,
+        "realization": "raw"
+    }));
+
+    let mut converted = PreflopSolver::new(c.clone(), eq.clone()).unwrap();
+    assert!(!converted.is_compact_tables());
+    assert!(!converted.regrets.is_empty());
+    assert!(!converted.strat_sum.is_empty());
+
+    // Convert Heap -> CompactHeap at iteration 0; must release f32 arenas.
+    assert!(converted.try_convert_to_compact_heap().unwrap());
+    assert!(converted.is_compact_tables());
+    assert!(!converted.compact.as_ref().unwrap().on_disk());
+    assert!(converted.regrets.is_empty());
+    assert!(converted.strat_sum.is_empty());
+
+    // Second call is a clean no-op.
+    assert!(!converted.try_convert_to_compact_heap().unwrap());
+
+    // Direct CompactHeap reference solver.
+    let mut direct = PreflopSolver::new_compact_for_test(c, eq, false).unwrap();
+    assert!(direct.is_compact_tables());
+    assert!(!direct.try_convert_to_compact_heap().unwrap());
+
+    for _ in 0..16 {
+        converted.iterate();
+        direct.iterate();
+    }
+
+    let (gaps_conv, evs_conv) = converted.gaps_and_evs();
+    let (gaps_dir, evs_dir) = direct.gaps_and_evs();
+    for p in 0..4 {
+        assert!(
+            (evs_conv[p] - evs_dir[p]).abs() < 1e-6,
+            "seat {p} EV mismatch: converted={} direct={}",
+            evs_conv[p],
+            evs_dir[p]
+        );
+        assert!(
+            (gaps_conv[p] - gaps_dir[p]).abs() < 1e-6,
+            "seat {p} gap mismatch: converted={} direct={}",
+            gaps_conv[p],
+            gaps_dir[p]
+        );
+    }
+
+    for (u, nd) in converted.nodes.iter().enumerate() {
+        if nd.kind != KIND_ACTION {
+            continue;
+        }
+        let s_conv = converted.average_strategy(u);
+        let s_dir = direct.average_strategy(u);
+        assert_eq!(s_conv.len(), s_dir.len());
+        let max_diff = s_conv
+            .iter()
+            .zip(&s_dir)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_diff < 1e-6,
+            "node {u} strategy mismatch vs direct CompactHeap: {max_diff}"
+        );
+    }
+}
+
+#[test]
+fn convert_to_compact_heap_rejects_after_iterations_and_unsafe_states() {
+    let eq = table();
+    let c = cfg(serde_json::json!({
+        "positions": ["BTN", "SB", "BB"],
+        "stack": 30.0,
+        "posts": [0.0, 0.5, 1.0],
+        "limp": true,
+        "open_raises": [2.5],
+        "raise_mults": [3.0],
+        "max_raises": 2,
+        "add_allin": false,
+        "realization": "raw"
+    }));
+
+    // 1. After iteration > 0, conversion must fail without mutating state.
+    let mut trained = PreflopSolver::new(c.clone(), eq.clone()).unwrap();
+    trained.iterate();
+    let before_evs = trained.evs();
+    let err = trained.try_convert_to_compact_heap().unwrap_err();
+    assert!(
+        err.contains("iteration 0"),
+        "expected iteration-0 error, got: {err}"
+    );
+    assert!(!trained.is_compact_tables());
+    assert!(!trained.regrets.is_empty());
+    assert!(!trained.strat_sum.is_empty());
+    assert_eq!(trained.evs(), before_evs);
+
+    // 2. CompactFile is already compact -> Ok(false) no-op, stays on_disk.
+    let mut compact_file =
+        PreflopSolver::new_compact_for_test(c.clone(), eq.clone(), true).unwrap();
+    assert!(compact_file.is_compact_tables());
+    assert!(!compact_file.try_convert_to_compact_heap().unwrap());
+    assert!(compact_file.compact.as_ref().unwrap().on_disk());
+
+    // 3. File-backed f32 tables are rejected cleanly without mutating.
+    let mut file_f32 = PreflopSolver::with_storage(c.clone(), eq.clone(), |_| true).unwrap();
+    assert!(!file_f32.is_compact_tables());
+    assert!(matches!(file_f32.regrets, Arena::File(_)));
+    let err = file_f32.try_convert_to_compact_heap().unwrap_err();
+    assert!(
+        err.contains("file-backed"),
+        "expected file-backed error, got: {err}"
+    );
+    assert!(!file_f32.is_compact_tables());
+    assert!(matches!(file_f32.regrets, Arena::File(_)));
+
+    // 4. Frozen seat at iteration 0 is rejected cleanly without mutating.
+    let mut frozen = PreflopSolver::new(c, eq).unwrap();
+    frozen.seat_frozen[0] = true;
+    let err = frozen.try_convert_to_compact_heap().unwrap_err();
+    assert!(err.contains("frozen"), "expected frozen error, got: {err}");
+    assert!(!frozen.is_compact_tables());
+    assert!(!frozen.regrets.is_empty());
+}

@@ -1427,6 +1427,11 @@ impl Arena {
         assert!(i < len);
         *ptr.add(i) += v;
     }
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.parts().1 == 0
+    }
 }
 
 /// Fan subtrees across threads down to this depth; below it recursion is
@@ -5680,6 +5685,61 @@ impl PreflopSolver {
     /// Estimated arena memory in MB (regrets + strategy sums).
     pub fn arena_mb(&self) -> f64 {
         (self.arena_len * 2 * 4) as f64 / 1e6
+    }
+
+    /// True when this solver stores regrets and strategy sums in quantized
+    /// `CompactTables` (`CompactHeap` or `CompactFile`) instead of `f32` arenas.
+    pub fn is_compact_tables(&self) -> bool {
+        self.compact.is_some()
+    }
+
+    /// Convert an unstarted in-RAM `f32` (`Heap`) solver to in-RAM quantized
+    /// `CompactTables` (`CompactHeap`), freeing both `f32` arenas BEFORE
+    /// allocating the ~4x smaller compact buffers so host RAM does not peak
+    /// at `f32 + compact`.
+    ///
+    /// - Returns `Ok(false)` (no-op) if the solver already uses `CompactHeap`
+    ///   or `CompactFile`.
+    /// - Returns `Ok(true)` if the solver was converted from `Heap` to
+    ///   `CompactHeap`.
+    /// - Returns `Err(...)` without modifying `self` if `self.iteration > 0`
+    ///   (to avoid discarding or lossily quantizing in-progress training
+    ///   state), if the solver uses file-backed `f32` tables, or if hero
+    ///   mode, the trust dial, or any frozen seat is active.
+    pub fn try_convert_to_compact_heap(&mut self) -> Result<bool, String> {
+        if self.compact.is_some() {
+            return Ok(false);
+        }
+        if self.iteration != 0 {
+            return Err(format!(
+                "cannot convert f32 tables to compact heap after {} iteration(s); conversion is only supported at iteration 0",
+                self.iteration
+            ));
+        }
+        if matches!(self.regrets, Arena::File(_)) || matches!(self.strat_sum, Arena::File(_)) {
+            return Err("cannot convert file-backed f32 tables to compact heap in RAM".into());
+        }
+        if self.hero.is_some() || self.hero_backup.is_some() {
+            return Err("cannot convert to compact tables while hero mode is active".into());
+        }
+        if self.trust.is_some() || self.pf_free.is_some() {
+            return Err("cannot convert to compact tables while the trust dial is active".into());
+        }
+        if self.seat_frozen.iter().any(|&f| f) {
+            return Err("cannot convert to compact tables while any seat is frozen".into());
+        }
+
+        // Validate compact layout sizes before releasing the f32 arenas so any
+        // overflow error leaves `self` completely intact.
+        compact_arena::CompactTables::validate_heap_layout(&self.nodes)?;
+
+        // Release both f32 Heap arenas before allocating CompactTables so peak
+        // RAM drops rather than temporarily doubling.
+        self.regrets = Arena::new(0);
+        self.strat_sum = Arena::new(0);
+
+        self.compact = Some(compact_arena::CompactTables::new(&mut self.nodes, false)?);
+        Ok(true)
     }
 }
 

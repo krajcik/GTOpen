@@ -532,6 +532,15 @@ impl Plan {
     /// `fixed_bytes` without the locked and profiled strategies, which
     /// change with the table and not with the tree.
     fn tree_bytes(&self, s: &PreflopSolver, lists: &Lists) -> Result<usize, String> {
+        self.tree_bytes_with_mode(s, lists, s.compact.is_some())
+    }
+
+    fn tree_bytes_with_mode(
+        &self,
+        s: &PreflopSolver,
+        lists: &Lists,
+        as_compact: bool,
+    ) -> Result<usize, String> {
         let (n, np, nc) = (s.nodes.len(), s.n, NUM_CLASSES);
         let eq_channels = if super::super::balanced_family(&s.cfg.realization) {
             3usize
@@ -570,7 +579,7 @@ impl Plan {
             words += self.mw_capacity_max + share_table_len(self.mw_capacity_max);
             // equal reaches
         }
-        let tables_bytes = table_vram_bytes(s)
+        let tables_bytes = table_vram_bytes_with_mode(s, as_compact)
             .ok_or_else(|| "large-game table allocation size overflow".to_string())?;
         words
             .checked_mul(4)
@@ -748,9 +757,15 @@ pub fn large_need_mb(s: &PreflopSolver) -> f64 {
     large_tree_need_mb(s) + large_policy_need_mb(s)
 }
 
-/// The part of `large_need_mb` fixed by the built tree and its model.
-pub fn large_tree_need_mb(s: &PreflopSolver) -> f64 {
-    if supported_tree(s).is_err() {
+/// Exact `large_need_mb` for this built game if it uses quantized
+/// `CompactTables` (`CompactHeap` / `CompactFile`), computed without mutating
+/// or allocating tables on `s`.
+pub fn compact_large_need_mb(s: &PreflopSolver) -> f64 {
+    large_tree_need_mb_with_mode(s, true) + large_policy_need_mb(s)
+}
+
+fn large_tree_need_mb_with_mode(s: &PreflopSolver, as_compact: bool) -> f64 {
+    if supported_tree_with_mode(s, as_compact).is_err() {
         return f64::INFINITY;
     }
     let Ok(lists) = Lists::build(s) else {
@@ -762,12 +777,17 @@ pub fn large_tree_need_mb(s: &PreflopSolver) -> f64 {
         let Ok(plan) = Plan::build(s, &lists, parts) else {
             continue;
         };
-        let Ok(fixed) = plan.tree_bytes(s, &lists) else {
+        let Ok(fixed) = plan.tree_bytes_with_mode(s, &lists, as_compact) else {
             continue;
         };
         least = least.min((fixed + plan.least_cdf_bytes(&lists)) as f64 / 1e6);
     }
     least
+}
+
+/// The part of `large_need_mb` fixed by the built tree and its model.
+pub fn large_tree_need_mb(s: &PreflopSolver) -> f64 {
+    large_tree_need_mb_with_mode(s, s.compact.is_some())
 }
 
 /// The part that changes with the table: locked and profiled strategies.
@@ -884,6 +904,10 @@ pub(super) fn supported(s: &PreflopSolver) -> Result<(), String> {
 
 /// `supported` for what the built tree and its model fix.
 fn supported_tree(s: &PreflopSolver) -> Result<(), String> {
+    supported_tree_with_mode(s, s.compact.is_some())
+}
+
+fn supported_tree_with_mode(s: &PreflopSolver, as_compact: bool) -> Result<(), String> {
     if s.icm.is_some() {
         return Err("large-game mode does not cover tournament payouts (ICM)".into());
     }
@@ -899,8 +923,15 @@ fn supported_tree(s: &PreflopSolver) -> Result<(), String> {
     if s.nodes.iter().any(|nd| nd.actions.len() > MAX_NA) {
         return Err("a node has more than 16 actions".into());
     }
-    if let Some(ct) = s.compact.as_ref() {
-        if !ct.fits_gpu_indices() {
+    if as_compact {
+        let ok = match s.compact.as_ref() {
+            Some(ct) => ct.fits_gpu_indices(),
+            None => {
+                super::super::compact_arena::compact_gpu_vram_bytes_for_nodes(&s.nodes, s.arena_len)
+                    .is_some()
+            }
+        };
+        if !ok {
             return Err("compact table action-node index exceeds 31-bit GPU tag".into());
         }
     } else if s.arena_len > u32::MAX as usize {

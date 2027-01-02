@@ -112,6 +112,21 @@ impl PreflopGpu {
         result
     }
 
+    /// `new_throughput` with automatic fallback from unstarted (`iteration == 0`)
+    /// `f32` `Heap` tables to `CompactHeap` when `f32` exceeds `budget_mb` (or
+    /// 32-bit arena indexing) AND compact tables fit `budget_mb` in either
+    /// single-piece or large-game GPU mode.
+    ///
+    /// When `f32` fits `budget_mb` (or `s` is already compact, or `iteration > 0`,
+    /// or compact tables still do not fit `budget_mb`), behavior is identical to
+    /// `new_throughput` and `s` is left untouched.
+    pub fn new_throughput_or_compact(
+        s: &mut PreflopSolver,
+        budget_mb: u64,
+    ) -> Result<(Self, ThroughputSelection), String> {
+        try_with_compact_fallback(s, budget_mb, true, Self::new_throughput)
+    }
+
     /// The plans as they were chosen before large-game mode took over games
     /// that only just fit: the tree in one piece whenever that fits at all
     /// (benchmarks, to time one choice against the other).

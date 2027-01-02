@@ -361,6 +361,40 @@ pub(crate) fn compact_gpu_vram_bytes_from_counts(
     compact_gpu_vram_bytes_exact(sz.reg_bytes, sz.strat_bytes, action_nodes, var_nodes)
 }
 
+/// Exact compact GPU table VRAM footprint for a built tree's nodes without
+/// allocating or mutating `nodes`. Returns `None` if GPU 31-bit compact tags
+/// or byte counts would overflow.
+#[cfg(feature = "gpu")]
+pub(crate) fn compact_gpu_vram_bytes_for_nodes(nodes: &[PNode], arena_len: usize) -> Option<usize> {
+    let mut action_nodes = 0u64;
+    let mut na2_count = 0u64;
+    for nd in nodes {
+        if nd.kind != KIND_ACTION {
+            continue;
+        }
+        action_nodes += 1;
+        if nd.actions.len() == 2 {
+            na2_count += 1;
+        }
+    }
+    let var_nodes = action_nodes.checked_sub(na2_count)?;
+    if na2_count > COMPACT_MAX_GPU_IDX as u64 || var_nodes > COMPACT_MAX_GPU_IDX as u64 {
+        return None;
+    }
+    let total = compact_gpu_vram_bytes_from_counts(action_nodes, na2_count, arena_len as u64)?;
+    usize::try_from(total).ok()
+}
+
+struct CompactLayout {
+    na2_count: usize,
+    var_count: usize,
+    action_nodes: usize,
+    reg_var_base: u64,
+    strat_var_base: u64,
+    reg_total: usize,
+    strat_total: usize,
+}
+
 pub(crate) struct CompactTables {
     na2_count: usize,
     var_offsets: Vec<u64>,
@@ -376,31 +410,27 @@ pub(crate) struct CompactTables {
 }
 
 impl CompactTables {
-    pub(crate) fn new(nodes: &mut [PNode], on_disk: bool) -> Result<Self, String> {
+    fn plan_layout(nodes: &[PNode]) -> Result<CompactLayout, String> {
         let mut na2_count = 0usize;
-        let mut var_offsets: Vec<u64> = Vec::new();
+        let mut var_count = 0usize;
         let mut var_bytes = 0u64;
 
-        for nd in nodes.iter_mut() {
+        for nd in nodes {
             if nd.kind != KIND_ACTION {
                 continue;
             }
             let na = nd.actions.len();
             if na == 2 {
-                nd.data_off = na2_count;
                 na2_count += 1;
             } else {
-                let var_idx = var_offsets.len();
-                var_offsets.push(var_bytes);
+                var_count += 1;
                 var_bytes = var_bytes
                     .checked_add((na * NUM_CLASSES) as u64)
                     .ok_or_else(|| "compact table size overflow".to_string())?;
-                nd.data_off = VAR_FLAG | var_idx;
             }
         }
-        var_offsets.shrink_to_fit();
 
-        let action_nodes = na2_count + var_offsets.len();
+        let action_nodes = na2_count + var_count;
         let reg_var_base = (na2_count as u64)
             .checked_mul(REG2_NODE_BYTES)
             .ok_or_else(|| "compact regret table size overflow".to_string())?;
@@ -420,22 +450,68 @@ impl CompactTables {
         )
         .map_err(|_| "compact strategy table exceeds address space".to_string())?;
 
+        Ok(CompactLayout {
+            na2_count,
+            var_count,
+            action_nodes,
+            reg_var_base,
+            strat_var_base,
+            reg_total,
+            strat_total,
+        })
+    }
+
+    /// Validate that `nodes` can be laid out in compact heap tables without
+    /// mutating `nodes` or allocating buffers.
+    pub(crate) fn validate_heap_layout(nodes: &[PNode]) -> Result<(), String> {
+        Self::plan_layout(nodes).map(|_| ())
+    }
+
+    pub(crate) fn new(nodes: &mut [PNode], on_disk: bool) -> Result<Self, String> {
+        let layout = Self::plan_layout(nodes)?;
+
         let _ = *W5_LUT;
         let _ = *W8_LUT;
         let _ = *REG6_LUT;
         let _ = *REG7_LUT;
 
-        let reg = ByteBuf::new(reg_total, on_disk)?;
-        let strat = ByteBuf::new(strat_total, on_disk)?;
+        let reg = ByteBuf::new(layout.reg_total, on_disk)?;
+        let strat = ByteBuf::new(layout.strat_total, on_disk)?;
+        let pos_scale = ScaleBuf::new(layout.action_nodes);
+        let neg_scale = ScaleBuf::new(layout.action_nodes);
+        let w_max = ScaleBuf::new(layout.action_nodes);
+
+        // Assign compact slot tags only after all fallible checks and
+        // allocations succeed so errors leave `nodes` untouched.
+        let mut na2_idx = 0usize;
+        let mut var_offsets: Vec<u64> = Vec::with_capacity(layout.var_count);
+        let mut var_bytes = 0u64;
+        for nd in nodes.iter_mut() {
+            if nd.kind != KIND_ACTION {
+                continue;
+            }
+            let na = nd.actions.len();
+            if na == 2 {
+                nd.data_off = na2_idx;
+                na2_idx += 1;
+            } else {
+                let var_idx = var_offsets.len();
+                var_offsets.push(var_bytes);
+                var_bytes += (na * NUM_CLASSES) as u64;
+                nd.data_off = VAR_FLAG | var_idx;
+            }
+        }
+        debug_assert_eq!(na2_idx, layout.na2_count);
+        debug_assert_eq!(var_offsets.len(), layout.var_count);
 
         Ok(Self {
-            na2_count,
+            na2_count: layout.na2_count,
             var_offsets,
-            reg_var_base,
-            strat_var_base,
-            pos_scale: ScaleBuf::new(action_nodes),
-            neg_scale: ScaleBuf::new(action_nodes),
-            w_max: ScaleBuf::new(action_nodes),
+            reg_var_base: layout.reg_var_base,
+            strat_var_base: layout.strat_var_base,
+            pos_scale,
+            neg_scale,
+            w_max,
             reg,
             strat,
             on_disk,

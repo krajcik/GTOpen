@@ -42,8 +42,8 @@ mod rnr;
 mod terminal_unroll;
 pub use adaptive_throughput::ThroughputSelection;
 pub use large_game::{
-    large_need_mb, large_need_of, large_need_of_compact, large_plan_report, large_policy_need_mb,
-    large_tree_need_mb, LargeGameInfo,
+    compact_large_need_mb, large_need_mb, large_need_of, large_need_of_compact, large_plan_report,
+    large_policy_need_mb, large_tree_need_mb, LargeGameInfo,
 };
 #[cfg(feature = "preflop-research")]
 mod average_opponents;
@@ -356,19 +356,27 @@ impl ValuePlan {
     }
 }
 
-pub(super) fn table_vram_bytes(s: &PreflopSolver) -> Option<usize> {
-    if let Some(ct) = s.compact.as_ref() {
-        ct.gpu_vram_bytes()
+pub(super) fn table_vram_bytes_with_mode(s: &PreflopSolver, as_compact: bool) -> Option<usize> {
+    if as_compact {
+        if let Some(ct) = s.compact.as_ref() {
+            ct.gpu_vram_bytes()
+        } else {
+            super::compact_arena::compact_gpu_vram_bytes_for_nodes(&s.nodes, s.arena_len)
+        }
     } else {
         s.arena_len.checked_mul(2 * size_of::<f32>())
     }
 }
 
-fn minimum_vram_mb(s: &PreflopSolver, value_blocks: usize) -> f64 {
+pub(super) fn table_vram_bytes(s: &PreflopSolver) -> Option<usize> {
+    table_vram_bytes_with_mode(s, s.compact.is_some())
+}
+
+fn minimum_vram_mb_with_mode(s: &PreflopSolver, value_blocks: usize, as_compact: bool) -> f64 {
     let n = s.nodes.len() as f64;
     let np = s.n as f64;
     let nc = NUM_CLASSES as f64;
-    let Some(tables_bytes) = table_vram_bytes(s) else {
+    let Some(tables_bytes) = table_vram_bytes_with_mode(s, as_compact) else {
         return f64::INFINITY;
     };
     // One root reach per seat, then one actor reach per action edge.
@@ -379,6 +387,10 @@ fn minimum_vram_mb(s: &PreflopSolver, value_blocks: usize) -> f64 {
         + n * (np * 12.0 + 44.0))
         / 1e6
         + 64.0
+}
+
+fn minimum_vram_mb(s: &PreflopSolver, value_blocks: usize) -> f64 {
+    minimum_vram_mb_with_mode(s, value_blocks, s.compact.is_some())
 }
 
 fn reach_sources(s: &PreflopSolver) -> Vec<u32> {
@@ -1102,7 +1114,12 @@ pub fn vram_estimate_mb(s: &PreflopSolver) -> f64 {
 /// The tables every GPU solve of this game holds, in MB: reaches, values,
 /// both arenas, the tree, the extra equity channels, ICM, the learned flop
 /// corrections and blockers. The constructor's first budget check.
-fn base_need_mb(s: &PreflopSolver, value_blocks: usize, reach_blocks: usize) -> f64 {
+fn base_need_mb_with_mode(
+    s: &PreflopSolver,
+    value_blocks: usize,
+    reach_blocks: usize,
+    as_compact: bool,
+) -> f64 {
     let eq_channels = if super::balanced_family(&s.cfg.realization) {
         3usize
     } else {
@@ -1111,7 +1128,7 @@ fn base_need_mb(s: &PreflopSolver, value_blocks: usize, reach_blocks: usize) -> 
     let leaf_bytes = s
         .leaf_terminals()
         .map_or(0, |(nodes, _, _)| nodes.len() * (2 * NUM_CLASSES * 4 + 12));
-    minimum_vram_mb(s, value_blocks)
+    minimum_vram_mb_with_mode(s, value_blocks, as_compact)
         + ((eq_channels - 1) * NUM_CLASSES * NUM_CLASSES * 4) as f64 / 1e6
         + icm::IcmGpu::bytes(s) as f64 / 1e6
         + leaf_bytes as f64 / 1e6
@@ -1119,6 +1136,10 @@ fn base_need_mb(s: &PreflopSolver, value_blocks: usize, reach_blocks: usize) -> 
         + removal::RemovalGpu::bytes(s, reach_blocks, eq_channels * NUM_CLASSES * NUM_CLASSES)
             as f64
             / 1e6
+}
+
+fn base_need_mb(s: &PreflopSolver, value_blocks: usize, reach_blocks: usize) -> f64 {
+    base_need_mb_with_mode(s, value_blocks, reach_blocks, s.compact.is_some())
 }
 
 /// The least GPU memory (MB) a solve of this built game can run in: what the
@@ -1130,10 +1151,15 @@ pub fn minimum_need_mb(s: &PreflopSolver) -> f64 {
     tree_need_mb(s) + policy_need_mb(s)
 }
 
-/// The part of `minimum_need_mb` that changes with the table: locked and
-/// profiled strategies and the trust dial. Cheap next to `tree_need_mb`.
-pub fn policy_need_mb(s: &PreflopSolver) -> f64 {
-    if s.compact.is_some() && s.rnr_active().is_some() {
+/// Exact `minimum_need_mb` for this built game if it uses quantized
+/// `CompactTables` (`CompactHeap` / `CompactFile`), computed without mutating
+/// or allocating tables on `s`.
+pub fn compact_minimum_need_mb(s: &PreflopSolver) -> f64 {
+    tree_need_mb_with_mode(s, true) + policy_need_mb_with_mode(s, true)
+}
+
+fn policy_need_mb_with_mode(s: &PreflopSolver, as_compact: bool) -> f64 {
+    if as_compact && s.rnr_active().is_some() {
         return f64::INFINITY;
     }
     match forced_policy_elements(s).and_then(forced_storage_bytes) {
@@ -1142,8 +1168,13 @@ pub fn policy_need_mb(s: &PreflopSolver) -> f64 {
     }
 }
 
-/// The part of `minimum_need_mb` fixed by the built tree and its model.
-pub fn tree_need_mb(s: &PreflopSolver) -> f64 {
+/// The part of `minimum_need_mb` that changes with the table: locked and
+/// profiled strategies and the trust dial. Cheap next to `tree_need_mb`.
+pub fn policy_need_mb(s: &PreflopSolver) -> f64 {
+    policy_need_mb_with_mode(s, s.compact.is_some())
+}
+
+fn tree_need_mb_with_mode(s: &PreflopSolver, as_compact: bool) -> f64 {
     let Some(reach_blocks) = s
         .nodes
         .len()
@@ -1152,9 +1183,14 @@ pub fn tree_need_mb(s: &PreflopSolver) -> f64 {
     else {
         return f64::INFINITY;
     };
-    let table_ok = match s.compact.as_ref() {
-        Some(ct) => ct.fits_gpu_indices() && ct.gpu_vram_bytes().is_some(),
-        None => s.arena_len <= u32::MAX as usize,
+    let table_ok = if as_compact {
+        match s.compact.as_ref() {
+            Some(ct) => ct.fits_gpu_indices() && ct.gpu_vram_bytes().is_some(),
+            None => super::compact_arena::compact_gpu_vram_bytes_for_nodes(&s.nodes, s.arena_len)
+                .is_some(),
+        }
+    } else {
+        s.arena_len <= u32::MAX as usize
     };
     if !table_ok || (s.cfg.card_removal && s.multiway.is_none()) {
         return f64::INFINITY;
@@ -1194,7 +1230,13 @@ pub fn tree_need_mb(s: &PreflopSolver) -> f64 {
             + compact.capacity * one;
         bytes += original.min(optimized);
     }
-    base_need_mb(s, ValuePlan::build(s).blocks, reach_blocks) + bytes as f64 / 1e6
+    base_need_mb_with_mode(s, ValuePlan::build(s).blocks, reach_blocks, as_compact)
+        + bytes as f64 / 1e6
+}
+
+/// The part of `minimum_need_mb` fixed by the built tree and its model.
+pub fn tree_need_mb(s: &PreflopSolver) -> f64 {
+    tree_need_mb_with_mode(s, s.compact.is_some())
 }
 
 /// `minimum_need_mb` for a game that is not built yet, from the counts of
@@ -1520,9 +1562,53 @@ fn slower_than_parts(nodes: usize, mw_batch: usize, hu_cache_left_out: bool) -> 
     })
 }
 
+pub(super) fn is_vram_or_arena_limit_error(err: &str) -> bool {
+    err.contains("VRAM") || err.contains("32-bit arena indexing") || err.contains("OUT_OF_MEMORY")
+}
+
+pub(super) fn try_with_compact_fallback<T>(
+    s: &mut PreflopSolver,
+    budget_mb: u64,
+    allow_large_game: bool,
+    mut build: impl FnMut(&PreflopSolver, u64) -> Result<T, String>,
+) -> Result<T, String> {
+    match build(s, budget_mb) {
+        Ok(gpu) => Ok(gpu),
+        Err(f32_err) => {
+            let compact_fits = compact_minimum_need_mb(s) <= budget_mb as f64
+                || (allow_large_game && compact_large_need_mb(s) <= budget_mb as f64);
+            if s.is_compact_tables()
+                || s.iteration != 0
+                || !is_vram_or_arena_limit_error(&f32_err)
+                || !compact_fits
+            {
+                return Err(f32_err);
+            }
+            if let Err(conv_err) = s.try_convert_to_compact_heap() {
+                return Err(format!(
+                    "{f32_err}; compact fallback unavailable: {conv_err}"
+                ));
+            }
+            build(s, budget_mb)
+        }
+    }
+}
+
 impl PreflopGpu {
     pub fn new(s: &PreflopSolver, budget_mb: u64) -> Result<Self, String> {
         Self::new_with_layout(s, budget_mb, true)
+    }
+
+    /// Construct a GPU engine for `s`, automatically converting an unstarted
+    /// (`iteration == 0`) `f32` `Heap` solver to `CompactHeap` (~4x smaller
+    /// table VRAM) only when `f32` does not fit `budget_mb` (or exceeds 32-bit
+    /// arena indexing) AND compact tables fit `budget_mb`.
+    ///
+    /// When `f32` fits `budget_mb` (or `s` is already compact, or `iteration > 0`,
+    /// or compact tables still exceed `budget_mb`), behavior matches
+    /// `PreflopGpu::new` and `s` is left untouched.
+    pub fn new_or_compact(s: &mut PreflopSolver, budget_mb: u64) -> Result<Self, String> {
+        try_with_compact_fallback(s, budget_mb, false, Self::new)
     }
 
     // The private switch permits same-batch union/compact regression tests.
