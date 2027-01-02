@@ -1,7 +1,9 @@
 """python -m unittest tools/leafnet/test_money.py (the training test needs torch)"""
 
+import json
 import os
 import sys
+import tempfile
 import unittest
 
 import numpy as np
@@ -79,6 +81,43 @@ class Money(unittest.TestCase):
         t["m"], t["unit"] = money.money_inputs(t["prices"], spr)
         self.assertLess(np.abs(money.correction([net], t)).max(), 1e-5)
         self.assertIn("corrected", money.report(d, money.correction([net], d)))
+
+    def test_mae_bias_and_summary_metrics(self):
+        d = made_up(2, 7, lambda m, s: 0 * s)
+        d["pot"] = np.full_like(d["pot"], 10.0)
+        base = money.formula(d["solved"], d["prices"], d["spr"])
+        d["money"] = base.copy()
+        # Shift prediction by +0.25 bb = +25c = +2.50% of a 10bb pot
+        fix = np.full_like(base, 0.25)
+        m = money.mae_bias(d, base + fix)
+        self.assertAlmostEqual(m["mae_pct"], 2.5, places=6)
+        self.assertAlmostEqual(m["bias_pct"], 2.5, places=6)
+        self.assertAlmostEqual(m["mae_cbb"], 25.0, places=6)
+        self.assertAlmostEqual(m["bias_cbb"], 25.0, places=6)
+        table, one_line, metrics = money.summary_metrics(d, fix)
+        self.assertIn("corrected", table)
+        self.assertIn("25.0c", one_line)
+        self.assertAlmostEqual(metrics["formula"]["mae_cbb"], 0.0, places=6)
+
+    def test_expand_game_dirs_and_resilient_load_records(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            g1 = os.path.join(tmp, "g_alpha")
+            g2 = os.path.join(tmp, "g_beta")
+            os.makedirs(g1)
+            os.makedirs(g2)
+            rec = lambda job, idx, val: json.dumps({"type": "example", "job": job, "index": idx, "money": {"value": [[val], [val]]}})
+            with open(os.path.join(g1, "solved.jsonl"), "w", encoding="utf-8") as f:
+                f.write(rec(100, 0, 1.0) + "\n")
+                f.write(rec(100, 0, 2.0) + "\n")  # dup, keep last
+                f.write('{"type":"example","job":100,"broken\n')  # malformed
+            with open(os.path.join(g2, "solved.jsonl"), "w", encoding="utf-8") as f:
+                f.write(rec(101, 0, 3.0) + "\n")
+            dirs = money.expand_game_dirs([tmp])
+            self.assertEqual([os.path.basename(d) for d in dirs], ["g_alpha", "g_beta"])
+            recs = money.load_records(dirs)
+            self.assertEqual(len(recs), 2)
+            self.assertEqual(recs[0]["_game"], "g_alpha")
+            self.assertEqual(recs[0]["money"]["value"][0][0], 2.0)
 
 
 if __name__ == "__main__":

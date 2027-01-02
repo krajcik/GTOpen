@@ -92,20 +92,82 @@ def class_inputs():
     return np.array(out, np.float32)
 
 
-def load(dirs, cli, net):
-    """One row per solved flop."""
-    from gonogo import arrays
-    from leafcheck import price
+def expand_game_dirs(ds):
+    """Expand globs and directories into sorted unique game folders containing solved.jsonl."""
+    found = []
+    seen = set()
+    for d in ds:
+        for x in (glob.glob(d) or [d]):
+            if not os.path.isdir(x):
+                continue
+            norm = os.path.normpath(x)
+            if os.path.isfile(os.path.join(norm, "solved.jsonl")):
+                if norm not in seen:
+                    seen.add(norm)
+                    found.append(norm)
+            else:
+                for sub in sorted(os.listdir(norm)):
+                    child = os.path.join(norm, sub)
+                    if os.path.isdir(child) and os.path.isfile(os.path.join(child, "solved.jsonl")):
+                        cnorm = os.path.normpath(child)
+                        if cnorm not in seen:
+                            seen.add(cnorm)
+                            found.append(cnorm)
+    return sorted(found)
+
+
+def load_records(dirs):
+    """Read and deduplicate valid money-solved flop records from per-game solved.jsonl files."""
     recs = []
+    bad_lines = 0
+    dup_lines = 0
     for d in dirs:
         path = os.path.join(d, "solved.jsonl")
         if not os.path.exists(path):
             continue
-        with open(path, encoding="utf-8") as f:
+        game = os.path.basename(os.path.normpath(d))
+        game_recs = []
+        key_to_pos = {}
+        with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
-                r = json.loads(line) if line.strip() else {}
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    r = json.loads(s)
+                except json.JSONDecodeError:
+                    bad_lines += 1
+                    continue
+                if not isinstance(r, dict):
+                    bad_lines += 1
+                    continue
                 if r.get("type") == "example" and r.get("money"):
-                    recs.append(dict(r, _game=os.path.basename(os.path.normpath(d))))
+                    rec = dict(r, _game=game)
+                    job, idx = r.get("job"), r.get("index")
+                    if isinstance(job, int) and isinstance(idx, int):
+                        key = (job, idx)
+                        if key in key_to_pos:
+                            dup_lines += 1
+                            game_recs[key_to_pos[key]] = rec
+                        else:
+                            key_to_pos[key] = len(game_recs)
+                            game_recs.append(rec)
+                    else:
+                        game_recs.append(rec)
+        recs.extend(game_recs)
+    if bad_lines or dup_lines:
+        print(
+            f"money.load: skipped {bad_lines} malformed line(s) and deduplicated {dup_lines} duplicate flop(s)",
+            file=sys.stderr,
+        )
+    return recs
+
+
+def load(dirs, cli, net):
+    """One row per solved flop."""
+    from gonogo import arrays
+    from leafcheck import price
+    recs = load_records(dirs)
     if not recs:
         sys.exit("no flops solved for the money in " + ", ".join(dirs[:3]))
     share = price(cli, net, recs)["net"].astype(np.float64)
@@ -202,15 +264,37 @@ def loss_of(pred, t):
     return ((t["count"] * d ** 2).sum(1) / t["count"].sum(1).clamp_min(1e-6)).mean() + 3 * (((t["w"] * d).sum(1) / mass) ** 2).mean()
 
 
-def train_one(d, seed, steps, held, log=print, shape=(), floor=0.0):
-    """One net; stops at its best on the held-out training games."""
+def resolve_device(device="auto"):
+    """Select CUDA GPU when available (including PyTorch CUDA 13 / Blackwell) or CPU."""
+    import torch
+    if device == "auto":
+        return "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda" and not torch.cuda.is_available():
+        sys.exit("--device cuda requested, but torch.cuda.is_available() is False")
+    return device
+
+
+def _torch_load_cpu(path):
+    """Load a money.pt checkpoint onto CPU across PyTorch 2.x / CUDA 13 versions."""
+    import torch
+    try:
+        return torch.load(path, map_location="cpu", weights_only=True)
+    except TypeError:
+        return torch.load(path, map_location="cpu")
+
+
+def train_one(d, seed, steps, held, log=print, shape=(), floor=0.0, device="cpu"):
+    """One net; stops at its best on the held-out training games. Returns an eval net on CPU."""
     import torch
     torch.manual_seed(seed)
-    t = tensors(d, floor=floor)
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    t = tensors(d, floor=floor, device=device)
     row_held = np.repeat(np.isin(d["game"], list(held)), 2)
-    tr, va = torch.tensor(np.nonzero(~row_held)[0]), torch.tensor(np.nonzero(row_held)[0])
+    tr = torch.tensor(np.nonzero(~row_held)[0], dtype=torch.long, device=device)
+    va = torch.tensor(np.nonzero(row_held)[0], dtype=torch.long, device=device)
     part = lambda i: {k: v[i] for k, v in t.items()}
-    net = make_net(*shape)
+    net = make_net(*shape).to(device)
     opt = torch.optim.AdamW(net.parameters(), lr=2e-3, weight_decay=1e-2)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, steps, 2e-5)
     best, state = float("inf"), None
@@ -220,28 +304,37 @@ def train_one(d, seed, steps, held, log=print, shape=(), floor=0.0):
             with torch.no_grad():
                 v = float(loss_of(net(val), val))
             if v < best:
-                best, state = v, copy.deepcopy(net.state_dict())
+                best = v
+                state = {k: val_t.detach().cpu().clone() for k, val_t in net.state_dict().items()}
         if step == steps:
             break
-        b = part(tr[torch.randint(len(tr), (128,))])
+        b = part(tr[torch.randint(len(tr), (128,), device=device)])
         loss = loss_of(net(b), b)
         opt.zero_grad()
         loss.backward()
         opt.step()
         sched.step()
-    net.load_state_dict(state)
     zero = float(loss_of(torch.zeros_like(val["target"]), val))
-    log(f"net {seed}: left on {len(held)} held-out training games {best / zero:.2f} of the formula's squared error (noise included)")
+    net = net.cpu()
+    net.load_state_dict(state)
+    log(f"net {seed} ({device}): left on {len(held)} held-out training games {best / zero:.2f} of the formula's squared error (noise included)")
     return net.eval()
 
 
-def correction(nets, d, limits=None):
+def correction(nets, d, limits=None, device=None):
     """The nets' mean correction in bb, (flops, 2, 169). A hand stays between the worst and the best that can happen to it."""
     import torch
-    t = tensors(d, limits)
+    net_dev = next(nets[0].parameters()).device if nets else torch.device("cpu")
+    dev = torch.device(device) if device is not None else net_dev
+    t = tensors(d, limits, device=dev)
     with torch.no_grad():
-        out = sum(n(t) for n in nets) / len(nets)
-    out = out.double().numpy().reshape(-1, 2, NC) * d["unit"][..., None]
+        if dev != net_dev:
+            out = sum(n.to(dev)(t) for n in nets) / len(nets)
+            for n in nets:
+                n.to(net_dev)
+        else:
+            out = sum(n(t) for n in nets) / len(nets)
+    out = out.detach().cpu().double().numpy().reshape(-1, 2, NC) * d["unit"][..., None]
     worth = formula(d["share"], d["prices"], d["spr"])
     lo = d["prices"][..., [1, 3]].min(-1)[..., None] - worth
     hi = d["prices"][..., [0, 2]].max(-1)[..., None] - worth
@@ -260,7 +353,10 @@ def export(saved, path, note):
             ws = sorted((k for k in state if k.startswith(part + ".") and k.endswith(".weight")), key=lambda k: int(k.split(".")[1]))
             shape[part] = [state[ws[0]].shape[1]] + [state[k].shape[0] for k in ws]
             for k in ws:
-                data += [state[k].numpy().T, state[k.replace("weight", "bias")].numpy()]
+                w = state[k].detach().cpu().numpy() if hasattr(state[k], "detach") else np.asarray(state[k])
+                b_key = k.replace("weight", "bias")
+                b = state[b_key].detach().cpu().numpy() if hasattr(state[b_key], "detach") else np.asarray(state[b_key])
+                data += [w.T, b]
         shapes.append(shape)
     head = json.dumps({"payout_nets": shapes, "limits": saved["limits"], "note": note}).encode()
     with open(path, "wb") as f:
@@ -346,6 +442,56 @@ def by_play(d, fix):
     return "\n".join(lines)
 
 
+def mae_bias(d, pred):
+    """Range-weighted MAE, RMSE and Bias on solved money values, in % of pot and in centi-BB (c = 0.01 bb)."""
+    w = d["w"]
+    w_sum = max(float(w.sum()), 1e-9)
+    pot = d["pot"][:, None, None]
+    err_bb = pred - d["money"]
+    err_pct = err_bb / pot * 100.0
+    err_cbb = err_bb * 100.0
+    return dict(
+        mae_pct=float((w * np.abs(err_pct)).sum() / w_sum),
+        rmse_pct=float(np.sqrt((w * err_pct * err_pct).sum() / w_sum)),
+        bias_pct=float((w * err_pct).sum() / w_sum),
+        mae_cbb=float((w * np.abs(err_cbb)).sum() / w_sum),
+        rmse_cbb=float(np.sqrt((w * err_cbb * err_cbb).sum() / w_sum)),
+        bias_cbb=float((w * err_cbb).sum() / w_sum),
+    )
+
+
+def summary_metrics(d, fix):
+    """Held-out MAE/RMSE/Bias table in % of pot and centi-BB (c), plus a one-line summary."""
+    fs = formula(d["solved"], d["prices"], d["spr"])
+    fn = formula(d["share"], d["prices"], d["spr"])
+    models = {
+        "formula": fs,
+        "corrected": fs + fix,
+        "formula + Leafnet": fn,
+        "corrected + Leafnet": fn + fix,
+    }
+    metrics = {name: mae_bias(d, pred) for name, pred in models.items()}
+    lines = [
+        "| model | MAE (% pot) | RMSE (% pot) | Bias (% pot) | MAE (cBB) | Bias (cBB) |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for name, m in metrics.items():
+        lines.append(
+            f"| {name} | {m['mae_pct']:.2f} | {m['rmse_pct']:.2f} | {m['bias_pct']:+.2f} "
+            f"| {m['mae_cbb']:.1f}c | {m['bias_cbb']:+.1f}c |"
+        )
+    c = metrics["corrected"]
+    cl = metrics["corrected + Leafnet"]
+    n_games = len(set(d["game"]))
+    n_flops = len(d["pot"])
+    one_line = (
+        f"held-out MAE/Bias ({n_games} games, {n_flops} flops): "
+        f"corrected MAE={c['mae_cbb']:.1f}c ({c['mae_pct']:.2f}% pot), Bias={c['bias_cbb']:+.1f}c ({c['bias_pct']:+.2f}% pot) | "
+        f"+Leafnet MAE={cl['mae_cbb']:.1f}c ({cl['mae_pct']:.2f}% pot), Bias={cl['bias_cbb']:+.1f}c ({cl['bias_pct']:+.2f}% pot)"
+    )
+    return "\n".join(lines), one_line, metrics
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("what", choices=["train", "score", "export"])
@@ -359,25 +505,30 @@ def main():
     ap.add_argument("--act", choices=["silu", "relu"], default="relu", help="the solver reads relu nets only")
     ap.add_argument("--floor", type=float, default=0.2, help="how much of a hand counts at least, as in Leafnet v4")
     ap.add_argument("--games", type=int, help="train on the first N games only (is more data worth it?)")
+    ap.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto", help="torch device for training/scoring (default: auto)")
     ap.add_argument("--out", default="money.pt")
     ap.add_argument("--nets-file", default="money.pt", help="what `score` and `export` read")
     ap.add_argument("--note", default="", help="kept in the exported file's header")
     args = ap.parse_args()
     import torch
-    folders = lambda ds: sorted(x for d in ds for x in (glob.glob(d) or [d]) if os.path.isdir(x))
     if args.what == "export":
-        return export(torch.load(args.nets_file), args.out, args.note)
+        return export(_torch_load_cpu(args.nets_file), args.out, args.note)
     from validate import default_cli
+    device = resolve_device(args.device)
+    if device == "cuda":
+        print(f"using CUDA device: {torch.cuda.get_device_name(0)} (torch {torch.__version__})")
+    else:
+        print(f"using CPU device (torch {torch.__version__})")
     shape = (args.width, 24, args.act)
     cli = args.solve_cli or default_cli()
     if args.what == "train":
-        dirs = folders(args.train)[:args.games]
+        dirs = expand_game_dirs(args.train)[:args.games]
         d = load(dirs, cli, args.net)
         games = sorted(set(d["game"]))
         print(f"{len(d['pot'])} flops of {len(set(d['leaf']))} pots in {len(games)} games")
         order = np.random.default_rng(0).permutation(games)
         held = [set(order[i::args.nets]) for i in range(args.nets)] if len(games) >= args.nets else [set(order[:1])] * args.nets
-        nets = [train_one(d, s, args.steps, held[s], shape=shape, floor=args.floor) for s in range(args.nets)]
+        nets = [train_one(d, s, args.steps, held[s], shape=shape, floor=args.floor, device=device) for s in range(args.nets)]
         limits = limits_of(d)
         torch.save(dict(nets=[n.state_dict() for n in nets], shape=shape, limits=limits), args.out)
         fix, seen = held_out(nets, held, d)
@@ -387,20 +538,25 @@ def main():
         print("\nand one hand by how much of it is played\n")
         print(by_play(part, fix[seen]))
     else:
-        saved = torch.load(args.nets_file)
+        saved = _torch_load_cpu(args.nets_file)
         nets, limits = [], saved["limits"]
         for state in saved["nets"]:
             n = make_net(*saved["shape"])
             n.load_state_dict(state)
             nets.append(n.eval())
     if args.test:
-        t = load(folders(args.test), cli, args.net)
+        t = load(expand_game_dirs(args.test), cli, args.net)
+        test_fix = correction(nets, t, limits, device=device)
+        table, one_line, _ = summary_metrics(t, test_fix)
+        print(f"\nheld-out test set: {len(t['pot'])} flops in {len(set(t['game']))} games\n")
+        print(table)
+        print(f"\n{one_line}")
         print("\n% of the pot, on games never trained on (a whole range / one hand)\n")
-        print(report(t, correction(nets, t, limits)))
+        print(report(t, test_fix))
         print("\nand one hand by how much of it is played\n")
-        print(by_play(t, correction(nets, t, limits)))
+        print(by_play(t, test_fix))
         print("\nand with one net instead of the mean of all\n")
-        print(report(t, correction(nets[:1], t, limits)).split("\n| ft")[0])
+        print(report(t, correction(nets[:1], t, limits, device=device)).split("\n| ft")[0])
 
 
 if __name__ == "__main__":
