@@ -253,12 +253,15 @@ impl MwSolver {
                 let strat = unsafe { sb.slice(off, n) };
                 for a in 0..na {
                     let base = a * nh;
+                    let reg = &mut regrets[base..base + nh];
+                    let st = &mut strat[base..base + nh];
+                    let v = &vals[base..base + nh];
+                    let sig = &sigma[base..base + nh];
                     for i in 0..nh {
-                        let r = regrets[base + i];
+                        let r = reg[i];
                         let d = if r > 0.0 { disc.pos } else { disc.neg };
-                        regrets[base + i] = r * d + (vals[base + i] - out[i]);
-                        strat[base + i] =
-                            strat[base + i] * disc.strat + reach_p[i] * sigma[base + i];
+                        reg[i] = r * d + (v[i] - out[i]);
+                        st[i] = st[i] * disc.strat + reach_p[i] * sig[i];
                     }
                 }
                 if let Some(pr) = preds {
@@ -267,8 +270,11 @@ impl MwSolver {
                     };
                     let pv = unsafe { pb.slice(off, n) };
                     for a in 0..na {
+                        let base = a * nh;
+                        let dst = &mut pv[base..base + nh];
+                        let v = &vals[base..base + nh];
                         for i in 0..nh {
-                            pv[a * nh + i] = vals[a * nh + i] - out[i];
+                            dst[i] = v[i] - out[i];
                         }
                     }
                 }
@@ -347,19 +353,322 @@ impl MwSolver {
         }
     }
 
+    /// Exact equivalent of `update_node` when all counterfactual values are 0
+    /// (because at least one opponent has zero reach into this subtree).
+    fn update_node_zero(
+        &self,
+        node_idx: u32,
+        node: &MwNode,
+        p: usize,
+        sigma: &[f32],
+        reach_p: &[f32],
+        disc: &Discounts,
+    ) {
+        let nh = self.spot.hands[p].len();
+        let na = node.num_children as usize;
+        let n = na * nh;
+        let off = node.data_offset;
+        let preds = if self.algo == Algorithm::PcfrPlus {
+            self.preds.as_deref()
+        } else {
+            None
+        };
+        match self.storage {
+            Storage::F32 => {
+                let Store::F32(rb) = &self.regrets[p] else {
+                    unreachable!()
+                };
+                let Store::F32(sb) = &self.strat[p] else {
+                    unreachable!()
+                };
+                let regrets = unsafe { rb.slice(off, n) };
+                let strat = unsafe { sb.slice(off, n) };
+                for a in 0..na {
+                    let base = a * nh;
+                    let reg = &mut regrets[base..base + nh];
+                    let st = &mut strat[base..base + nh];
+                    let sig = &sigma[base..base + nh];
+                    for i in 0..nh {
+                        let r = reg[i];
+                        let d = if r > 0.0 { disc.pos } else { disc.neg };
+                        reg[i] = r * d;
+                        st[i] = st[i] * disc.strat + reach_p[i] * sig[i];
+                    }
+                }
+                if let Some(pr) = preds {
+                    let Store::F32(pb) = &pr[p] else {
+                        unreachable!()
+                    };
+                    unsafe { pb.slice(off, n) }.fill(0.0);
+                }
+            }
+            Storage::Compressed => {
+                let Store::I16 {
+                    q: rq,
+                    scale: rscale,
+                } = &self.regrets[p]
+                else {
+                    unreachable!()
+                };
+                let Store::U16 {
+                    q: sq,
+                    scale: sscale,
+                } = &self.strat[p]
+                else {
+                    unreachable!()
+                };
+                let rq = unsafe { rq.slice(off, n) };
+                let sq = unsafe { sq.slice(off, n) };
+                let kr = unsafe { rscale.read_at(node_idx as usize) } / 32767.0;
+                let kss = unsafe { sscale.read_at(node_idx as usize) } / 65535.0 * disc.strat;
+                let mut rbuf = Buf::for_overwrite(n);
+                let mut sbuf = Buf::for_overwrite(n);
+                let (mut rmax, mut smax) = (0f32, 0f32);
+                for a in 0..na {
+                    let base = a * nh;
+                    for i in 0..nh {
+                        let qv = rq[base + i];
+                        let d = if qv > 0 { disc.pos } else { disc.neg };
+                        let nr = qv as f32 * kr * d;
+                        rbuf[base + i] = nr;
+                        rmax = rmax.max(nr.abs());
+                        let s = sq[base + i] as f32 * kss + reach_p[i] * sigma[base + i];
+                        sbuf[base + i] = s;
+                        smax = smax.max(s);
+                    }
+                }
+                unsafe {
+                    let seed = ((self.iteration as u64) << 32) | node_idx as u64;
+                    rscale.write_at(
+                        node_idx as usize,
+                        crate::store::quantize_i16_unbiased(&rbuf, rmax, rq, seed),
+                    );
+                    sscale.write_at(
+                        node_idx as usize,
+                        crate::store::quantize_u16_unbiased(
+                            &sbuf,
+                            smax,
+                            sq,
+                            seed ^ 0xD1B5_4A32_D192_ED03,
+                        ),
+                    );
+                }
+                if let Some(pr) = preds {
+                    let Store::I16 { q: pq, scale: ps } = &pr[p] else {
+                        unreachable!()
+                    };
+                    unsafe {
+                        pq.slice(off, n).fill(0);
+                        ps.write_at(node_idx as usize, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stack-allocated orbit grouping for a chance node (zero heap allocations).
+    fn chance_orbits(&self, node: &MwNode, dealt: Dealt) -> ChanceOrbits {
+        let spot = &*self.spot;
+        let base = node.children_start as usize;
+        let mut o = ChanceOrbits {
+            reps: [0; 52],
+            n_reps: 0,
+            orbit_len: [0; 52],
+            orbit_cards: [[0; 4]; 52],
+            orbit_perms: [[0; 4]; 52],
+        };
+        let use_iso = self.use_isomorphism && spot.suit_perms.len() > 1;
+        let mut valid_buf = [0usize; 24];
+        let mut valid_len = 0usize;
+        if use_iso {
+            let dealt_s = dealt.as_slice();
+            for (k, pm) in spot.suit_perms.iter().enumerate() {
+                if dealt_s
+                    .iter()
+                    .all(|&c| crate::cards::permute_card(c, pm) == c)
+                {
+                    valid_buf[valid_len] = k;
+                    valid_len += 1;
+                }
+            }
+        }
+        let valid = &valid_buf[..valid_len];
+        let mut rep_slot = [u8::MAX; 52];
+        for c in 0..52u8 {
+            if spot.tree.children[base + c as usize] == SENTINEL || dealt.contains(c) {
+                continue;
+            }
+            let (rep, perm) = if use_iso {
+                spot.card_rep(c, valid)
+            } else {
+                (c, 0)
+            };
+            let slot = rep_slot[rep as usize];
+            if slot == u8::MAX {
+                let s = o.n_reps;
+                rep_slot[rep as usize] = s as u8;
+                o.reps[s] = rep;
+                o.orbit_cards[s][0] = c;
+                o.orbit_perms[s][0] = perm as u8;
+                o.orbit_len[s] = 1;
+                o.n_reps += 1;
+            } else {
+                let s = slot as usize;
+                let k = o.orbit_len[s] as usize;
+                o.orbit_cards[s][k] = c;
+                o.orbit_perms[s][k] = perm as u8;
+                o.orbit_len[s] = (k + 1) as u8;
+            }
+        }
+        o
+    }
+
+    #[inline]
+    fn accumulate_orbit(
+        spot: &MwSpot,
+        p: usize,
+        o: &ChanceOrbits,
+        slot: usize,
+        co: &[f32],
+        out: &mut [f32],
+    ) {
+        let rep = o.reps[slot];
+        let hands = &spot.hands[p];
+        let len = o.orbit_len[slot] as usize;
+        for k in 0..len {
+            let c = o.orbit_cards[slot][k];
+            let cm = 1u64 << c;
+            if c == rep {
+                for (i, h) in hands.iter().enumerate() {
+                    if h.mask & cm == 0 {
+                        out[i] += co[i];
+                    }
+                }
+            } else {
+                let tbl = &spot.hand_perm[p][o.orbit_perms[slot][k] as usize];
+                for (i, h) in hands.iter().enumerate() {
+                    if h.mask & cm == 0 {
+                        out[i] += co[tbl[i] as usize];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fast CFR traversal when at least one opponent has zero reach: all
+    /// counterfactual values are identically 0, so terminals and opponent
+    /// strategies are skipped while `p`'s own nodes still receive exact
+    /// regret discounts and strategy-sum updates.
+    fn cfr_zero_opp(
+        &self,
+        mut node_idx: u32,
+        p: usize,
+        reach_p: &[f32],
+        dealt: Dealt,
+        disc: &Discounts,
+    ) {
+        let spot = &*self.spot;
+        let p_bit = 1u8 << p;
+        if spot.subtree_actors[node_idx as usize] & p_bit == 0 {
+            return;
+        }
+        let mut node = self.node(node_idx);
+        while node.kind == KIND_ACTION
+            && node.num_children == 1
+            && node.player as usize != p
+            && !self.locks.contains_key(&node_idx)
+        {
+            node_idx = spot.tree.child(node, 0);
+            if spot.subtree_actors[node_idx as usize] & p_bit == 0 {
+                return;
+            }
+            node = self.node(node_idx);
+        }
+        match node.kind {
+            KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => {}
+            KIND_CHANCE => {
+                let orbits = self.chance_orbits(node, dealt);
+                let base = node.children_start as usize;
+                let nh = spot.hands[p].len();
+                let run_rep = |rep: u8, rbuf: &mut [f32]| {
+                    let child = spot.tree.children[base + rep as usize];
+                    if spot.subtree_actors[child as usize] & p_bit == 0 {
+                        return;
+                    }
+                    let cm = 1u64 << rep;
+                    for (j, h) in spot.hands[p].iter().enumerate() {
+                        rbuf[j] = if h.mask & cm != 0 { 0.0 } else { reach_p[j] };
+                    }
+                    self.cfr_zero_opp(child, p, rbuf, dealt.push(rep), disc);
+                };
+                if rayon::current_thread_index().is_none() && orbits.n_reps > 1 {
+                    orbits.reps[..orbits.n_reps].par_iter().for_each(|&rep| {
+                        let mut rbuf = Buf::for_overwrite(nh);
+                        run_rep(rep, &mut rbuf);
+                    });
+                } else {
+                    let mut rbuf = Buf::for_overwrite(nh);
+                    for &rep in &orbits.reps[..orbits.n_reps] {
+                        run_rep(rep, &mut rbuf);
+                    }
+                }
+            }
+            KIND_ACTION => {
+                let na = node.num_children as usize;
+                let actor = node.player as usize;
+                if actor == p {
+                    let nh = spot.hands[p].len();
+                    let mut sigma = Buf::for_overwrite(na * nh);
+                    self.current_strategy(node_idx, node, &mut sigma);
+                    let mut rbuf = Buf::for_overwrite(nh);
+                    for a in 0..na {
+                        let child = spot.tree.child(node, a);
+                        if spot.subtree_actors[child as usize] & p_bit == 0 {
+                            continue;
+                        }
+                        let sig = &sigma[a * nh..(a + 1) * nh];
+                        for i in 0..nh {
+                            rbuf[i] = reach_p[i] * sig[i];
+                        }
+                        self.cfr_zero_opp(child, p, &rbuf, dealt, disc);
+                    }
+                    if !self.locks.contains_key(&node_idx) {
+                        self.update_node_zero(node_idx, node, p, &sigma, reach_p, disc);
+                    }
+                } else {
+                    for a in 0..na {
+                        let child = spot.tree.child(node, a);
+                        if spot.subtree_actors[child as usize] & p_bit != 0 {
+                            self.cfr_zero_opp(child, p, reach_p, dealt, disc);
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
     /// Vector CFR traversal for traverser `p`; `out` must be zeroed.
     #[allow(clippy::too_many_arguments)]
     fn cfr(
         &self,
-        node_idx: u32,
+        mut node_idx: u32,
         p: usize,
         reach: [&[f32]; NP],
         dealt: Dealt,
         disc: &Discounts,
         out: &mut [f32],
     ) {
-        let node = self.node(node_idx);
         let spot = &*self.spot;
+        let mut node = self.node(node_idx);
+        while node.kind == KIND_ACTION
+            && node.num_children == 1
+            && node.player as usize != p
+            && !self.locks.contains_key(&node_idx)
+        {
+            node_idx = spot.tree.child(node, 0);
+            node = self.node(node_idx);
+        }
         match node.kind {
             KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => {
                 if opponents_dead(p, &reach) {
@@ -368,9 +677,100 @@ impl MwSolver {
                 terminal_cfv(spot, node, dealt.as_slice(), p, reach, out);
             }
             KIND_CHANCE => {
-                self.chance_node(node, p, reach, dealt, out, &|s, c, r, d, o| {
-                    s.cfr(c, p, r, d, disc, o)
-                });
+                let orbits = self.chance_orbits(node, dealt);
+                let nh = spot.hands[p].len();
+                let base = node.children_start as usize;
+                let divisor = (44 - node.street as i32) as f32;
+                let p_bit = 1u8 << p;
+
+                if rayon::current_thread_index().is_none() && orbits.n_reps > 1 {
+                    let results: Vec<(usize, Option<Buf>)> = (0..orbits.n_reps)
+                        .into_par_iter()
+                        .map(|slot| {
+                            let rep = orbits.reps[slot];
+                            let child = spot.tree.children[base + rep as usize];
+                            let cm = 1u64 << rep;
+                            let mut opp_dead = false;
+                            let bufs: [Buf; NP] = std::array::from_fn(|o| {
+                                let mut b = Buf::for_overwrite(spot.hands[o].len());
+                                let mut nz = false;
+                                for (j, h) in spot.hands[o].iter().enumerate() {
+                                    let v = if h.mask & cm != 0 { 0.0 } else { reach[o][j] };
+                                    b[j] = v;
+                                    nz |= v > 0.0;
+                                }
+                                if o != p && !nz {
+                                    opp_dead = true;
+                                }
+                                b
+                            });
+                            if opp_dead {
+                                if spot.subtree_actors[child as usize] & p_bit != 0 {
+                                    self.cfr_zero_opp(child, p, &bufs[p], dealt.push(rep), disc);
+                                }
+                                return (slot, None);
+                            }
+                            let mut co = Buf::zeroed(nh);
+                            self.cfr(
+                                child,
+                                p,
+                                [&bufs[0], &bufs[1], &bufs[2]],
+                                dealt.push(rep),
+                                disc,
+                                &mut co,
+                            );
+                            (slot, Some(co))
+                        })
+                        .collect();
+                    for (slot, co_opt) in &results {
+                        if let Some(co) = co_opt {
+                            Self::accumulate_orbit(spot, p, &orbits, *slot, co, out);
+                        }
+                    }
+                } else {
+                    let mut bufs: [Buf; NP] =
+                        std::array::from_fn(|o| Buf::for_overwrite(spot.hands[o].len()));
+                    let mut co = Buf::for_overwrite(nh);
+                    for slot in 0..orbits.n_reps {
+                        let rep = orbits.reps[slot];
+                        let child = spot.tree.children[base + rep as usize];
+                        let cm = 1u64 << rep;
+                        let mut opp_dead = false;
+                        for o in 0..NP {
+                            let b = &mut bufs[o];
+                            let ro = reach[o];
+                            let mut nz = false;
+                            for (j, h) in spot.hands[o].iter().enumerate() {
+                                let v = if h.mask & cm != 0 { 0.0 } else { ro[j] };
+                                b[j] = v;
+                                nz |= v > 0.0;
+                            }
+                            if o != p && !nz {
+                                opp_dead = true;
+                            }
+                        }
+                        if opp_dead {
+                            if spot.subtree_actors[child as usize] & p_bit != 0 {
+                                self.cfr_zero_opp(child, p, &bufs[p], dealt.push(rep), disc);
+                            }
+                            continue;
+                        }
+                        co.fill(0.0);
+                        self.cfr(
+                            child,
+                            p,
+                            [&bufs[0], &bufs[1], &bufs[2]],
+                            dealt.push(rep),
+                            disc,
+                            &mut co,
+                        );
+                        Self::accumulate_orbit(spot, p, &orbits, slot, &co, out);
+                    }
+                }
+                let inv = 1.0 / divisor;
+                for x in out.iter_mut() {
+                    *x *= inv;
+                }
             }
             KIND_ACTION => {
                 let na = node.num_children as usize;
@@ -410,16 +810,28 @@ impl MwSolver {
                     }
                 } else {
                     let nh = spot.hands[p].len();
+                    let p_bit = 1u8 << p;
                     let mut child_out = Buf::for_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh_a..(a + 1) * nh_a];
+                        let ra = reach[actor];
+                        let mut nz = false;
                         for j in 0..nh_a {
-                            rbuf[j] = reach[actor][j] * sig[j];
+                            let v = ra[j] * sig[j];
+                            rbuf[j] = v;
+                            nz |= v > 0.0;
+                        }
+                        let child = spot.tree.child(node, a);
+                        if !nz {
+                            if spot.subtree_actors[child as usize] & p_bit != 0 {
+                                self.cfr_zero_opp(child, p, reach[p], dealt, disc);
+                            }
+                            continue;
                         }
                         let mut r = reach;
                         r[actor] = &rbuf;
                         child_out.fill(0.0);
-                        self.cfr(spot.tree.child(node, a), p, r, dealt, disc, &mut child_out);
+                        self.cfr(child, p, r, dealt, disc, &mut child_out);
                         for i in 0..nh {
                             out[i] += child_out[i];
                         }
@@ -427,96 +839,6 @@ impl MwSolver {
                 }
             }
             _ => unreachable!(),
-        }
-    }
-
-    /// Chance node shared by all traversals: zero hands holding the dealt
-    /// card, recurse once per suit orbit, synthesize the rest by permuting
-    /// hand indices, then divide by the number of possible cards.
-    #[allow(clippy::type_complexity)]
-    fn chance_node(
-        &self,
-        node: &MwNode,
-        p: usize,
-        reach: [&[f32]; NP],
-        dealt: Dealt,
-        out: &mut [f32],
-        recurse: &(dyn Fn(&Self, u32, [&[f32]; NP], Dealt, &mut [f32]) + Sync),
-    ) {
-        let spot = &*self.spot;
-        let nh = spot.hands[p].len();
-        // 52 - board - 6 hole cards: turn 43, river 42.
-        let divisor = (44 - node.street as i32) as f32;
-        let cards: Vec<u8> = (0..52u8)
-            .filter(|&c| {
-                spot.tree.children[node.children_start as usize + c as usize] != SENTINEL
-                    && !dealt.contains(c)
-            })
-            .collect();
-        let mut rep_of = [255u8; 52];
-        let mut perm_of = [0usize; 52];
-        if self.use_isomorphism && spot.suit_perms.len() > 1 {
-            let valid = spot.perms_fixing(dealt.as_slice());
-            for &c in &cards {
-                (rep_of[c as usize], perm_of[c as usize]) = spot.card_rep(c, &valid);
-            }
-        } else {
-            for &c in &cards {
-                rep_of[c as usize] = c;
-            }
-        }
-        let reps: Vec<u8> = cards
-            .iter()
-            .copied()
-            .filter(|&c| rep_of[c as usize] == c)
-            .collect();
-        let run = |c: u8| -> (u8, Buf) {
-            let child = spot.tree.children[node.children_start as usize + c as usize];
-            let cm = 1u64 << c;
-            let bufs: [Buf; NP] = std::array::from_fn(|o| {
-                let mut b = Buf::for_overwrite(spot.hands[o].len());
-                for (j, h) in spot.hands[o].iter().enumerate() {
-                    b[j] = if h.mask & cm != 0 { 0.0 } else { reach[o][j] };
-                }
-                b
-            });
-            let mut co = Buf::zeroed(nh);
-            recurse(
-                self,
-                child,
-                [&bufs[0], &bufs[1], &bufs[2]],
-                dealt.push(c),
-                &mut co,
-            );
-            (c, co)
-        };
-        let results: Vec<(u8, Buf)> = reps.par_iter().map(|&c| run(c)).collect();
-        let mut by_card: [Option<&[f32]>; 52] = [None; 52];
-        for (c, v) in &results {
-            by_card[*c as usize] = Some(&v[..]);
-        }
-        for &c in &cards {
-            let rep = rep_of[c as usize];
-            let co = by_card[rep as usize].expect("orbit representative traversed");
-            let cm = 1u64 << c;
-            if c == rep {
-                for (i, h) in spot.hands[p].iter().enumerate() {
-                    if h.mask & cm == 0 {
-                        out[i] += co[i];
-                    }
-                }
-            } else {
-                let tbl = &spot.hand_perm[p][perm_of[c as usize]];
-                for (i, h) in spot.hands[p].iter().enumerate() {
-                    if h.mask & cm == 0 {
-                        out[i] += co[tbl[i] as usize];
-                    }
-                }
-            }
-        }
-        let inv = 1.0 / divisor;
-        for x in out.iter_mut() {
-            *x *= inv;
         }
     }
 
@@ -530,17 +852,23 @@ impl MwSolver {
         let nh = self.spot.hands[p].len();
         let na = node.num_children as usize;
         unsafe { self.strat[p].read_f32(node_idx, node.data_offset, na * nh, sigma) };
+        let mut sums = Buf::zeroed(nh);
+        for a in 0..na {
+            let row = &sigma[a * nh..(a + 1) * nh];
+            for i in 0..nh {
+                sums[i] += row[i];
+            }
+        }
+        let u = 1.0 / na as f32;
         for i in 0..nh {
-            let s: f32 = (0..na).map(|a| sigma[a * nh + i]).sum();
-            if s > 0.0 {
-                for a in 0..na {
-                    sigma[a * nh + i] /= s;
-                }
-            } else {
-                let u = 1.0 / na as f32;
-                for a in 0..na {
-                    sigma[a * nh + i] = u;
-                }
+            let s = sums[i];
+            sums[i] = if s > 0.0 { 1.0 / s } else { 0.0 };
+        }
+        for a in 0..na {
+            let row = &mut sigma[a * nh..(a + 1) * nh];
+            for i in 0..nh {
+                let inv = sums[i];
+                row[i] = if inv > 0.0 { row[i] * inv } else { u };
             }
         }
     }
@@ -557,40 +885,138 @@ impl MwSolver {
     /// average strategy); the others play their average strategies.
     fn eval_into(
         &self,
-        node_idx: u32,
+        mut node_idx: u32,
         p: usize,
         reach: [&[f32]; NP],
         dealt: Dealt,
         mode: EvalMode,
         out: &mut [f32],
     ) {
-        if opponents_dead(p, &reach) {
-            return;
-        }
-        let node = self.node(node_idx);
         let spot = &*self.spot;
+        let mut node = self.node(node_idx);
+        while node.kind == KIND_ACTION
+            && node.num_children == 1
+            && !self.locks.contains_key(&node_idx)
+        {
+            node_idx = spot.tree.child(node, 0);
+            node = self.node(node_idx);
+        }
         match node.kind {
             KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => {
-                terminal_cfv(spot, node, dealt.as_slice(), p, reach, out)
+                if opponents_dead(p, &reach) {
+                    return;
+                }
+                terminal_cfv(spot, node, dealt.as_slice(), p, reach, out);
             }
-            KIND_CHANCE => self.chance_node(node, p, reach, dealt, out, &|s, c, r, d, o| {
-                s.eval_into(c, p, r, d, mode, o)
-            }),
+            KIND_CHANCE => {
+                if opponents_dead(p, &reach) {
+                    return;
+                }
+                let orbits = self.chance_orbits(node, dealt);
+                let nh = spot.hands[p].len();
+                let base = node.children_start as usize;
+                let divisor = (44 - node.street as i32) as f32;
+                let (q, r) = super::tree::others(p);
+
+                if rayon::current_thread_index().is_none() && orbits.n_reps > 1 {
+                    let results: Vec<(usize, Option<Buf>)> = (0..orbits.n_reps)
+                        .into_par_iter()
+                        .map(|slot| {
+                            let rep = orbits.reps[slot];
+                            let child = spot.tree.children[base + rep as usize];
+                            let cm = 1u64 << rep;
+                            let mut bq = Buf::for_overwrite(spot.hands[q].len());
+                            let mut nz_q = false;
+                            for (j, h) in spot.hands[q].iter().enumerate() {
+                                let v = if h.mask & cm != 0 { 0.0 } else { reach[q][j] };
+                                bq[j] = v;
+                                nz_q |= v > 0.0;
+                            }
+                            if !nz_q {
+                                return (slot, None);
+                            }
+                            let mut br = Buf::for_overwrite(spot.hands[r].len());
+                            let mut nz_r = false;
+                            for (j, h) in spot.hands[r].iter().enumerate() {
+                                let v = if h.mask & cm != 0 { 0.0 } else { reach[r][j] };
+                                br[j] = v;
+                                nz_r |= v > 0.0;
+                            }
+                            if !nz_r {
+                                return (slot, None);
+                            }
+                            let mut rr = reach;
+                            rr[q] = &bq;
+                            rr[r] = &br;
+                            let mut co = Buf::zeroed(nh);
+                            self.eval_into(child, p, rr, dealt.push(rep), mode, &mut co);
+                            (slot, Some(co))
+                        })
+                        .collect();
+                    for (slot, co_opt) in &results {
+                        if let Some(co) = co_opt {
+                            Self::accumulate_orbit(spot, p, &orbits, *slot, co, out);
+                        }
+                    }
+                } else {
+                    let mut bq = Buf::for_overwrite(spot.hands[q].len());
+                    let mut br = Buf::for_overwrite(spot.hands[r].len());
+                    let mut co = Buf::for_overwrite(nh);
+                    for slot in 0..orbits.n_reps {
+                        let rep = orbits.reps[slot];
+                        let child = spot.tree.children[base + rep as usize];
+                        let cm = 1u64 << rep;
+                        let mut nz_q = false;
+                        for (j, h) in spot.hands[q].iter().enumerate() {
+                            let v = if h.mask & cm != 0 { 0.0 } else { reach[q][j] };
+                            bq[j] = v;
+                            nz_q |= v > 0.0;
+                        }
+                        if !nz_q {
+                            continue;
+                        }
+                        let mut nz_r = false;
+                        for (j, h) in spot.hands[r].iter().enumerate() {
+                            let v = if h.mask & cm != 0 { 0.0 } else { reach[r][j] };
+                            br[j] = v;
+                            nz_r |= v > 0.0;
+                        }
+                        if !nz_r {
+                            continue;
+                        }
+                        let mut rr = reach;
+                        rr[q] = &bq;
+                        rr[r] = &br;
+                        co.fill(0.0);
+                        self.eval_into(child, p, rr, dealt.push(rep), mode, &mut co);
+                        Self::accumulate_orbit(spot, p, &orbits, slot, &co, out);
+                    }
+                }
+                let inv = 1.0 / divisor;
+                for x in out.iter_mut() {
+                    *x *= inv;
+                }
+            }
             KIND_ACTION => {
                 let na = node.num_children as usize;
                 let actor = node.player as usize;
                 let nh_a = spot.hands[actor].len();
                 let nh = spot.hands[p].len();
-                let mut sigma = Buf::for_overwrite(na * nh_a);
-                self.average_strategy_into(node_idx, node, &mut sigma);
                 let mut vals = Buf::for_overwrite(nh);
                 if actor == p {
                     let free =
                         mode == EvalMode::BestResponse && !self.locks.contains_key(&node_idx);
-                    for a in 0..na {
-                        vals.fill(0.0);
-                        self.eval_into(spot.tree.child(node, a), p, reach, dealt, mode, &mut vals);
-                        if free {
+                    if free {
+                        for a in 0..na {
+                            vals.fill(0.0);
+                            self.eval_into(
+                                spot.tree.child(node, a),
+                                p,
+                                reach,
+                                dealt,
+                                mode,
+                                &mut vals,
+                            );
                             if a == 0 {
                                 out.copy_from_slice(&vals);
                             } else {
@@ -598,7 +1024,20 @@ impl MwSolver {
                                     out[i] = out[i].max(vals[i]);
                                 }
                             }
-                        } else {
+                        }
+                    } else {
+                        let mut sigma = Buf::for_overwrite(na * nh);
+                        self.average_strategy_into(node_idx, node, &mut sigma);
+                        for a in 0..na {
+                            vals.fill(0.0);
+                            self.eval_into(
+                                spot.tree.child(node, a),
+                                p,
+                                reach,
+                                dealt,
+                                mode,
+                                &mut vals,
+                            );
                             let sig = &sigma[a * nh..(a + 1) * nh];
                             for i in 0..nh {
                                 out[i] += sig[i] * vals[i];
@@ -606,11 +1045,20 @@ impl MwSolver {
                         }
                     }
                 } else {
+                    let mut sigma = Buf::for_overwrite(na * nh_a);
+                    self.average_strategy_into(node_idx, node, &mut sigma);
                     let mut rbuf = Buf::for_overwrite(nh_a);
+                    let ra = reach[actor];
                     for a in 0..na {
                         let sig = &sigma[a * nh_a..(a + 1) * nh_a];
+                        let mut nz = false;
                         for j in 0..nh_a {
-                            rbuf[j] = reach[actor][j] * sig[j];
+                            let v = ra[j] * sig[j];
+                            rbuf[j] = v;
+                            nz |= v > 0.0;
+                        }
+                        if !nz {
+                            continue;
                         }
                         let mut r = reach;
                         r[actor] = &rbuf;
@@ -618,6 +1066,219 @@ impl MwSolver {
                         self.eval_into(spot.tree.child(node, a), p, r, dealt, mode, &mut vals);
                         for i in 0..nh {
                             out[i] += vals[i];
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Fused read-only traversal computing BOTH best-response (`br_out`) and
+    /// average-profile (`ev_out`) counterfactual values for player `p` in a
+    /// single pass, evaluating each terminal and opponent strategy once.
+    #[allow(clippy::too_many_arguments)]
+    fn eval_both_into(
+        &self,
+        mut node_idx: u32,
+        p: usize,
+        reach: [&[f32]; NP],
+        dealt: Dealt,
+        br_out: &mut [f32],
+        ev_out: &mut [f32],
+    ) {
+        let spot = &*self.spot;
+        let mut node = self.node(node_idx);
+        while node.kind == KIND_ACTION
+            && node.num_children == 1
+            && !self.locks.contains_key(&node_idx)
+        {
+            node_idx = spot.tree.child(node, 0);
+            node = self.node(node_idx);
+        }
+        match node.kind {
+            KIND_TERM_FOLD | KIND_TERM_SHOWDOWN => {
+                if opponents_dead(p, &reach) {
+                    return;
+                }
+                terminal_cfv(spot, node, dealt.as_slice(), p, reach, ev_out);
+                br_out.copy_from_slice(ev_out);
+            }
+            KIND_CHANCE => {
+                if opponents_dead(p, &reach) {
+                    return;
+                }
+                let orbits = self.chance_orbits(node, dealt);
+                let nh = spot.hands[p].len();
+                let base = node.children_start as usize;
+                let divisor = (44 - node.street as i32) as f32;
+                let (q, r) = super::tree::others(p);
+
+                if rayon::current_thread_index().is_none() && orbits.n_reps > 1 {
+                    let results: Vec<(usize, Option<(Buf, Buf)>)> = (0..orbits.n_reps)
+                        .into_par_iter()
+                        .map(|slot| {
+                            let rep = orbits.reps[slot];
+                            let child = spot.tree.children[base + rep as usize];
+                            let cm = 1u64 << rep;
+                            let mut bq = Buf::for_overwrite(spot.hands[q].len());
+                            let mut nz_q = false;
+                            for (j, h) in spot.hands[q].iter().enumerate() {
+                                let v = if h.mask & cm != 0 { 0.0 } else { reach[q][j] };
+                                bq[j] = v;
+                                nz_q |= v > 0.0;
+                            }
+                            if !nz_q {
+                                return (slot, None);
+                            }
+                            let mut br = Buf::for_overwrite(spot.hands[r].len());
+                            let mut nz_r = false;
+                            for (j, h) in spot.hands[r].iter().enumerate() {
+                                let v = if h.mask & cm != 0 { 0.0 } else { reach[r][j] };
+                                br[j] = v;
+                                nz_r |= v > 0.0;
+                            }
+                            if !nz_r {
+                                return (slot, None);
+                            }
+                            let mut rr = reach;
+                            rr[q] = &bq;
+                            rr[r] = &br;
+                            let mut c_br = Buf::zeroed(nh);
+                            let mut c_ev = Buf::zeroed(nh);
+                            self.eval_both_into(
+                                child,
+                                p,
+                                rr,
+                                dealt.push(rep),
+                                &mut c_br,
+                                &mut c_ev,
+                            );
+                            (slot, Some((c_br, c_ev)))
+                        })
+                        .collect();
+                    for (slot, pair_opt) in &results {
+                        if let Some((c_br, c_ev)) = pair_opt {
+                            Self::accumulate_orbit(spot, p, &orbits, *slot, c_br, br_out);
+                            Self::accumulate_orbit(spot, p, &orbits, *slot, c_ev, ev_out);
+                        }
+                    }
+                } else {
+                    let mut bq = Buf::for_overwrite(spot.hands[q].len());
+                    let mut br = Buf::for_overwrite(spot.hands[r].len());
+                    let mut c_br = Buf::for_overwrite(nh);
+                    let mut c_ev = Buf::for_overwrite(nh);
+                    for slot in 0..orbits.n_reps {
+                        let rep = orbits.reps[slot];
+                        let child = spot.tree.children[base + rep as usize];
+                        let cm = 1u64 << rep;
+                        let mut nz_q = false;
+                        for (j, h) in spot.hands[q].iter().enumerate() {
+                            let v = if h.mask & cm != 0 { 0.0 } else { reach[q][j] };
+                            bq[j] = v;
+                            nz_q |= v > 0.0;
+                        }
+                        if !nz_q {
+                            continue;
+                        }
+                        let mut nz_r = false;
+                        for (j, h) in spot.hands[r].iter().enumerate() {
+                            let v = if h.mask & cm != 0 { 0.0 } else { reach[r][j] };
+                            br[j] = v;
+                            nz_r |= v > 0.0;
+                        }
+                        if !nz_r {
+                            continue;
+                        }
+                        let mut rr = reach;
+                        rr[q] = &bq;
+                        rr[r] = &br;
+                        c_br.fill(0.0);
+                        c_ev.fill(0.0);
+                        self.eval_both_into(child, p, rr, dealt.push(rep), &mut c_br, &mut c_ev);
+                        Self::accumulate_orbit(spot, p, &orbits, slot, &c_br, br_out);
+                        Self::accumulate_orbit(spot, p, &orbits, slot, &c_ev, ev_out);
+                    }
+                }
+                let inv = 1.0 / divisor;
+                for x in br_out.iter_mut() {
+                    *x *= inv;
+                }
+                for x in ev_out.iter_mut() {
+                    *x *= inv;
+                }
+            }
+            KIND_ACTION => {
+                let na = node.num_children as usize;
+                let actor = node.player as usize;
+                let nh_a = spot.hands[actor].len();
+                let nh = spot.hands[p].len();
+                let mut sigma = Buf::for_overwrite(na * nh_a);
+                self.average_strategy_into(node_idx, node, &mut sigma);
+                let mut c_br = Buf::for_overwrite(nh);
+                let mut c_ev = Buf::for_overwrite(nh);
+                if actor == p {
+                    let free = !self.locks.contains_key(&node_idx);
+                    for a in 0..na {
+                        c_br.fill(0.0);
+                        c_ev.fill(0.0);
+                        self.eval_both_into(
+                            spot.tree.child(node, a),
+                            p,
+                            reach,
+                            dealt,
+                            &mut c_br,
+                            &mut c_ev,
+                        );
+                        let sig = &sigma[a * nh..(a + 1) * nh];
+                        if free {
+                            if a == 0 {
+                                br_out.copy_from_slice(&c_br);
+                            } else {
+                                for i in 0..nh {
+                                    br_out[i] = br_out[i].max(c_br[i]);
+                                }
+                            }
+                            for i in 0..nh {
+                                ev_out[i] += sig[i] * c_ev[i];
+                            }
+                        } else {
+                            for i in 0..nh {
+                                let s = sig[i];
+                                br_out[i] += s * c_br[i];
+                                ev_out[i] += s * c_ev[i];
+                            }
+                        }
+                    }
+                } else {
+                    let mut rbuf = Buf::for_overwrite(nh_a);
+                    let ra = reach[actor];
+                    for a in 0..na {
+                        let sig = &sigma[a * nh_a..(a + 1) * nh_a];
+                        let mut nz = false;
+                        for j in 0..nh_a {
+                            let v = ra[j] * sig[j];
+                            rbuf[j] = v;
+                            nz |= v > 0.0;
+                        }
+                        if !nz {
+                            continue;
+                        }
+                        let mut r = reach;
+                        r[actor] = &rbuf;
+                        c_br.fill(0.0);
+                        c_ev.fill(0.0);
+                        self.eval_both_into(
+                            spot.tree.child(node, a),
+                            p,
+                            r,
+                            dealt,
+                            &mut c_br,
+                            &mut c_ev,
+                        );
+                        for i in 0..nh {
+                            br_out[i] += c_br[i];
+                            ev_out[i] += c_ev[i];
                         }
                     }
                 }
@@ -1030,6 +1691,10 @@ impl MwSolver {
         let mut evs = [0f64; NP];
         let mut gaps = [0f64; NP];
         for p in 0..NP {
+            let nh = self.spot.hands[p].len();
+            let mut br_v = Buf::zeroed(nh);
+            let mut ev_v = Buf::zeroed(nh);
+            self.eval_both_into(0, p, reach, Dealt::default(), &mut br_v, &mut ev_v);
             let dot = |v: &[f32]| {
                 w[p].iter()
                     .zip(v)
@@ -1037,8 +1702,8 @@ impl MwSolver {
                     .sum::<f64>()
                     / denom
             };
-            let br = dot(&self.node_values(0, p, reach, Dealt::default(), true));
-            let ev = dot(&self.node_values(0, p, reach, Dealt::default(), false));
+            let br = dot(&br_v);
+            let ev = dot(&ev_v);
             evs[p] = ev;
             gaps[p] = (br - ev).max(0.0);
         }
@@ -1218,6 +1883,14 @@ impl MwSolver {
             _ => {}
         }
     }
+}
+
+struct ChanceOrbits {
+    reps: [u8; 52],
+    n_reps: usize,
+    orbit_len: [u8; 52],
+    orbit_cards: [[u8; 4]; 52],
+    orbit_perms: [[u8; 4]; 52],
 }
 
 #[inline]

@@ -76,6 +76,9 @@ pub struct MwSpot {
     pub hand_perm: [Vec<Vec<u16>>; NP],
     /// Tournament payoff tables when the spot pays ICM.
     pub icm: Option<super::icm::MwIcm>,
+    /// Per-node bitmask of players who have at least one action node in the
+    /// subtree rooted at that node (bit `p` set iff player `p` acts below).
+    pub(crate) subtree_actors: Vec<u8>,
 }
 
 impl MwSpot {
@@ -175,6 +178,7 @@ impl MwSpot {
         };
         let river = build_river_table(&board, board_mask, &hands);
         let (suit_perms, hand_perm) = suit_symmetries(&board, &hands, &combo_hand);
+        let subtree_actors = compute_subtree_actors(&tree);
         Ok(MwSpot {
             config,
             board,
@@ -189,6 +193,7 @@ impl MwSpot {
             suit_perms,
             hand_perm,
             icm,
+            subtree_actors,
         })
     }
 
@@ -426,4 +431,38 @@ fn suit_symmetries(
         }
     }
     (perms, tables)
+}
+
+fn compute_subtree_actors(tree: &MwTree) -> Vec<u8> {
+    fn fill(tree: &MwTree, idx: u32, mask: &mut [u8]) -> u8 {
+        let node = &tree.nodes[idx as usize];
+        let m = match node.kind {
+            super::tree::KIND_ACTION => {
+                let mut m = 1u8 << node.player;
+                for a in 0..node.num_children as usize {
+                    m |= fill(tree, tree.child(node, a), mask);
+                }
+                m
+            }
+            super::tree::KIND_CHANCE => {
+                let mut m = 0u8;
+                let base = node.children_start as usize;
+                for c in 0..52 {
+                    let ch = tree.children[base + c];
+                    if ch != crate::tree::SENTINEL {
+                        m |= fill(tree, ch, mask);
+                    }
+                }
+                m
+            }
+            _ => 0,
+        };
+        mask[idx as usize] = m;
+        m
+    }
+    let mut mask = vec![0u8; tree.nodes.len()];
+    if !tree.nodes.is_empty() {
+        fill(tree, 0, &mut mask);
+    }
+    mask
 }

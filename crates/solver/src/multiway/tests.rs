@@ -1792,3 +1792,314 @@ fn single_hand_query_matches_node_values_and_node_view_with_icm_bounties_and_iso
         }
     }
 }
+
+#[test]
+fn sparse_incremental_eval_matches_brute_force_and_single_hand_strict() {
+    use super::eval::{terminal_cfv, terminal_cfv_brute, terminal_cfv_for_hand};
+    use crate::icm::bounty::Bounties;
+    use crate::icm::postflop::PostflopIcm;
+
+    // Asymmetric stacks create side pots so live players exercise both
+    // `need_hi` (opponents above) and `need_lo` (opponents below), while
+    // folded players exercise `p_folded` order terms.
+    let mut c = cfg(
+        "Ks9d4c7h",
+        [
+            "AA,KK,QQ,JJ,TT,AKs,AQs,KQs,QJs,98s,AKo",
+            "KK,QQ,JJ,TT,99,AQs,AJs,KJs,QTs,87s,AQo",
+            "QQ,JJ,TT,99,88,AJs,ATs,KTs,J9s,76s,KQo",
+        ],
+        10.0,
+        [12.0, 25.0, 18.0],
+        "a",
+        "a",
+    );
+    c.tree.icm = Some(PostflopIcm {
+        payouts: vec![50.0, 30.0, 20.0],
+        behind: None,
+        others: vec![22.0],
+        field_groups: Vec::new(),
+        bounties: Some(Bounties {
+            start: 5.0,
+            seats: vec![6.0, 8.0, 5.0],
+            elsewhere: 10.0,
+            paid: 0.5,
+        }),
+    });
+    let spot = MwSpot::new(c).unwrap();
+    let mut terms = Vec::new();
+    let mut budget = 24;
+    collect_terminals(&spot, 0, Dealt::default(), &mut terms, &mut budget);
+    assert!(terms.len() > 10);
+
+    let mut rng = Rng(0x5A17_BEEF);
+    let mut saw_showdown_live = false;
+    let mut saw_showdown_folded = false;
+    let mut saw_fold = false;
+
+    for (ti, (idx, dealt)) in terms.into_iter().enumerate() {
+        let node = &spot.tree.nodes[idx as usize];
+        let mut dm = 0u64;
+        for &card in dealt.as_slice() {
+            dm |= 1u64 << card;
+        }
+        // Vary sparsity across terminals: dense, 50% sparse, ~15% sparse, and single-hand.
+        let keep_prob = match ti % 4 {
+            0 => 1.0f32,
+            1 => 0.5,
+            2 => 0.15,
+            _ => 0.05,
+        };
+        let reach: [Vec<f32>; 3] = std::array::from_fn(|o| {
+            let mut v: Vec<f32> = spot.hands[o]
+                .iter()
+                .map(|h| {
+                    if h.mask & dm != 0 || rng.f() > keep_prob {
+                        0.0
+                    } else {
+                        rng.f()
+                    }
+                })
+                .collect();
+            // Ensure at least one unblocked hand has positive reach when testing sparse cases.
+            if ti % 4 == 3 && v.iter().all(|&x| x == 0.0) {
+                if let Some((j, _)) = spot.hands[o]
+                    .iter()
+                    .enumerate()
+                    .find(|(_, h)| h.mask & dm == 0)
+                {
+                    v[j] = 0.75;
+                }
+            }
+            v
+        });
+        let rr = [&reach[0][..], &reach[1][..], &reach[2][..]];
+        for p in 0..3 {
+            if node.kind == KIND_TERM_SHOWDOWN {
+                if node.live & (1 << p) != 0 {
+                    saw_showdown_live = true;
+                } else {
+                    saw_showdown_folded = true;
+                }
+            } else {
+                saw_fold = true;
+            }
+            let mut got = vec![0f32; spot.hands[p].len()];
+            terminal_cfv(&spot, node, dealt.as_slice(), p, rr, &mut got);
+            let want = terminal_cfv_brute(&spot, node, dealt.as_slice(), p, rr);
+            for (i, h) in spot.hands[p].iter().enumerate() {
+                if h.mask & dm != 0 {
+                    continue;
+                }
+                let tol = 1e-5 * (1.0 + want[i].abs());
+                assert!(
+                    (got[i] as f64 - want[i]).abs() < tol,
+                    "strict brute mismatch node={idx} kind={} live={:b} p={p} hand={i}: got={} want={}",
+                    node.kind,
+                    node.live,
+                    got[i],
+                    want[i]
+                );
+                if i % 7 == 0 {
+                    let single = terminal_cfv_for_hand(&spot, node, dealt.as_slice(), p, i, rr);
+                    assert!(
+                        (got[i] - single).abs() < tol as f32,
+                        "single-hand mismatch node={idx} p={p} hand={i}: vec={} single={}",
+                        got[i],
+                        single
+                    );
+                }
+            }
+        }
+    }
+    assert!(saw_showdown_live && saw_showdown_folded && saw_fold);
+}
+
+#[test]
+fn fused_exploitability_matches_separate_traversals_exact() {
+    use crate::icm::bounty::Bounties;
+    use crate::icm::postflop::PostflopIcm;
+
+    let mut c = cfg(
+        "AhKhQh2h",
+        [
+            "AA,KK,QQ,JJ,AKs,QJs,98s",
+            "KK,QQ,JJ,TT,AQs,KJs,87s",
+            "QQ,JJ,TT,99,AJs,QTs,76s",
+        ],
+        10.0,
+        [20.0, 25.0, 15.0],
+        "50,a",
+        "a",
+    );
+    c.tree.icm = Some(PostflopIcm {
+        payouts: vec![50.0, 30.0, 20.0],
+        behind: None,
+        others: vec![20.0],
+        field_groups: Vec::new(),
+        bounties: Some(Bounties {
+            start: 5.0,
+            seats: vec![5.0, 7.5, 6.0],
+            elsewhere: 10.0,
+            paid: 0.5,
+        }),
+    });
+    let spot = Arc::new(MwSpot::new(c).unwrap());
+    assert!(spot.suit_perms.len() > 1);
+
+    for storage in [Storage::F32, Storage::Compressed] {
+        let mut s = MwSolver::new(Arc::clone(&spot), storage);
+        for _ in 0..4 {
+            s.iterate();
+        }
+        // Also test with a root lock so both free and locked branches of eval_both_into run.
+        let n0 = &spot.tree.nodes[0];
+        let na = n0.num_children as usize;
+        let nh = spot.hands[n0.player as usize].len();
+        let mut lock = vec![0f32; na * nh];
+        for i in 0..nh {
+            lock[i] = 0.6;
+            lock[nh + i] = 0.4;
+        }
+        s.locks.insert(0, lock);
+
+        let (evs, gaps) = s.exploitability();
+        let w = &spot.weights;
+        let reach = [&w[0][..], &w[1][..], &w[2][..]];
+        let denom = spot.root_triple_mass();
+        for p in 0..3 {
+            let dot = |v: &[f32]| {
+                w[p].iter()
+                    .zip(v)
+                    .map(|(&a, &b)| a as f64 * b as f64)
+                    .sum::<f64>()
+                    / denom
+            };
+            let br = dot(&s.node_values(0, p, reach, Dealt::default(), true));
+            let ev = dot(&s.node_values(0, p, reach, Dealt::default(), false));
+            let gap = (br - ev).max(0.0);
+            assert!(
+                (ev - evs[p]).abs() < 1e-6,
+                "{storage:?} p={p} ev mismatch: fused={} sep={ev}",
+                evs[p]
+            );
+            assert!(
+                (gap - gaps[p]).abs() < 1e-6,
+                "{storage:?} p={p} gap mismatch: fused={} sep={gap}",
+                gaps[p]
+            );
+        }
+    }
+}
+
+#[test]
+fn zero_reach_cfr_skip_matches_full_traversal() {
+    use crate::icm::bounty::Bounties;
+    use crate::icm::postflop::PostflopIcm;
+
+    let mut c = cfg(
+        "Ks9d4c7h",
+        ["AA,KK,QQ,AKs,QJs", "JJ,TT,99,AQs,KJs", "88,77,AJs,QTs,98s"],
+        10.0,
+        [20.0, 25.0, 15.0],
+        "50,a",
+        "a",
+    );
+    c.tree.icm = Some(PostflopIcm {
+        payouts: vec![50.0, 30.0, 20.0],
+        behind: None,
+        others: vec![20.0],
+        field_groups: Vec::new(),
+        bounties: Some(Bounties {
+            start: 5.0,
+            seats: vec![5.0, 7.5, 6.0],
+            elsewhere: 10.0,
+            paid: 0.5,
+        }),
+    });
+    let spot = Arc::new(MwSpot::new(c).unwrap());
+    let n0 = &spot.tree.nodes[0];
+    let na0 = n0.num_children as usize;
+    let nh0 = spot.hands[n0.player as usize].len();
+    assert!(na0 >= 3);
+
+    // Lock root player 0 to put exact 0.0 on action 1 and action 2 in `s_zero`
+    // (forcing `cfr_zero_opp` and `subtree_actors` skip for players 1 and 2),
+    // and compare against `s_eps` where action 1 & 2 get 1e-20 (forcing full
+    // `cfr` traversal with negligible ~1e-18 CFVs).
+    let mut lock_zero = vec![0f32; na0 * nh0];
+    let mut lock_eps = vec![0f32; na0 * nh0];
+    let eps = 1e-20f32;
+    for i in 0..nh0 {
+        lock_zero[i] = 1.0;
+        lock_eps[i] = 1.0 - 2.0 * eps;
+        lock_eps[nh0 + i] = eps;
+        lock_eps[2 * nh0 + i] = eps;
+    }
+
+    for (storage, algo) in [
+        (Storage::F32, Algorithm::Dcfr),
+        (Storage::F32, Algorithm::PcfrPlus),
+        (Storage::Compressed, Algorithm::Dcfr),
+        (Storage::Compressed, Algorithm::PcfrPlus),
+    ] {
+        let mut s_zero = MwSolver::new(Arc::clone(&spot), storage);
+        let mut s_eps = MwSolver::new(Arc::clone(&spot), storage);
+        s_zero.algo = algo;
+        s_eps.algo = algo;
+        // Warm up 3 iterations unlocked so every subtree has O(1) regrets
+        // before locking player 0 to 0.0 vs 1e-20 (avoiding scale-invariant
+        // regret-matching flips at exact zero regret).
+        for _ in 0..3 {
+            s_zero.iterate();
+            s_eps.iterate();
+        }
+        s_zero.locks.insert(0, lock_zero.clone());
+        s_eps.locks.insert(0, lock_eps.clone());
+
+        for _ in 0..5 {
+            s_zero.iterate();
+            s_eps.iterate();
+        }
+        let (ev_z, gap_z) = s_zero.exploitability();
+        let (ev_e, gap_e) = s_eps.exploitability();
+        for p in 0..3 {
+            assert!(
+                (ev_z[p] - ev_e[p]).abs() < 1e-5,
+                "{storage:?} {algo:?} p={p} EV mismatch: {} vs {}",
+                ev_z[p],
+                ev_e[p]
+            );
+            assert!(
+                (gap_z[p] - gap_e[p]).abs() < 1e-5,
+                "{storage:?} {algo:?} p={p} gap mismatch: {} vs {}",
+                gap_z[p],
+                gap_e[p]
+            );
+        }
+        // Check that action nodes inside the zero-reach subtrees still received
+        // identical strategy-sum updates and regret discounts!
+        // (For Compressed i16, skip nodes whose regret block had scale == 0.0,
+        // where a 1e-20 perturbation in `s_eps` rescales the entire i16 block.)
+        for (ni, node) in spot.tree.nodes.iter().enumerate() {
+            if node.kind == KIND_ACTION && ni != 0 {
+                if storage == Storage::Compressed {
+                    let act = node.player as usize;
+                    if let crate::store::Store::I16 { scale, .. } = &s_zero.regrets[act] {
+                        if unsafe { scale.read_at(ni) } == 0.0 {
+                            continue;
+                        }
+                    }
+                }
+                let sz = s_zero.average_strategy(ni as u32);
+                let se = s_eps.average_strategy(ni as u32);
+                for (a, b) in sz.iter().zip(&se) {
+                    assert!(
+                        (a - b).abs() < 1e-5,
+                        "{storage:?} {algo:?} node {ni} strat mismatch: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+}
