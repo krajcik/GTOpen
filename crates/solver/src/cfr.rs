@@ -10,7 +10,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    game::{fold_cfv, showdown_cfv, Dealt, Spot},
+    game::{
+        fold_and_showdown_cfv_spot, fold_cfv_add_spot, fold_cfv_spot, showdown_cfv,
+        showdown_cfv_add, Dealt, Spot,
+    },
     scratch::Buf,
     store::{Storage, Store},
     tree::{Node, KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, SENTINEL},
@@ -502,11 +505,6 @@ impl Solver {
         &self.spot.tree.nodes[idx as usize]
     }
 
-    #[inline]
-    fn child_of(&self, node: &Node, i: usize) -> u32 {
-        self.spot.tree.children[node.children_start as usize + i]
-    }
-
     /// The lock in force at a node. `free` = the free villain's view under
     /// "trust the read": profile locks (the read) do not bind him; manual
     /// point locks still do.
@@ -635,14 +633,24 @@ impl Solver {
                     Store::F32(b) => unsafe { b.slice(off, n) },
                     _ => unreachable!(),
                 };
+                let dp = disc.pos;
+                let dn = disc.neg;
+                let ds = disc.strat;
+                let out_s = &out[..nh];
+                let rp_s = &reach_p[..nh];
                 for a in 0..na {
                     let base = a * nh;
+                    let r_row = &mut regrets[base..base + nh];
+                    let v_row = &vals[base..base + nh];
                     for i in 0..nh {
-                        let r = regrets[base + i];
-                        let d = if r > 0.0 { disc.pos } else { disc.neg };
-                        regrets[base + i] = r * d + (vals[base + i] - out[i]);
-                        strat[base + i] =
-                            strat[base + i] * disc.strat + reach_p[i] * sigma[base + i];
+                        let r = r_row[i];
+                        let d = if r > 0.0 { dp } else { dn };
+                        r_row[i] = r * d + (v_row[i] - out_s[i]);
+                    }
+                    let st_row = &mut strat[base..base + nh];
+                    let sig_row = &sigma[base..base + nh];
+                    for i in 0..nh {
+                        st_row[i] = st_row[i] * ds + rp_s[i] * sig_row[i];
                     }
                 }
                 if let Some(preds) = preds {
@@ -652,8 +660,10 @@ impl Solver {
                     };
                     for a in 0..na {
                         let base = a * nh;
+                        let p_row = &mut pr[base..base + nh];
+                        let v_row = &vals[base..base + nh];
                         for i in 0..nh {
-                            pr[base + i] = vals[base + i] - out[i];
+                            p_row[i] = v_row[i] - out_s[i];
                         }
                     }
                 }
@@ -675,18 +685,28 @@ impl Solver {
                 let mut sbuf = Buf::for_overwrite(n);
                 let mut rmax = 0f32;
                 let mut smax = 0f32;
+                let dp = disc.pos;
+                let dn = disc.neg;
+                let out_s = &out[..nh];
+                let rp_s = &reach_p[..nh];
                 for a in 0..na {
                     let base = a * nh;
+                    let rq_row = &rq[base..base + nh];
+                    let rb_row = &mut rbuf[base..base + nh];
+                    let v_row = &vals[base..base + nh];
                     for i in 0..nh {
-                        let qv = rq[base + i];
-                        let d = if qv > 0 { disc.pos } else { disc.neg };
-                        let nr = qv as f32 * kr * d + (vals[base + i] - out[i]);
-                        rbuf[base + i] = nr;
+                        let qv = rq_row[i];
+                        let d = if qv > 0 { dp } else { dn };
+                        let nr = qv as f32 * kr * d + (v_row[i] - out_s[i]);
+                        rb_row[i] = nr;
                         rmax = rmax.max(nr.abs());
                     }
+                    let sq_row = &sq[base..base + nh];
+                    let sb_row = &mut sbuf[base..base + nh];
+                    let sig_row = &sigma[base..base + nh];
                     for i in 0..nh {
-                        let s = sq[base + i] as f32 * kss + reach_p[i] * sigma[base + i];
-                        sbuf[base + i] = s;
+                        let s = sq_row[i] as f32 * kss + rp_s[i] * sig_row[i];
+                        sb_row[i] = s;
                         smax = smax.max(s);
                     }
                 }
@@ -731,6 +751,217 @@ impl Solver {
         }
     }
 
+    /// Zero-opponent-reach regret/strategy update at an action node owned by `p`.
+    /// Instantaneous regrets are identically zero, so regrets only discount and
+    /// strategy sums still accumulate `reach_p * sigma`.
+    #[allow(clippy::too_many_arguments)]
+    fn update_node_zero(
+        &self,
+        node_idx: u32,
+        node: &Node,
+        p: usize,
+        sigma: &[f32],
+        reach_p: &[f32],
+        disc: &Discounts,
+        free: bool,
+    ) {
+        let nh = self.spot.hands[p].len();
+        let na = node.num_children as usize;
+        let n = na * nh;
+        let off = node.data_offset;
+        let (regret_store, strat_store, preds) = self.arenas(p, free);
+        let preds = if self.algo == Algorithm::PcfrPlus {
+            preds
+        } else {
+            None
+        };
+        match self.storage {
+            Storage::F32 => {
+                let regrets = match regret_store {
+                    Store::F32(b) => unsafe { b.slice(off, n) },
+                    _ => unreachable!(),
+                };
+                let strat = match strat_store {
+                    Store::F32(b) => unsafe { b.slice(off, n) },
+                    _ => unreachable!(),
+                };
+                let dp = disc.pos;
+                let dn = disc.neg;
+                let ds = disc.strat;
+                let rp_s = &reach_p[..nh];
+                for r in regrets.iter_mut() {
+                    let v = *r;
+                    *r = v * if v > 0.0 { dp } else { dn };
+                }
+                for a in 0..na {
+                    let base = a * nh;
+                    let st_row = &mut strat[base..base + nh];
+                    let sig_row = &sigma[base..base + nh];
+                    for i in 0..nh {
+                        st_row[i] = st_row[i] * ds + rp_s[i] * sig_row[i];
+                    }
+                }
+                if let Some(preds) = preds {
+                    let pr = match preds {
+                        Store::F32(b) => unsafe { b.slice(off, n) },
+                        _ => unreachable!(),
+                    };
+                    pr.fill(0.0);
+                }
+            }
+            Storage::Compressed => {
+                let (rq, rscale) = match regret_store {
+                    Store::I16 { q, scale } => (unsafe { q.slice(off, n) }, scale),
+                    _ => unreachable!(),
+                };
+                let (sq, sscale) = match strat_store {
+                    Store::U16 { q, scale } => (unsafe { q.slice(off, n) }, scale),
+                    _ => unreachable!(),
+                };
+                let kr = unsafe { rscale.read_at(node_idx as usize) } / 32767.0;
+                let kss = unsafe { sscale.read_at(node_idx as usize) } / 65535.0 * disc.strat;
+                let mut rbuf = Buf::for_overwrite(n);
+                let mut sbuf = Buf::for_overwrite(n);
+                let mut rmax = 0f32;
+                let mut smax = 0f32;
+                for a in 0..na {
+                    let base = a * nh;
+                    for i in 0..nh {
+                        let qv = rq[base + i];
+                        let d = if qv > 0 { disc.pos } else { disc.neg };
+                        let nr = qv as f32 * kr * d;
+                        rbuf[base + i] = nr;
+                        rmax = rmax.max(nr.abs());
+                    }
+                    for i in 0..nh {
+                        let s = sq[base + i] as f32 * kss + reach_p[i] * sigma[base + i];
+                        sbuf[base + i] = s;
+                        smax = smax.max(s);
+                    }
+                }
+                unsafe {
+                    let seed = ((self.iteration as u64) << 32) | node_idx as u64;
+                    rscale.write_at(
+                        node_idx as usize,
+                        crate::store::quantize_i16_unbiased(&rbuf, rmax, rq, seed),
+                    );
+                    sscale.write_at(
+                        node_idx as usize,
+                        crate::store::quantize_u16_unbiased(
+                            &sbuf,
+                            smax,
+                            sq,
+                            seed ^ 0xD1B54A32D192ED03,
+                        ),
+                    );
+                }
+                if let Some(preds) = preds {
+                    let (pq, pscale) = match preds {
+                        Store::I16 { q, scale } => (unsafe { q.slice(off, n) }, scale),
+                        _ => unreachable!(),
+                    };
+                    pq.fill(0);
+                    unsafe {
+                        pscale.write_at(node_idx as usize, 0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zero-opponent-reach traversal: visits only subtrees containing at least
+    /// one action node of `p`, applying exact regret discounts and strategy-sum
+    /// updates without computing opponent strategies, terminals, or CFVs.
+    #[allow(clippy::too_many_arguments)]
+    fn cfr_zero_opp(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_p: &[f32],
+        dealt: Dealt,
+        disc: &Discounts,
+        free: bool,
+    ) {
+        let spot = &*self.spot;
+        let p_bit = 1u8 << p;
+        if spot.subtree_actors[node_idx as usize] & p_bit == 0 {
+            return;
+        }
+        #[cfg(test)]
+        self.traversal_visits.fetch_add(1, Ordering::Relaxed);
+        let node = self.node(node_idx);
+        match node.kind {
+            KIND_ACTION => {
+                let na = node.num_children as usize;
+                let cs = node.children_start as usize;
+                if node.player as usize == p {
+                    let nh = spot.hands[p].len();
+                    let locked = self.lock_view(node_idx, free).is_some();
+                    let mut sigma = Buf::for_overwrite(na * nh);
+                    self.current_strategy(node_idx, node, &mut sigma, free);
+                    let mut reach_buf = Buf::for_overwrite(nh);
+                    for a in 0..na {
+                        let child = spot.tree.children[cs + a];
+                        if spot.subtree_actors[child as usize] & p_bit == 0 {
+                            continue;
+                        }
+                        let sig = &sigma[a * nh..(a + 1) * nh];
+                        for i in 0..nh {
+                            reach_buf[i] = reach_p[i] * sig[i];
+                        }
+                        self.cfr_zero_opp(child, p, &reach_buf, dealt, disc, free);
+                    }
+                    if !locked {
+                        self.update_node_zero(node_idx, node, p, &sigma, reach_p, disc, free);
+                    }
+                } else {
+                    for a in 0..na {
+                        let child = spot.tree.children[cs + a];
+                        if spot.subtree_actors[child as usize] & p_bit != 0 {
+                            self.cfr_zero_opp(child, p, reach_p, dealt, disc, free);
+                        }
+                    }
+                }
+            }
+            KIND_CHANCE => {
+                let orbits = self.build_chance_orbits(node, dealt);
+                let nh = spot.hands[p].len();
+                let cs = node.children_start as usize;
+                let nreps = orbits.nreps;
+                let should_par = nreps >= 2
+                    && rayon::current_thread_index().is_none()
+                    && spot.subtree_nodes[node_idx as usize] >= 512;
+                let run_rep = |rep: u8, rp: &mut [f32]| {
+                    let child = spot.tree.children[cs + rep as usize];
+                    if spot.subtree_actors[child as usize] & p_bit == 0 {
+                        return;
+                    }
+                    rp.copy_from_slice(reach_p);
+                    for &i in &spot.card_hands[p][rep as usize] {
+                        rp[i as usize] = 0.0;
+                    }
+                    self.cfr_zero_opp(child, p, rp, dealt.push(rep), disc, free);
+                };
+                if should_par {
+                    let nthreads = rayon::current_num_threads().max(1);
+                    let chunk = nreps.div_ceil(nthreads * 2).max(1);
+                    orbits.reps[..nreps].par_chunks(chunk).for_each(|reps| {
+                        let mut rp = Buf::for_overwrite(nh);
+                        for &rep in reps {
+                            run_rep(rep, &mut rp);
+                        }
+                    });
+                } else {
+                    let mut rp = Buf::for_overwrite(nh);
+                    for &rep in &orbits.reps[..nreps] {
+                        run_rep(rep, &mut rp);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Vector-form CFR traversal for traverser `p`.
     /// `out` must be zeroed on entry; receives counterfactual values for p's hands.
     #[allow(clippy::too_many_arguments)]
@@ -747,30 +978,26 @@ impl Solver {
     ) {
         #[cfg(test)]
         self.traversal_visits.fetch_add(1, Ordering::Relaxed);
-        // Zero opponent reach makes counterfactual values zero, but NOT the
-        // traverser's own realization-weighted average-strategy update.
-        // Visiting these branches also applies their regret discounts. Skipping
-        // them leaves stale averages and can prevent deep all-in convergence.
         let node = self.node(node_idx);
-        // Leaves and action-free all-in runouts have no learning state.
-        if matches!(node.kind, KIND_TERM_FOLD | KIND_TERM_SHOWDOWN | KIND_CHANCE)
-            && reach_o.iter().all(|&r| r <= 0.0)
-            && (node.kind != KIND_CHANCE || self.action_free_runout(node))
-        {
-            return;
-        }
         let spot = &*self.spot;
+        let p_bit = 1u8 << p;
+        // Leaves and subtrees without traverser actions have no learning state
+        // when opponent reach is zero.
+        if matches!(node.kind, KIND_TERM_FOLD | KIND_TERM_SHOWDOWN | KIND_CHANCE)
+            && !reach_o.iter().any(|&r| r > 0.0)
+        {
+            if spot.subtree_actors[node_idx as usize] & p_bit == 0 {
+                return;
+            }
+            if self.fits.is_empty() {
+                self.cfr_zero_opp(node_idx, p, reach_p, dealt, disc, free);
+                return;
+            }
+        }
         match node.kind {
             KIND_TERM_FOLD => {
                 let amount = spot.fold_payoff(node_idx, node, p);
-                fold_cfv(
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    amount,
-                    out,
-                );
+                fold_cfv_spot(spot, p, reach_o, amount, out);
             }
             KIND_TERM_SHOWDOWN => {
                 let eval = spot.river.get(&dealt);
@@ -790,6 +1017,7 @@ impl Solver {
             }
             KIND_CHANCE => {
                 self.chance_node(
+                    node_idx,
                     node,
                     p,
                     reach_p,
@@ -801,28 +1029,78 @@ impl Solver {
             }
             KIND_ACTION => {
                 let na = node.num_children as usize;
+                let cs = node.children_start as usize;
                 if node.player as usize == p {
                     let nh = spot.hands[p].len();
                     let locked = self.lock_view(node_idx, free).is_some();
                     let mut sigma = Buf::for_overwrite(na * nh);
                     self.current_strategy(node_idx, node, &mut sigma, free);
                     let mut vals = Buf::zeroed(na * nh);
-                    let mut reach_buf = Buf::for_overwrite(nh);
-                    for a in 0..na {
-                        let sig = &sigma[a * nh..(a + 1) * nh];
-                        for i in 0..nh {
-                            reach_buf[i] = reach_p[i] * sig[i];
+                    let mut reach_buf: Option<Buf> = None;
+                    let mut a_start = 0usize;
+                    if na >= 2 {
+                        let c0 = spot.tree.children[cs];
+                        let c1 = spot.tree.children[cs + 1];
+                        let n0 = self.node(c0);
+                        let n1 = self.node(c1);
+                        if n0.kind == KIND_TERM_FOLD && n1.kind == KIND_TERM_SHOWDOWN {
+                            #[cfg(test)]
+                            self.traversal_visits.fetch_add(2, Ordering::Relaxed);
+                            let fold_amt = spot.fold_payoff(c0, n0, p);
+                            let (t_win, t_lose, t_tie) = spot.showdown_payoffs(c1, n1, p);
+                            let (v0, rest) = vals.split_at_mut(nh);
+                            fold_and_showdown_cfv_spot(
+                                spot,
+                                spot.river.get(&dealt),
+                                p,
+                                reach_o,
+                                fold_amt,
+                                t_win,
+                                t_lose,
+                                t_tie,
+                                v0,
+                                &mut rest[..nh],
+                            );
+                            a_start = 2;
                         }
-                        self.cfr(
-                            self.child_of(node, a),
-                            p,
-                            &reach_buf,
-                            reach_o,
-                            dealt,
-                            disc,
-                            free,
-                            &mut vals[a * nh..(a + 1) * nh],
-                        );
+                    }
+                    for a in a_start..na {
+                        let child = spot.tree.children[cs + a];
+                        let cn = self.node(child);
+                        let v_dst = &mut vals[a * nh..(a + 1) * nh];
+                        match cn.kind {
+                            KIND_TERM_FOLD => {
+                                #[cfg(test)]
+                                self.traversal_visits.fetch_add(1, Ordering::Relaxed);
+                                let amount = spot.fold_payoff(child, cn, p);
+                                fold_cfv_spot(spot, p, reach_o, amount, v_dst);
+                            }
+                            KIND_TERM_SHOWDOWN => {
+                                #[cfg(test)]
+                                self.traversal_visits.fetch_add(1, Ordering::Relaxed);
+                                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(child, cn, p);
+                                showdown_cfv(
+                                    spot.river.get(&dealt),
+                                    p,
+                                    &spot.hands[p],
+                                    &spot.hands[1 - p],
+                                    reach_o,
+                                    &spot.same_combo[p],
+                                    t_win,
+                                    t_lose,
+                                    t_tie,
+                                    v_dst,
+                                );
+                            }
+                            _ => {
+                                let rb = reach_buf.get_or_insert_with(|| Buf::for_overwrite(nh));
+                                let sig = &sigma[a * nh..(a + 1) * nh];
+                                for i in 0..nh {
+                                    rb[i] = reach_p[i] * sig[i];
+                                }
+                                self.cfr(child, p, rb, reach_o, dealt, disc, free, v_dst);
+                            }
+                        }
                     }
                     if !self.fits.is_empty() {
                         if let Some(fit) = self.fits.get(&node_idx) {
@@ -841,6 +1119,17 @@ impl Solver {
                             node_idx, node, p, &sigma, &vals, out, reach_p, disc, free,
                         );
                     }
+                } else if na == 1 && self.lock_view(node_idx, free).is_none() {
+                    self.cfr(
+                        spot.tree.children[cs],
+                        p,
+                        reach_p,
+                        reach_o,
+                        dealt,
+                        disc,
+                        free,
+                        out,
+                    );
                 } else {
                     let o = 1 - p;
                     let nh_o = spot.hands[o].len();
@@ -848,25 +1137,57 @@ impl Solver {
                     self.current_strategy(node_idx, node, &mut sigma, free);
                     let nh = spot.hands[p].len();
                     let mut reach_buf = Buf::for_overwrite(nh_o);
-                    let mut child_out = Buf::for_overwrite(nh);
+                    let mut child_out: Option<Buf> = None;
+                    let no_fits = self.fits.is_empty();
                     for a in 0..na {
                         let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                        let mut sum_ro = 0f32;
                         for j in 0..nh_o {
-                            reach_buf[j] = reach_o[j] * sig[j];
+                            let v = reach_o[j] * sig[j];
+                            reach_buf[j] = v;
+                            sum_ro += v;
                         }
-                        child_out.fill(0.0);
-                        self.cfr(
-                            self.child_of(node, a),
-                            p,
-                            reach_p,
-                            &reach_buf,
-                            dealt,
-                            disc,
-                            free,
-                            &mut child_out,
-                        );
-                        for i in 0..nh {
-                            out[i] += child_out[i];
+                        let child = spot.tree.children[cs + a];
+                        if sum_ro <= 0.0 {
+                            if spot.subtree_actors[child as usize] & p_bit == 0 {
+                                continue;
+                            }
+                            if no_fits {
+                                self.cfr_zero_opp(child, p, reach_p, dealt, disc, free);
+                                continue;
+                            }
+                        }
+                        let cn = self.node(child);
+                        match cn.kind {
+                            KIND_TERM_FOLD => {
+                                #[cfg(test)]
+                                self.traversal_visits.fetch_add(1, Ordering::Relaxed);
+                                let amount = spot.fold_payoff(child, cn, p);
+                                fold_cfv_add_spot(spot, p, &reach_buf, amount, out);
+                            }
+                            KIND_TERM_SHOWDOWN => {
+                                #[cfg(test)]
+                                self.traversal_visits.fetch_add(1, Ordering::Relaxed);
+                                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(child, cn, p);
+                                showdown_cfv_add(
+                                    spot.river.get(&dealt),
+                                    p,
+                                    &reach_buf,
+                                    &spot.same_combo[p],
+                                    t_win,
+                                    t_lose,
+                                    t_tie,
+                                    out,
+                                );
+                            }
+                            _ => {
+                                let co = child_out.get_or_insert_with(|| Buf::for_overwrite(nh));
+                                co.fill(0.0);
+                                self.cfr(child, p, reach_p, &reach_buf, dealt, disc, free, co);
+                                for i in 0..nh {
+                                    out[i] += co[i];
+                                }
+                            }
                         }
                     }
                 }
@@ -906,11 +1227,107 @@ impl Solver {
         }
     }
 
-    /// Shared chance-node logic for all traversal kinds. `recurse` is called
-    /// per valid card with fresh reach vectors and a zeroed output buffer.
+    /// Build stack-allocated suit-isomorphism orbit table for a chance node.
+    #[inline]
+    fn build_chance_orbits(&self, node: &Node, dealt: Dealt) -> ChanceOrbits {
+        let spot = &*self.spot;
+        let cs = node.children_start as usize;
+        let mut cards = [0u8; 52];
+        let mut ncards = 0usize;
+        for c in 0..52u8 {
+            if spot.tree.children[cs + c as usize] != SENTINEL && !dealt.contains(c) {
+                cards[ncards] = c;
+                ncards += 1;
+            }
+        }
+        let mut reps = [0u8; 52];
+        let mut nreps = 0usize;
+        let mut rep_of = [255u8; 52];
+        let mut perm_of = [0u8; 52];
+        let mut has_mirrors = false;
+        if self.use_isomorphism && spot.suit_perms.len() > 1 {
+            let mut valid_buf = [0usize; 24];
+            let nvalid = spot.perms_fixing_into(&dealt, &mut valid_buf);
+            let valid = &valid_buf[..nvalid];
+            if nvalid > 1 {
+                for &c in &cards[..ncards] {
+                    let mut rep = c;
+                    let mut k_rep = 0u8;
+                    for &k in valid {
+                        let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
+                        if pc < rep {
+                            rep = pc;
+                            k_rep = k as u8;
+                        }
+                    }
+                    rep_of[c as usize] = rep;
+                    perm_of[c as usize] = k_rep;
+                    if rep == c {
+                        reps[nreps] = c;
+                        nreps += 1;
+                    } else {
+                        has_mirrors = true;
+                    }
+                }
+            } else {
+                for &c in &cards[..ncards] {
+                    rep_of[c as usize] = c;
+                    reps[nreps] = c;
+                    nreps += 1;
+                }
+            }
+        } else {
+            for &c in &cards[..ncards] {
+                rep_of[c as usize] = c;
+                reps[nreps] = c;
+                nreps += 1;
+            }
+        }
+        ChanceOrbits {
+            cards,
+            ncards,
+            reps,
+            nreps,
+            rep_of,
+            perm_of,
+            has_mirrors,
+        }
+    }
+
+    /// Reduce per-rep outputs into `out` in exact ascending card order `0..52`,
+    /// guaranteeing bit-exact thread-count independence.
+    #[inline]
+    fn reduce_cards_ordered(
+        spot: &Spot,
+        p: usize,
+        orbits: &ChanceOrbits,
+        by_card: &[Option<&[f32]>; 52],
+        out: &mut [f32],
+    ) {
+        let nh = spot.hands[p].len();
+        for &c in &orbits.cards[..orbits.ncards] {
+            let rep = orbits.rep_of[c as usize];
+            let Some(child_out) = by_card[rep as usize] else {
+                continue;
+            };
+            if c == rep {
+                for i in 0..nh {
+                    out[i] += child_out[i];
+                }
+            } else {
+                let tbl = &spot.hand_perm[p][orbits.perm_of[c as usize] as usize];
+                for i in 0..nh {
+                    out[i] += child_out[tbl[i] as usize];
+                }
+            }
+        }
+    }
+
+    /// Shared chance-node logic for traversals that propagate both `reach_p` and `reach_o`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn chance_node<F>(
         &self,
+        node_idx: u32,
         node: &Node,
         p: usize,
         reach_p: &[f32],
@@ -924,120 +1341,432 @@ impl Solver {
         let spot = &*self.spot;
         let nh = spot.hands[p].len();
         let nh_o = spot.hands[1 - p].len();
-        let divisor = (46 - node.street as i32) as f32; // turn: 45, river: 44
+        let divisor = (46 - node.street as i32) as f32;
+        let cs = node.children_start as usize;
 
-        let mut cards_arr = [0u8; 52];
-        let mut ncards = 0usize;
-        for c in 0..52u8 {
-            if spot.tree.children[node.children_start as usize + c as usize] != SENTINEL
-                && !dealt.contains(c)
-            {
-                cards_arr[ncards] = c;
-                ncards += 1;
-            }
+        let orbits = self.build_chance_orbits(node, dealt);
+        let nreps = orbits.nreps;
+        if nreps == 0 {
+            return;
         }
-        let cards = &cards_arr[..ncards];
 
-        // Suit isomorphism: group cards into orbits under the suit symmetries
-        // that fix the board and dealt cards; traverse one representative per
-        // orbit and synthesize the others via hand-index permutation
-        // (cfv_c[h] == cfv_rep[sigma(h)] exactly, because orbit branches share
-        // their strategy by construction).
-        let mut rep_of = [255u8; 52];
-        let mut perm_of = [0usize; 52];
-        if self.use_isomorphism && spot.suit_perms.len() > 1 {
-            let valid = spot.perms_fixing(&dealt);
-            for &c in cards {
-                let mut rep = c;
-                let mut k_rep = 0usize;
-                for &k in &valid {
-                    let pc = crate::cards::permute_card(c, &spot.suit_perms[k]);
-                    if pc < rep {
-                        rep = pc;
-                        k_rep = k;
-                    }
-                }
-                rep_of[c as usize] = rep;
-                perm_of[c as usize] = k_rep;
-            }
-        } else {
-            for &c in cards {
-                rep_of[c as usize] = c;
-            }
-        }
-        let mut reps_arr = [0u8; 52];
-        let mut nreps = 0usize;
-        for &c in cards {
-            if rep_of[c as usize] == c {
-                reps_arr[nreps] = c;
-                nreps += 1;
-            }
-        }
-        let reps = &reps_arr[..nreps];
+        let first_child = spot.tree.children[cs + orbits.reps[0] as usize];
+        let should_par = self.node(first_child).kind == KIND_ACTION
+            && nreps >= 2
+            && rayon::current_thread_index().is_none()
+            && spot.subtree_nodes[node_idx as usize] >= 512;
 
-        // Parallelize when children start betting rounds (not bare runouts).
-        let parallel = cards
-            .first()
-            .map(|&c| {
-                let child = self.spot.tree.children[node.children_start as usize + c as usize];
-                self.node(child).kind == KIND_ACTION
-            })
-            .unwrap_or(false);
-
-        let run_child = |c: u8| -> (u8, Buf) {
-            let child = self.spot.tree.children[node.children_start as usize + c as usize];
-            let cm = 1u64 << c;
-            let mut rp = Buf::for_overwrite(nh);
-            for (i, h) in spot.hands[p].iter().enumerate() {
-                rp[i] = if h.mask & cm != 0 { 0.0 } else { reach_p[i] };
+        let eval_rep = |rep: u8, rp: &mut [f32], ro: &mut [f32], child_out: &mut [f32]| {
+            let child = spot.tree.children[cs + rep as usize];
+            rp.copy_from_slice(reach_p);
+            for &i in &spot.card_hands[p][rep as usize] {
+                rp[i as usize] = 0.0;
             }
-            // `reach_o` may hold several stacked opponent reach blocks
-            // (the read and free villains under "trust the read").
-            let mut ro = Buf::for_overwrite(reach_o.len());
+            ro.copy_from_slice(reach_o);
             if nh_o > 0 {
-                for (dst, src) in ro.chunks_mut(nh_o).zip(reach_o.chunks(nh_o)) {
-                    for (j, h) in spot.hands[1 - p].iter().enumerate() {
-                        dst[j] = if h.mask & cm != 0 { 0.0 } else { src[j] };
+                let blocked_o = &spot.card_hands[1 - p][rep as usize];
+                if reach_o.len() == nh_o {
+                    for &j in blocked_o {
+                        ro[j as usize] = 0.0;
+                    }
+                } else {
+                    for dst in ro.chunks_mut(nh_o) {
+                        for &j in blocked_o {
+                            dst[j as usize] = 0.0;
+                        }
                     }
                 }
             }
-            let mut child_out = Buf::zeroed(nh);
-            recurse(self, child, &rp, &ro, dealt.push(c), &mut child_out);
-            (c, child_out)
+            child_out.fill(0.0);
+            recurse(self, child, rp, ro, dealt.push(rep), child_out);
+            for &i in &spot.card_hands[p][rep as usize] {
+                child_out[i as usize] = 0.0;
+            }
         };
 
-        let results: Vec<(u8, Buf)> = if parallel {
-            reps.par_iter().map(|&c| run_child(c)).collect()
+        if should_par {
+            let nthreads = rayon::current_num_threads().max(1);
+            let chunk = nreps.div_ceil(nthreads * 2).max(1);
+            let chunks: Vec<Vec<(u8, Buf)>> = orbits.reps[..nreps]
+                .par_chunks(chunk)
+                .map(|reps| {
+                    let mut rp = Buf::for_overwrite(nh);
+                    let mut ro = Buf::for_overwrite(reach_o.len());
+                    let mut local = Vec::with_capacity(reps.len());
+                    for &rep in reps {
+                        let mut child_out = Buf::for_overwrite(nh);
+                        eval_rep(rep, &mut rp, &mut ro, &mut child_out);
+                        local.push((rep, child_out));
+                    }
+                    local
+                })
+                .collect();
+            let mut by_card: [Option<&[f32]>; 52] = [None; 52];
+            for ch in &chunks {
+                for (rep, buf) in ch {
+                    by_card[*rep as usize] = Some(&buf[..]);
+                }
+            }
+            Self::reduce_cards_ordered(spot, p, &orbits, &by_card, out);
+        } else if !orbits.has_mirrors {
+            let mut rp = Buf::for_overwrite(nh);
+            let mut ro = Buf::for_overwrite(reach_o.len());
+            let mut child_out = Buf::for_overwrite(nh);
+            for &rep in &orbits.reps[..nreps] {
+                eval_rep(rep, &mut rp, &mut ro, &mut child_out);
+                for i in 0..nh {
+                    out[i] += child_out[i];
+                }
+            }
         } else {
-            reps.iter().map(|&c| run_child(c)).collect()
-        };
-
-        let mut by_card: [Option<&[f32]>; 52] = [None; 52];
-        for (c, v) in &results {
-            by_card[*c as usize] = Some(&v[..]);
-        }
-        for &c in cards {
-            let rep = rep_of[c as usize];
-            let child_out = by_card[rep as usize].expect("orbit rep traversed");
-            let cm = 1u64 << c;
-            if c == rep {
-                for (i, h) in spot.hands[p].iter().enumerate() {
-                    if h.mask & cm == 0 {
-                        out[i] += child_out[i];
+            // Suit symmetries preserve rank (`card = rank * 4 + suit`), so buffering
+            // at most 4 reps of the current rank preserves exact 0..52 card order
+            // with zero heap allocations!
+            let mut rp = Buf::for_overwrite(nh);
+            let mut ro = Buf::for_overwrite(reach_o.len());
+            let mut rank_bufs = [
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+            ];
+            let cards = &orbits.cards[..orbits.ncards];
+            let mut idx = 0usize;
+            while idx < cards.len() {
+                let r = cards[idx] >> 2;
+                let mut end = idx + 1;
+                while end < cards.len() && (cards[end] >> 2) == r {
+                    end += 1;
+                }
+                for &c in &cards[idx..end] {
+                    if orbits.rep_of[c as usize] == c {
+                        eval_rep(c, &mut rp, &mut ro, &mut rank_bufs[(c & 3) as usize]);
                     }
                 }
-            } else {
-                let tbl = &spot.hand_perm[p][perm_of[c as usize]];
-                for (i, h) in spot.hands[p].iter().enumerate() {
-                    if h.mask & cm == 0 {
-                        out[i] += child_out[tbl[i] as usize];
+                for &c in &cards[idx..end] {
+                    let rep = orbits.rep_of[c as usize];
+                    let buf = &rank_bufs[(rep & 3) as usize];
+                    if c == rep {
+                        for i in 0..nh {
+                            out[i] += buf[i];
+                        }
+                    } else {
+                        let tbl = &spot.hand_perm[p][orbits.perm_of[c as usize] as usize];
+                        for i in 0..nh {
+                            out[i] += buf[tbl[i] as usize];
+                        }
                     }
                 }
+                idx = end;
             }
         }
+
         let inv = 1.0 / divisor;
         for x in out.iter_mut() {
             *x *= inv;
+        }
+    }
+
+    /// Read-only chance-node traversal: skips unused `reach_p` masking and skips
+    /// cards whose masked opponent reach is identically zero.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chance_node_ro<F>(
+        &self,
+        node_idx: u32,
+        node: &Node,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        out: &mut [f32],
+        recurse: F,
+    ) where
+        F: Fn(&Self, u32, &[f32], Dealt, &mut [f32]) + Sync,
+    {
+        let spot = &*self.spot;
+        let nh = spot.hands[p].len();
+        let nh_o = spot.hands[1 - p].len();
+        let divisor = (46 - node.street as i32) as f32;
+        let cs = node.children_start as usize;
+
+        let orbits = self.build_chance_orbits(node, dealt);
+        let nreps = orbits.nreps;
+        if nreps == 0 {
+            return;
+        }
+
+        let first_child = spot.tree.children[cs + orbits.reps[0] as usize];
+        let should_par = self.node(first_child).kind == KIND_ACTION
+            && nreps >= 2
+            && rayon::current_thread_index().is_none()
+            && spot.subtree_nodes[node_idx as usize] >= 512;
+
+        let eval_rep = |rep: u8, ro: &mut [f32], child_out: &mut [f32]| -> bool {
+            let child = spot.tree.children[cs + rep as usize];
+            ro.copy_from_slice(reach_o);
+            if nh_o > 0 {
+                let blocked_o = &spot.card_hands[1 - p][rep as usize];
+                if reach_o.len() == nh_o {
+                    for &j in blocked_o {
+                        ro[j as usize] = 0.0;
+                    }
+                } else {
+                    for dst in ro.chunks_mut(nh_o) {
+                        for &j in blocked_o {
+                            dst[j as usize] = 0.0;
+                        }
+                    }
+                }
+            }
+            if !ro.iter().any(|&x| x > 0.0) {
+                return false;
+            }
+            child_out.fill(0.0);
+            recurse(self, child, ro, dealt.push(rep), child_out);
+            for &i in &spot.card_hands[p][rep as usize] {
+                child_out[i as usize] = 0.0;
+            }
+            true
+        };
+
+        if should_par {
+            let nthreads = rayon::current_num_threads().max(1);
+            let chunk = nreps.div_ceil(nthreads * 2).max(1);
+            let chunks: Vec<Vec<(u8, Buf)>> = orbits.reps[..nreps]
+                .par_chunks(chunk)
+                .map(|reps| {
+                    let mut ro = Buf::for_overwrite(reach_o.len());
+                    let mut local = Vec::with_capacity(reps.len());
+                    for &rep in reps {
+                        let mut child_out = Buf::for_overwrite(nh);
+                        if eval_rep(rep, &mut ro, &mut child_out) {
+                            local.push((rep, child_out));
+                        }
+                    }
+                    local
+                })
+                .collect();
+            let mut by_card: [Option<&[f32]>; 52] = [None; 52];
+            for ch in &chunks {
+                for (rep, buf) in ch {
+                    by_card[*rep as usize] = Some(&buf[..]);
+                }
+            }
+            Self::reduce_cards_ordered(spot, p, &orbits, &by_card, out);
+        } else if !orbits.has_mirrors {
+            let mut ro = Buf::for_overwrite(reach_o.len());
+            let mut child_out = Buf::for_overwrite(nh);
+            for &rep in &orbits.reps[..nreps] {
+                if eval_rep(rep, &mut ro, &mut child_out) {
+                    for i in 0..nh {
+                        out[i] += child_out[i];
+                    }
+                }
+            }
+        } else {
+            let mut ro = Buf::for_overwrite(reach_o.len());
+            let mut rank_bufs = [
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+            ];
+            let cards = &orbits.cards[..orbits.ncards];
+            let mut idx = 0usize;
+            while idx < cards.len() {
+                let r = cards[idx] >> 2;
+                let mut end = idx + 1;
+                while end < cards.len() && (cards[end] >> 2) == r {
+                    end += 1;
+                }
+                let mut active = [false; 4];
+                for &c in &cards[idx..end] {
+                    if orbits.rep_of[c as usize] == c {
+                        let s = (c & 3) as usize;
+                        active[s] = eval_rep(c, &mut ro, &mut rank_bufs[s]);
+                    }
+                }
+                for &c in &cards[idx..end] {
+                    let rep = orbits.rep_of[c as usize];
+                    let s = (rep & 3) as usize;
+                    if !active[s] {
+                        continue;
+                    }
+                    let buf = &rank_bufs[s];
+                    if c == rep {
+                        for i in 0..nh {
+                            out[i] += buf[i];
+                        }
+                    } else {
+                        let tbl = &spot.hand_perm[p][orbits.perm_of[c as usize] as usize];
+                        for i in 0..nh {
+                            out[i] += buf[tbl[i] as usize];
+                        }
+                    }
+                }
+                idx = end;
+            }
+        }
+
+        let inv = 1.0 / divisor;
+        for x in out.iter_mut() {
+            *x *= inv;
+        }
+    }
+
+    /// Read-only fused chance-node traversal computing two output vectors (`br_out`
+    /// and `avg_out`) in a single pass for general-sum `exploitability()`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn chance_node_pair<F>(
+        &self,
+        node_idx: u32,
+        node: &Node,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        out_a: &mut [f32],
+        out_b: &mut [f32],
+        recurse: F,
+    ) where
+        F: Fn(&Self, u32, &[f32], Dealt, &mut [f32], &mut [f32]) + Sync,
+    {
+        let spot = &*self.spot;
+        let nh = spot.hands[p].len();
+        let nh_o = spot.hands[1 - p].len();
+        let divisor = (46 - node.street as i32) as f32;
+        let cs = node.children_start as usize;
+
+        let orbits = self.build_chance_orbits(node, dealt);
+        let nreps = orbits.nreps;
+        if nreps == 0 {
+            return;
+        }
+
+        let first_child = spot.tree.children[cs + orbits.reps[0] as usize];
+        let should_par = self.node(first_child).kind == KIND_ACTION
+            && nreps >= 2
+            && rayon::current_thread_index().is_none()
+            && spot.subtree_nodes[node_idx as usize] >= 512;
+
+        let eval_rep = |rep: u8, ro: &mut [f32], ca: &mut [f32], cb: &mut [f32]| -> bool {
+            let child = spot.tree.children[cs + rep as usize];
+            ro.copy_from_slice(reach_o);
+            if nh_o > 0 {
+                for &j in &spot.card_hands[1 - p][rep as usize] {
+                    ro[j as usize] = 0.0;
+                }
+            }
+            if !ro.iter().any(|&x| x > 0.0) {
+                return false;
+            }
+            ca.fill(0.0);
+            cb.fill(0.0);
+            recurse(self, child, ro, dealt.push(rep), ca, cb);
+            for &i in &spot.card_hands[p][rep as usize] {
+                ca[i as usize] = 0.0;
+                cb[i as usize] = 0.0;
+            }
+            true
+        };
+
+        if should_par {
+            let nthreads = rayon::current_num_threads().max(1);
+            let chunk = nreps.div_ceil(nthreads * 2).max(1);
+            let chunks: Vec<Vec<(u8, Buf, Buf)>> = orbits.reps[..nreps]
+                .par_chunks(chunk)
+                .map(|reps| {
+                    let mut ro = Buf::for_overwrite(reach_o.len());
+                    let mut local = Vec::with_capacity(reps.len());
+                    for &rep in reps {
+                        let mut ca = Buf::for_overwrite(nh);
+                        let mut cb = Buf::for_overwrite(nh);
+                        if eval_rep(rep, &mut ro, &mut ca, &mut cb) {
+                            local.push((rep, ca, cb));
+                        }
+                    }
+                    local
+                })
+                .collect();
+            let mut by_a: [Option<&[f32]>; 52] = [None; 52];
+            let mut by_b: [Option<&[f32]>; 52] = [None; 52];
+            for ch in &chunks {
+                for (rep, ba, bb) in ch {
+                    by_a[*rep as usize] = Some(&ba[..]);
+                    by_b[*rep as usize] = Some(&bb[..]);
+                }
+            }
+            Self::reduce_cards_ordered(spot, p, &orbits, &by_a, out_a);
+            Self::reduce_cards_ordered(spot, p, &orbits, &by_b, out_b);
+        } else if !orbits.has_mirrors {
+            let mut ro = Buf::for_overwrite(reach_o.len());
+            let mut ca = Buf::for_overwrite(nh);
+            let mut cb = Buf::for_overwrite(nh);
+            for &rep in &orbits.reps[..nreps] {
+                if eval_rep(rep, &mut ro, &mut ca, &mut cb) {
+                    for i in 0..nh {
+                        out_a[i] += ca[i];
+                        out_b[i] += cb[i];
+                    }
+                }
+            }
+        } else {
+            let mut ro = Buf::for_overwrite(reach_o.len());
+            let mut rank_a = [
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+            ];
+            let mut rank_b = [
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+                Buf::for_overwrite(nh),
+            ];
+            let cards = &orbits.cards[..orbits.ncards];
+            let mut idx = 0usize;
+            while idx < cards.len() {
+                let r = cards[idx] >> 2;
+                let mut end = idx + 1;
+                while end < cards.len() && (cards[end] >> 2) == r {
+                    end += 1;
+                }
+                let mut active = [false; 4];
+                for &c in &cards[idx..end] {
+                    if orbits.rep_of[c as usize] == c {
+                        let s = (c & 3) as usize;
+                        active[s] = eval_rep(c, &mut ro, &mut rank_a[s], &mut rank_b[s]);
+                    }
+                }
+                for &c in &cards[idx..end] {
+                    let rep = orbits.rep_of[c as usize];
+                    let s = (rep & 3) as usize;
+                    if !active[s] {
+                        continue;
+                    }
+                    let ba = &rank_a[s];
+                    let bb = &rank_b[s];
+                    if c == rep {
+                        for i in 0..nh {
+                            out_a[i] += ba[i];
+                            out_b[i] += bb[i];
+                        }
+                    } else {
+                        let tbl = &spot.hand_perm[p][orbits.perm_of[c as usize] as usize];
+                        for i in 0..nh {
+                            let j = tbl[i] as usize;
+                            out_a[i] += ba[j];
+                            out_b[i] += bb[j];
+                        }
+                    }
+                }
+                idx = end;
+            }
+        }
+
+        let inv = 1.0 / divisor;
+        for i in 0..nh {
+            out_a[i] *= inv;
+            out_b[i] *= inv;
         }
     }
 
@@ -1075,46 +1804,19 @@ impl Solver {
         let p = node.player as usize;
         let nh = self.spot.hands[p].len();
         let na = node.num_children as usize;
+        if na == 1 {
+            sigma[..nh].fill(1.0);
+            return;
+        }
         match store {
             Store::F32(b) => {
                 let strat = unsafe { b.slice(node.data_offset, na * nh) };
-                for i in 0..nh {
-                    let mut sum = 0f64;
-                    for a in 0..na {
-                        sum += strat[a * nh + i].max(0.0) as f64;
-                    }
-                    if sum > 1e-12 {
-                        for a in 0..na {
-                            sigma[a * nh + i] = (strat[a * nh + i].max(0.0) as f64 / sum) as f32;
-                        }
-                    } else {
-                        let u = 1.0 / na as f32;
-                        for a in 0..na {
-                            sigma[a * nh + i] = u;
-                        }
-                    }
-                }
+                normalize_f32_f64(strat, na, nh, sigma);
             }
             // Normalization cancels the scale: average directly on quants.
             Store::U16 { q, .. } => {
                 let qs = unsafe { q.slice(node.data_offset, na * nh) };
-                for i in 0..nh {
-                    let mut sum = 0u32;
-                    for a in 0..na {
-                        sum += qs[a * nh + i] as u32;
-                    }
-                    if sum > 0 {
-                        let inv = 1.0 / sum as f32;
-                        for a in 0..na {
-                            sigma[a * nh + i] = qs[a * nh + i] as f32 * inv;
-                        }
-                    } else {
-                        let u = 1.0 / na as f32;
-                        for a in 0..na {
-                            sigma[a * nh + i] = u;
-                        }
-                    }
-                }
+                normalize_u16(qs, na, nh, sigma);
             }
             _ => unreachable!("strategy store mismatch"),
         }
@@ -1394,25 +2096,401 @@ impl Solver {
     }
 }
 
+/// Stack-allocated orbit representatives and their mirror permutation indices
+/// for a chance node (at most 3 mirrors per rep since suit perms preserve rank).
+struct ChanceOrbits {
+    cards: [u8; 52],
+    ncards: usize,
+    reps: [u8; 52],
+    nreps: usize,
+    rep_of: [u8; 52],
+    perm_of: [u8; 52],
+    has_mirrors: bool,
+}
+
+/// Normalize non-negative f32 strategy sums in f64 precision, stride-1 over hands.
+#[inline]
+fn normalize_f32_f64(strat: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
+    if na == 2 {
+        let (r0, r1) = strat.split_at(nh);
+        let (s0, s1) = sigma.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = r0[i].max(0.0) as f64;
+            let a1 = r1[i].max(0.0) as f64;
+            let sum = a0 + a1;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = (a0 * inv) as f32;
+                s1[i] = (a1 * inv) as f32;
+            } else {
+                s0[i] = 0.5;
+                s1[i] = 0.5;
+            }
+        }
+        return;
+    }
+    if na == 3 {
+        let r0 = &strat[..nh];
+        let r1 = &strat[nh..2 * nh];
+        let r2 = &strat[2 * nh..3 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, s2) = rest.split_at_mut(nh);
+        let u = 1.0f32 / 3.0;
+        for i in 0..nh {
+            let a0 = r0[i].max(0.0) as f64;
+            let a1 = r1[i].max(0.0) as f64;
+            let a2 = r2[i].max(0.0) as f64;
+            let sum = a0 + a1 + a2;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = (a0 * inv) as f32;
+                s1[i] = (a1 * inv) as f32;
+                s2[i] = (a2 * inv) as f32;
+            } else {
+                s0[i] = u;
+                s1[i] = u;
+                s2[i] = u;
+            }
+        }
+        return;
+    }
+    if na == 4 {
+        let r0 = &strat[..nh];
+        let r1 = &strat[nh..2 * nh];
+        let r2 = &strat[2 * nh..3 * nh];
+        let r3 = &strat[3 * nh..4 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, rest) = rest.split_at_mut(nh);
+        let (s2, s3) = rest.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = r0[i].max(0.0) as f64;
+            let a1 = r1[i].max(0.0) as f64;
+            let a2 = r2[i].max(0.0) as f64;
+            let a3 = r3[i].max(0.0) as f64;
+            let sum = a0 + a1 + a2 + a3;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = (a0 * inv) as f32;
+                s1[i] = (a1 * inv) as f32;
+                s2[i] = (a2 * inv) as f32;
+                s3[i] = (a3 * inv) as f32;
+            } else {
+                s0[i] = 0.25;
+                s1[i] = 0.25;
+                s2[i] = 0.25;
+                s3[i] = 0.25;
+            }
+        }
+        return;
+    }
+    let mut sums_buf = [std::mem::MaybeUninit::<f64>::uninit(); crate::cards::NUM_COMBOS];
+    let mut inv_buf = [std::mem::MaybeUninit::<f64>::uninit(); crate::cards::NUM_COMBOS];
+    let mut bias_buf = [std::mem::MaybeUninit::<f64>::uninit(); crate::cards::NUM_COMBOS];
+    assert!(nh <= crate::cards::NUM_COMBOS);
+    for i in 0..nh {
+        let v = strat[i].max(0.0);
+        sigma[i] = v;
+        sums_buf[i].write(v as f64);
+    }
+    let sums: &mut [f64] =
+        unsafe { std::slice::from_raw_parts_mut(sums_buf.as_mut_ptr().cast(), nh) };
+    for a in 1..na {
+        let r = &strat[a * nh..(a + 1) * nh];
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            let v = r[i].max(0.0);
+            s[i] = v;
+            sums[i] += v as f64;
+        }
+    }
+    let u = 1.0 / na as f64;
+    for i in 0..nh {
+        let sum = sums[i];
+        if sum > 1e-12 {
+            inv_buf[i].write(1.0 / sum);
+            bias_buf[i].write(0.0);
+        } else {
+            inv_buf[i].write(0.0);
+            bias_buf[i].write(u);
+        }
+    }
+    let invs: &[f64] = unsafe { std::slice::from_raw_parts(inv_buf.as_ptr().cast(), nh) };
+    let biases: &[f64] = unsafe { std::slice::from_raw_parts(bias_buf.as_ptr().cast(), nh) };
+    for a in 0..na {
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            s[i] = (s[i] as f64 * invs[i] + biases[i]) as f32;
+        }
+    }
+}
+
+/// Normalize quantized u16 strategy sums, stride-1 over hands.
+#[inline]
+fn normalize_u16(qs: &[u16], na: usize, nh: usize, sigma: &mut [f32]) {
+    if na == 2 {
+        let (q0, q1) = qs.split_at(nh);
+        let (s0, s1) = sigma.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = q0[i] as u32;
+            let a1 = q1[i] as u32;
+            let sum = a0 + a1;
+            if sum > 0 {
+                let inv = 1.0 / sum as f32;
+                s0[i] = a0 as f32 * inv;
+                s1[i] = a1 as f32 * inv;
+            } else {
+                s0[i] = 0.5;
+                s1[i] = 0.5;
+            }
+        }
+        return;
+    }
+    if na == 3 {
+        let q0 = &qs[..nh];
+        let q1 = &qs[nh..2 * nh];
+        let q2 = &qs[2 * nh..3 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, s2) = rest.split_at_mut(nh);
+        let u = 1.0f32 / 3.0;
+        for i in 0..nh {
+            let a0 = q0[i] as u32;
+            let a1 = q1[i] as u32;
+            let a2 = q2[i] as u32;
+            let sum = a0 + a1 + a2;
+            if sum > 0 {
+                let inv = 1.0 / sum as f32;
+                s0[i] = a0 as f32 * inv;
+                s1[i] = a1 as f32 * inv;
+                s2[i] = a2 as f32 * inv;
+            } else {
+                s0[i] = u;
+                s1[i] = u;
+                s2[i] = u;
+            }
+        }
+        return;
+    }
+    if na == 4 {
+        let q0 = &qs[..nh];
+        let q1 = &qs[nh..2 * nh];
+        let q2 = &qs[2 * nh..3 * nh];
+        let q3 = &qs[3 * nh..4 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, rest) = rest.split_at_mut(nh);
+        let (s2, s3) = rest.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = q0[i] as u32;
+            let a1 = q1[i] as u32;
+            let a2 = q2[i] as u32;
+            let a3 = q3[i] as u32;
+            let sum = a0 + a1 + a2 + a3;
+            if sum > 0 {
+                let inv = 1.0 / sum as f32;
+                s0[i] = a0 as f32 * inv;
+                s1[i] = a1 as f32 * inv;
+                s2[i] = a2 as f32 * inv;
+                s3[i] = a3 as f32 * inv;
+            } else {
+                s0[i] = 0.25;
+                s1[i] = 0.25;
+                s2[i] = 0.25;
+                s3[i] = 0.25;
+            }
+        }
+        return;
+    }
+    let mut sums_buf = [std::mem::MaybeUninit::<u32>::uninit(); crate::cards::NUM_COMBOS];
+    let mut inv_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    let mut bias_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    assert!(nh <= crate::cards::NUM_COMBOS);
+    for i in 0..nh {
+        let v = qs[i] as u32;
+        sigma[i] = v as f32;
+        sums_buf[i].write(v);
+    }
+    let sums: &mut [u32] =
+        unsafe { std::slice::from_raw_parts_mut(sums_buf.as_mut_ptr().cast(), nh) };
+    for a in 1..na {
+        let q = &qs[a * nh..(a + 1) * nh];
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            let v = q[i] as u32;
+            s[i] = v as f32;
+            sums[i] += v;
+        }
+    }
+    let u = 1.0 / na as f32;
+    for i in 0..nh {
+        let sum = sums[i];
+        if sum > 0 {
+            inv_buf[i].write(1.0 / sum as f32);
+            bias_buf[i].write(0.0);
+        } else {
+            inv_buf[i].write(0.0);
+            bias_buf[i].write(u);
+        }
+    }
+    let invs: &[f32] = unsafe { std::slice::from_raw_parts(inv_buf.as_ptr().cast(), nh) };
+    let biases: &[f32] = unsafe { std::slice::from_raw_parts(bias_buf.as_ptr().cast(), nh) };
+    for a in 0..na {
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            s[i] = s[i] * invs[i] + biases[i];
+        }
+    }
+}
+
 /// Regret matching: sigma[a][i] = max(r,0)/sum, uniform when all non-positive.
 pub fn regret_match(regrets: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
     debug_assert_eq!(regrets.len(), na * nh);
     debug_assert_eq!(sigma.len(), na * nh);
-    for i in 0..nh {
-        let mut sum = 0f32;
-        for a in 0..na {
-            sum += regrets[a * nh + i].max(0.0);
+    if na == 1 {
+        sigma[..nh].fill(1.0);
+        return;
+    }
+    if na == 2 {
+        let (r0, r1) = regrets.split_at(nh);
+        let (s0, s1) = sigma.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = r0[i].max(0.0);
+            let a1 = r1[i].max(0.0);
+            let sum = a0 + a1;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = a0 * inv;
+                s1[i] = a1 * inv;
+            } else {
+                s0[i] = 0.5;
+                s1[i] = 0.5;
+            }
         }
+        return;
+    }
+    if na == 3 {
+        let r0 = &regrets[..nh];
+        let r1 = &regrets[nh..2 * nh];
+        let r2 = &regrets[2 * nh..3 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, s2) = rest.split_at_mut(nh);
+        let u = 1.0f32 / 3.0;
+        for i in 0..nh {
+            let a0 = r0[i].max(0.0);
+            let a1 = r1[i].max(0.0);
+            let a2 = r2[i].max(0.0);
+            let sum = a0 + a1 + a2;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = a0 * inv;
+                s1[i] = a1 * inv;
+                s2[i] = a2 * inv;
+            } else {
+                s0[i] = u;
+                s1[i] = u;
+                s2[i] = u;
+            }
+        }
+        return;
+    }
+    if na == 4 {
+        let r0 = &regrets[..nh];
+        let r1 = &regrets[nh..2 * nh];
+        let r2 = &regrets[2 * nh..3 * nh];
+        let r3 = &regrets[3 * nh..4 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, rest) = rest.split_at_mut(nh);
+        let (s2, s3) = rest.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = r0[i].max(0.0);
+            let a1 = r1[i].max(0.0);
+            let a2 = r2[i].max(0.0);
+            let a3 = r3[i].max(0.0);
+            let sum = a0 + a1 + a2 + a3;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = a0 * inv;
+                s1[i] = a1 * inv;
+                s2[i] = a2 * inv;
+                s3[i] = a3 * inv;
+            } else {
+                s0[i] = 0.25;
+                s1[i] = 0.25;
+                s2[i] = 0.25;
+                s3[i] = 0.25;
+            }
+        }
+        return;
+    }
+    if na == 5 {
+        let r0 = &regrets[..nh];
+        let r1 = &regrets[nh..2 * nh];
+        let r2 = &regrets[2 * nh..3 * nh];
+        let r3 = &regrets[3 * nh..4 * nh];
+        let r4 = &regrets[4 * nh..5 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, rest) = rest.split_at_mut(nh);
+        let (s2, rest) = rest.split_at_mut(nh);
+        let (s3, s4) = rest.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = r0[i].max(0.0);
+            let a1 = r1[i].max(0.0);
+            let a2 = r2[i].max(0.0);
+            let a3 = r3[i].max(0.0);
+            let a4 = r4[i].max(0.0);
+            let sum = a0 + a1 + a2 + a3 + a4;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = a0 * inv;
+                s1[i] = a1 * inv;
+                s2[i] = a2 * inv;
+                s3[i] = a3 * inv;
+                s4[i] = a4 * inv;
+            } else {
+                s0[i] = 0.2;
+                s1[i] = 0.2;
+                s2[i] = 0.2;
+                s3[i] = 0.2;
+                s4[i] = 0.2;
+            }
+        }
+        return;
+    }
+    let mut sums_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    let mut inv_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    let mut bias_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    assert!(nh <= crate::cards::NUM_COMBOS);
+    for i in 0..nh {
+        let v = regrets[i].max(0.0);
+        sigma[i] = v;
+        sums_buf[i].write(v);
+    }
+    let sums: &mut [f32] =
+        unsafe { std::slice::from_raw_parts_mut(sums_buf.as_mut_ptr().cast(), nh) };
+    for a in 1..na {
+        let r = &regrets[a * nh..(a + 1) * nh];
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            let v = r[i].max(0.0);
+            s[i] = v;
+            sums[i] += v;
+        }
+    }
+    let u = 1.0 / na as f32;
+    for i in 0..nh {
+        let sum = sums[i];
         if sum > 1e-12 {
-            let inv = 1.0 / sum;
-            for a in 0..na {
-                sigma[a * nh + i] = regrets[a * nh + i].max(0.0) * inv;
-            }
+            inv_buf[i].write(1.0 / sum);
+            bias_buf[i].write(0.0);
         } else {
-            let u = 1.0 / na as f32;
-            for a in 0..na {
-                sigma[a * nh + i] = u;
-            }
+            inv_buf[i].write(0.0);
+            bias_buf[i].write(u);
+        }
+    }
+    let invs: &[f32] = unsafe { std::slice::from_raw_parts(inv_buf.as_ptr().cast(), nh) };
+    let biases: &[f32] = unsafe { std::slice::from_raw_parts(bias_buf.as_ptr().cast(), nh) };
+    for a in 0..na {
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            s[i] = s[i] * invs[i] + biases[i];
         }
     }
 }
@@ -1422,21 +2500,119 @@ pub fn regret_match(regrets: &[f32], na: usize, nh: usize, sigma: &mut [f32]) {
 pub fn regret_match_q(q: &[i16], na: usize, nh: usize, sigma: &mut [f32]) {
     debug_assert_eq!(q.len(), na * nh);
     debug_assert_eq!(sigma.len(), na * nh);
-    for i in 0..nh {
-        let mut sum = 0i32;
-        for a in 0..na {
-            sum += q[a * nh + i].max(0) as i32;
+    if na == 1 {
+        sigma[..nh].fill(1.0);
+        return;
+    }
+    if na == 2 {
+        let (q0, q1) = q.split_at(nh);
+        let (s0, s1) = sigma.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = q0[i].max(0) as i32;
+            let a1 = q1[i].max(0) as i32;
+            let sum = a0 + a1;
+            if sum > 0 {
+                let inv = 1.0 / sum as f32;
+                s0[i] = a0 as f32 * inv;
+                s1[i] = a1 as f32 * inv;
+            } else {
+                s0[i] = 0.5;
+                s1[i] = 0.5;
+            }
         }
+        return;
+    }
+    if na == 3 {
+        let q0 = &q[..nh];
+        let q1 = &q[nh..2 * nh];
+        let q2 = &q[2 * nh..3 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, s2) = rest.split_at_mut(nh);
+        let u = 1.0f32 / 3.0;
+        for i in 0..nh {
+            let a0 = q0[i].max(0) as i32;
+            let a1 = q1[i].max(0) as i32;
+            let a2 = q2[i].max(0) as i32;
+            let sum = a0 + a1 + a2;
+            if sum > 0 {
+                let inv = 1.0 / sum as f32;
+                s0[i] = a0 as f32 * inv;
+                s1[i] = a1 as f32 * inv;
+                s2[i] = a2 as f32 * inv;
+            } else {
+                s0[i] = u;
+                s1[i] = u;
+                s2[i] = u;
+            }
+        }
+        return;
+    }
+    if na == 4 {
+        let q0 = &q[..nh];
+        let q1 = &q[nh..2 * nh];
+        let q2 = &q[2 * nh..3 * nh];
+        let q3 = &q[3 * nh..4 * nh];
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, rest) = rest.split_at_mut(nh);
+        let (s2, s3) = rest.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = q0[i].max(0) as i32;
+            let a1 = q1[i].max(0) as i32;
+            let a2 = q2[i].max(0) as i32;
+            let a3 = q3[i].max(0) as i32;
+            let sum = a0 + a1 + a2 + a3;
+            if sum > 0 {
+                let inv = 1.0 / sum as f32;
+                s0[i] = a0 as f32 * inv;
+                s1[i] = a1 as f32 * inv;
+                s2[i] = a2 as f32 * inv;
+                s3[i] = a3 as f32 * inv;
+            } else {
+                s0[i] = 0.25;
+                s1[i] = 0.25;
+                s2[i] = 0.25;
+                s3[i] = 0.25;
+            }
+        }
+        return;
+    }
+    let mut sums_buf = [std::mem::MaybeUninit::<i32>::uninit(); crate::cards::NUM_COMBOS];
+    let mut inv_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    let mut bias_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    assert!(nh <= crate::cards::NUM_COMBOS);
+    for i in 0..nh {
+        let v = q[i].max(0) as i32;
+        sigma[i] = v as f32;
+        sums_buf[i].write(v);
+    }
+    let sums: &mut [i32] =
+        unsafe { std::slice::from_raw_parts_mut(sums_buf.as_mut_ptr().cast(), nh) };
+    for a in 1..na {
+        let qa = &q[a * nh..(a + 1) * nh];
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            let v = qa[i].max(0) as i32;
+            s[i] = v as f32;
+            sums[i] += v;
+        }
+    }
+    let u = 1.0 / na as f32;
+    for i in 0..nh {
+        let sum = sums[i];
         if sum > 0 {
-            let inv = 1.0 / sum as f32;
-            for a in 0..na {
-                sigma[a * nh + i] = q[a * nh + i].max(0) as f32 * inv;
-            }
+            inv_buf[i].write(1.0 / sum as f32);
+            bias_buf[i].write(0.0);
         } else {
-            let u = 1.0 / na as f32;
-            for a in 0..na {
-                sigma[a * nh + i] = u;
-            }
+            inv_buf[i].write(0.0);
+            bias_buf[i].write(u);
+        }
+    }
+    let invs: &[f32] = unsafe { std::slice::from_raw_parts(inv_buf.as_ptr().cast(), nh) };
+    let biases: &[f32] = unsafe { std::slice::from_raw_parts(bias_buf.as_ptr().cast(), nh) };
+    for a in 0..na {
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            s[i] = s[i] * invs[i] + biases[i];
         }
     }
 }
@@ -1445,25 +2621,91 @@ pub fn regret_match_q(q: &[i16], na: usize, nh: usize, sigma: &mut [f32]) {
 /// regret values; normalized in place.
 pub fn regret_match_inplace(sigma: &mut [f32], na: usize, nh: usize) {
     debug_assert_eq!(sigma.len(), na * nh);
-    for i in 0..nh {
-        let mut sum = 0f32;
-        for a in 0..na {
-            sum += sigma[a * nh + i].max(0.0);
+    if na == 1 {
+        sigma[..nh].fill(1.0);
+        return;
+    }
+    if na == 2 {
+        let (s0, s1) = sigma.split_at_mut(nh);
+        for i in 0..nh {
+            let a0 = s0[i].max(0.0);
+            let a1 = s1[i].max(0.0);
+            let sum = a0 + a1;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = a0 * inv;
+                s1[i] = a1 * inv;
+            } else {
+                s0[i] = 0.5;
+                s1[i] = 0.5;
+            }
         }
+        return;
+    }
+    if na == 3 {
+        let (s0, rest) = sigma.split_at_mut(nh);
+        let (s1, s2) = rest.split_at_mut(nh);
+        let u = 1.0f32 / 3.0;
+        for i in 0..nh {
+            let a0 = s0[i].max(0.0);
+            let a1 = s1[i].max(0.0);
+            let a2 = s2[i].max(0.0);
+            let sum = a0 + a1 + a2;
+            if sum > 1e-12 {
+                let inv = 1.0 / sum;
+                s0[i] = a0 * inv;
+                s1[i] = a1 * inv;
+                s2[i] = a2 * inv;
+            } else {
+                s0[i] = u;
+                s1[i] = u;
+                s2[i] = u;
+            }
+        }
+        return;
+    }
+    let mut sums_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    let mut inv_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    let mut bias_buf = [std::mem::MaybeUninit::<f32>::uninit(); crate::cards::NUM_COMBOS];
+    assert!(nh <= crate::cards::NUM_COMBOS);
+    for i in 0..nh {
+        let v = sigma[i].max(0.0);
+        sigma[i] = v;
+        sums_buf[i].write(v);
+    }
+    let sums: &mut [f32] =
+        unsafe { std::slice::from_raw_parts_mut(sums_buf.as_mut_ptr().cast(), nh) };
+    for a in 1..na {
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            let v = s[i].max(0.0);
+            s[i] = v;
+            sums[i] += v;
+        }
+    }
+    let u = 1.0 / na as f32;
+    for i in 0..nh {
+        let sum = sums[i];
         if sum > 1e-12 {
-            let inv = 1.0 / sum;
-            for a in 0..na {
-                sigma[a * nh + i] = sigma[a * nh + i].max(0.0) * inv;
-            }
+            inv_buf[i].write(1.0 / sum);
+            bias_buf[i].write(0.0);
         } else {
-            let u = 1.0 / na as f32;
-            for a in 0..na {
-                sigma[a * nh + i] = u;
-            }
+            inv_buf[i].write(0.0);
+            bias_buf[i].write(u);
+        }
+    }
+    let invs: &[f32] = unsafe { std::slice::from_raw_parts(inv_buf.as_ptr().cast(), nh) };
+    let biases: &[f32] = unsafe { std::slice::from_raw_parts(bias_buf.as_ptr().cast(), nh) };
+    for a in 0..na {
+        let s = &mut sigma[a * nh..(a + 1) * nh];
+        for i in 0..nh {
+            s[i] = s[i] * invs[i] + biases[i];
         }
     }
 }
 
+#[cfg(test)]
+mod parity_tests;
 #[cfg(test)]
 mod runout_tests;
 

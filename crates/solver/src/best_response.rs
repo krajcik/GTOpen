@@ -5,7 +5,10 @@ use std::{collections::HashMap, sync::Mutex};
 
 use crate::{
     cfr::Solver,
-    game::{fold_cfv, showdown_cfv, sweep_buckets, Dealt},
+    game::{
+        fold_and_showdown_cfv_spot, fold_cfv_add_pair_spot, fold_cfv_add_spot, fold_cfv_spot,
+        showdown_cfv, showdown_cfv_add, showdown_cfv_add_pair, sweep_buckets, Dealt,
+    },
     scratch::Buf,
     tree::{KIND_ACTION, KIND_CHANCE, KIND_TERM_FOLD, KIND_TERM_SHOWDOWN, SENTINEL},
 };
@@ -451,7 +454,7 @@ impl Solver {
         out: &mut [f32],
     ) {
         // Exact for this read-only traversal: zero opponent reach gives zero CFVs.
-        if reach_o.iter().all(|&r| r <= 0.0) {
+        if !reach_o.iter().any(|&r| r > 0.0) {
             return;
         }
         let node = &self.spot.tree.nodes[node_idx as usize];
@@ -460,14 +463,7 @@ impl Solver {
         match node.kind {
             KIND_TERM_FOLD => {
                 let amount = spot.fold_payoff(node_idx, node, p);
-                fold_cfv(
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    amount,
-                    out,
-                );
+                fold_cfv_spot(spot, p, reach_o, amount, out);
             }
             KIND_TERM_SHOWDOWN => {
                 let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
@@ -485,20 +481,18 @@ impl Solver {
                 );
             }
             KIND_CHANCE => {
-                let reach_p_dummy = Buf::filled(nh, 1.0);
-                self.chance_node(
-                    node,
-                    p,
-                    &reach_p_dummy,
-                    reach_o,
-                    dealt,
-                    out,
-                    |s, c, _rp, ro, d, o| s.br_into(c, p, ro, d, free, rec, o),
-                );
+                self.chance_node_ro(node_idx, node, p, reach_o, dealt, out, |s, c, ro, d, o| {
+                    s.br_into(c, p, ro, d, free, rec, o)
+                });
             }
             KIND_ACTION => {
                 let na = node.num_children as usize;
+                let cs = node.children_start as usize;
                 if node.player as usize == p {
+                    if na == 1 && rec.is_none() {
+                        self.br_into(spot.tree.children[cs], p, reach_o, dealt, free, rec, out);
+                        return;
+                    }
                     let mut vals = Buf::for_overwrite(nh);
                     // A running fit is the lock it will become: its average
                     // strategy, fixed for the best responder.
@@ -513,10 +507,13 @@ impl Solver {
                         // Locked nodes are constraints: the best responder
                         // cannot deviate there.
                         for a in 0..na {
-                            let child = spot.tree.children[node.children_start as usize + a];
+                            let sig = &lock[a * nh..(a + 1) * nh];
+                            if !sig.iter().any(|&x| x > 0.0) {
+                                continue;
+                            }
+                            let child = spot.tree.children[cs + a];
                             vals.fill(0.0);
                             self.br_into(child, p, reach_o, dealt, free, rec, &mut vals);
-                            let sig = &lock[a * nh..(a + 1) * nh];
                             for i in 0..nh {
                                 out[i] += sig[i] * vals[i];
                             }
@@ -524,7 +521,7 @@ impl Solver {
                     } else {
                         let mut picked = rec.map(|_| vec![0u8; nh].into_boxed_slice());
                         for a in 0..na {
-                            let child = spot.tree.children[node.children_start as usize + a];
+                            let child = spot.tree.children[cs + a];
                             vals.fill(0.0);
                             self.br_into(child, p, reach_o, dealt, free, rec, &mut vals);
                             if a == 0 {
@@ -546,6 +543,8 @@ impl Solver {
                                 .insert(node_idx, pk);
                         }
                     }
+                } else if na == 1 {
+                    self.br_into(spot.tree.children[cs], p, reach_o, dealt, free, rec, out);
                 } else {
                     let o_pl = 1 - p;
                     let nh_o = spot.hands[o_pl].len();
@@ -555,14 +554,278 @@ impl Solver {
                     let mut vals = Buf::for_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                        let mut sum_ro = 0f32;
                         for j in 0..nh_o {
-                            reach_buf[j] = reach_o[j] * sig[j];
+                            let v = reach_o[j] * sig[j];
+                            reach_buf[j] = v;
+                            sum_ro += v;
                         }
-                        let child = spot.tree.children[node.children_start as usize + a];
-                        vals.fill(0.0);
-                        self.br_into(child, p, &reach_buf, dealt, free, rec, &mut vals);
-                        for i in 0..nh {
-                            out[i] += vals[i];
+                        if sum_ro <= 0.0 {
+                            continue;
+                        }
+                        let child = spot.tree.children[cs + a];
+                        let cn = &spot.tree.nodes[child as usize];
+                        match cn.kind {
+                            KIND_TERM_FOLD => {
+                                let amount = spot.fold_payoff(child, cn, p);
+                                fold_cfv_add_spot(spot, p, &reach_buf, amount, out);
+                            }
+                            KIND_TERM_SHOWDOWN => {
+                                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(child, cn, p);
+                                showdown_cfv_add(
+                                    spot.river.get(&dealt),
+                                    p,
+                                    &reach_buf,
+                                    &spot.same_combo[p],
+                                    t_win,
+                                    t_lose,
+                                    t_tie,
+                                    out,
+                                );
+                            }
+                            _ => {
+                                vals.fill(0.0);
+                                self.br_into(child, p, &reach_buf, dealt, free, rec, &mut vals);
+                                for i in 0..nh {
+                                    out[i] += vals[i];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Fused best-response + average-strategy traversal for general-sum
+    /// `exploitability()`: evaluates every terminal, chance branch, and opponent
+    /// strategy once instead of twice. Both `br_out` and `avg_out` must be zeroed.
+    #[allow(clippy::too_many_arguments)]
+    fn br_and_avg_into(
+        &self,
+        node_idx: u32,
+        p: usize,
+        reach_o: &[f32],
+        dealt: Dealt,
+        free: bool,
+        br_out: &mut [f32],
+        avg_out: &mut [f32],
+    ) {
+        if !reach_o.iter().any(|&r| r > 0.0) {
+            return;
+        }
+        let node = &self.spot.tree.nodes[node_idx as usize];
+        let spot = &*self.spot;
+        let nh = spot.hands[p].len();
+        match node.kind {
+            KIND_TERM_FOLD => {
+                let amount = spot.fold_payoff(node_idx, node, p);
+                fold_cfv_spot(spot, p, reach_o, amount, br_out);
+                avg_out.copy_from_slice(br_out);
+            }
+            KIND_TERM_SHOWDOWN => {
+                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
+                showdown_cfv(
+                    spot.river.get(&dealt),
+                    p,
+                    &spot.hands[p],
+                    &spot.hands[1 - p],
+                    reach_o,
+                    &spot.same_combo[p],
+                    t_win,
+                    t_lose,
+                    t_tie,
+                    br_out,
+                );
+                avg_out.copy_from_slice(br_out);
+            }
+            KIND_CHANCE => {
+                self.chance_node_pair(
+                    node_idx,
+                    node,
+                    p,
+                    reach_o,
+                    dealt,
+                    br_out,
+                    avg_out,
+                    |s, c, ro, d, bo, ao| s.br_and_avg_into(c, p, ro, d, free, bo, ao),
+                );
+            }
+            KIND_ACTION => {
+                let na = node.num_children as usize;
+                let cs = node.children_start as usize;
+                if na == 1 {
+                    self.br_and_avg_into(
+                        spot.tree.children[cs],
+                        p,
+                        reach_o,
+                        dealt,
+                        free,
+                        br_out,
+                        avg_out,
+                    );
+                    return;
+                }
+                if node.player as usize == p {
+                    let mut child_br = Buf::for_overwrite(nh);
+                    let mut child_avg = Buf::for_overwrite(nh);
+                    let mut sigma = Buf::for_overwrite(na * nh);
+                    self.average_strategy_view(node_idx, node, &mut sigma, free);
+
+                    let fitted = if !self.fits.is_empty() && self.fits.contains_key(&node_idx) {
+                        let mut s = vec![0f32; na * nh];
+                        self.solved_strategy_into(node, &mut s);
+                        Some(s)
+                    } else {
+                        None
+                    };
+                    if let Some(lock) = self.lock_view(node_idx, free).or(fitted.as_ref()) {
+                        for a in 0..na {
+                            let lsig = &lock[a * nh..(a + 1) * nh];
+                            let asig = &sigma[a * nh..(a + 1) * nh];
+                            if !lsig.iter().any(|&x| x > 0.0) && !asig.iter().any(|&x| x > 0.0) {
+                                continue;
+                            }
+                            let child = spot.tree.children[cs + a];
+                            child_br.fill(0.0);
+                            child_avg.fill(0.0);
+                            self.br_and_avg_into(
+                                child,
+                                p,
+                                reach_o,
+                                dealt,
+                                free,
+                                &mut child_br,
+                                &mut child_avg,
+                            );
+                            for i in 0..nh {
+                                br_out[i] += lsig[i] * child_br[i];
+                                avg_out[i] += asig[i] * child_avg[i];
+                            }
+                        }
+                    } else {
+                        let mut a_start = 0usize;
+                        if na >= 2 {
+                            let c0 = spot.tree.children[cs];
+                            let c1 = spot.tree.children[cs + 1];
+                            let n0 = &spot.tree.nodes[c0 as usize];
+                            let n1 = &spot.tree.nodes[c1 as usize];
+                            if n0.kind == KIND_TERM_FOLD && n1.kind == KIND_TERM_SHOWDOWN {
+                                let fold_amt = spot.fold_payoff(c0, n0, p);
+                                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(c1, n1, p);
+                                child_br.fill(0.0);
+                                child_avg.fill(0.0);
+                                fold_and_showdown_cfv_spot(
+                                    spot,
+                                    spot.river.get(&dealt),
+                                    p,
+                                    reach_o,
+                                    fold_amt,
+                                    t_win,
+                                    t_lose,
+                                    t_tie,
+                                    &mut child_br,
+                                    &mut child_avg,
+                                );
+                                let s0 = &sigma[..nh];
+                                let s1 = &sigma[nh..2 * nh];
+                                for i in 0..nh {
+                                    let f = child_br[i];
+                                    let sh = child_avg[i];
+                                    br_out[i] = f.max(sh);
+                                    avg_out[i] += s0[i] * f + s1[i] * sh;
+                                }
+                                a_start = 2;
+                            }
+                        }
+                        for a in a_start..na {
+                            let child = spot.tree.children[cs + a];
+                            child_br.fill(0.0);
+                            child_avg.fill(0.0);
+                            self.br_and_avg_into(
+                                child,
+                                p,
+                                reach_o,
+                                dealt,
+                                free,
+                                &mut child_br,
+                                &mut child_avg,
+                            );
+                            if a == 0 {
+                                br_out.copy_from_slice(&child_br);
+                            } else {
+                                for i in 0..nh {
+                                    if child_br[i] > br_out[i] {
+                                        br_out[i] = child_br[i];
+                                    }
+                                }
+                            }
+                            let asig = &sigma[a * nh..(a + 1) * nh];
+                            for i in 0..nh {
+                                avg_out[i] += asig[i] * child_avg[i];
+                            }
+                        }
+                    }
+                } else {
+                    let o_pl = 1 - p;
+                    let nh_o = spot.hands[o_pl].len();
+                    let mut sigma = Buf::for_overwrite(na * nh_o);
+                    self.average_strategy_view(node_idx, node, &mut sigma, free);
+                    let mut reach_buf = Buf::for_overwrite(nh_o);
+                    let mut child_br = Buf::for_overwrite(nh);
+                    let mut child_avg = Buf::for_overwrite(nh);
+                    for a in 0..na {
+                        let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                        let mut sum_ro = 0f32;
+                        for j in 0..nh_o {
+                            let v = reach_o[j] * sig[j];
+                            reach_buf[j] = v;
+                            sum_ro += v;
+                        }
+                        if sum_ro <= 0.0 {
+                            continue;
+                        }
+                        let child = spot.tree.children[cs + a];
+                        let cn = &spot.tree.nodes[child as usize];
+                        match cn.kind {
+                            KIND_TERM_FOLD => {
+                                let amount = spot.fold_payoff(child, cn, p);
+                                fold_cfv_add_pair_spot(
+                                    spot, p, &reach_buf, amount, br_out, avg_out,
+                                );
+                            }
+                            KIND_TERM_SHOWDOWN => {
+                                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(child, cn, p);
+                                showdown_cfv_add_pair(
+                                    spot.river.get(&dealt),
+                                    p,
+                                    &reach_buf,
+                                    &spot.same_combo[p],
+                                    t_win,
+                                    t_lose,
+                                    t_tie,
+                                    br_out,
+                                    avg_out,
+                                );
+                            }
+                            _ => {
+                                child_br.fill(0.0);
+                                child_avg.fill(0.0);
+                                self.br_and_avg_into(
+                                    child,
+                                    p,
+                                    &reach_buf,
+                                    dealt,
+                                    free,
+                                    &mut child_br,
+                                    &mut child_avg,
+                                );
+                                for i in 0..nh {
+                                    br_out[i] += child_br[i];
+                                    avg_out[i] += child_avg[i];
+                                }
+                            }
                         }
                     }
                 }
@@ -605,7 +868,7 @@ impl Solver {
         out: &mut [f32],
     ) {
         // Exact for this read-only traversal: zero opponent reach gives zero CFVs.
-        if reach_o.iter().all(|&r| r <= 0.0) {
+        if !reach_o.iter().any(|&r| r > 0.0) {
             return;
         }
         let node = &self.spot.tree.nodes[node_idx as usize];
@@ -614,14 +877,7 @@ impl Solver {
         match node.kind {
             KIND_TERM_FOLD => {
                 let amount = spot.fold_payoff(node_idx, node, p);
-                fold_cfv(
-                    &spot.hands[p],
-                    &spot.hands[1 - p],
-                    reach_o,
-                    &spot.same_combo[p],
-                    amount,
-                    out,
-                );
+                fold_cfv_spot(spot, p, reach_o, amount, out);
             }
             KIND_TERM_SHOWDOWN => {
                 let (t_win, t_lose, t_tie) = spot.showdown_payoffs(node_idx, node, p);
@@ -639,19 +895,17 @@ impl Solver {
                 );
             }
             KIND_CHANCE => {
-                let reach_p_dummy = Buf::filled(nh, 1.0);
-                self.chance_node(
-                    node,
-                    p,
-                    &reach_p_dummy,
-                    reach_o,
-                    dealt,
-                    out,
-                    |s, c, _rp, ro, d, o| s.avg_into(c, p, ro, d, free, policy, o),
-                );
+                self.chance_node_ro(node_idx, node, p, reach_o, dealt, out, |s, c, ro, d, o| {
+                    s.avg_into(c, p, ro, d, free, policy, o)
+                });
             }
             KIND_ACTION => {
                 let na = node.num_children as usize;
+                let cs = node.children_start as usize;
+                if na == 1 {
+                    self.avg_into(spot.tree.children[cs], p, reach_o, dealt, free, policy, out);
+                    return;
+                }
                 if node.player as usize == p {
                     let mut vals = Buf::for_overwrite(nh);
                     if let Some(picked) = policy.and_then(|pol| pol.nodes.get(&node_idx)) {
@@ -661,7 +915,7 @@ impl Solver {
                             if !picked.iter().any(|&x| x as usize == a) {
                                 continue;
                             }
-                            let child = spot.tree.children[node.children_start as usize + a];
+                            let child = spot.tree.children[cs + a];
                             vals.fill(0.0);
                             self.avg_into(child, p, reach_o, dealt, free, policy, &mut vals);
                             for i in 0..nh {
@@ -674,11 +928,49 @@ impl Solver {
                     }
                     let mut sigma = Buf::for_overwrite(na * nh);
                     self.average_strategy_view(node_idx, node, &mut sigma, free);
-                    for a in 0..na {
-                        let child = spot.tree.children[node.children_start as usize + a];
+                    let mut a_start = 0usize;
+                    if na >= 2 {
+                        let c0 = spot.tree.children[cs];
+                        let c1 = spot.tree.children[cs + 1];
+                        let n0 = &spot.tree.nodes[c0 as usize];
+                        let n1 = &spot.tree.nodes[c1 as usize];
+                        if n0.kind == KIND_TERM_FOLD && n1.kind == KIND_TERM_SHOWDOWN {
+                            let s0 = &sigma[..nh];
+                            let s1 = &sigma[nh..2 * nh];
+                            let nz0 = s0.iter().any(|&x| x > 0.0);
+                            let nz1 = s1.iter().any(|&x| x > 0.0);
+                            if nz0 && nz1 {
+                                let fold_amt = spot.fold_payoff(c0, n0, p);
+                                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(c1, n1, p);
+                                let mut vals_show = Buf::zeroed(nh);
+                                vals.fill(0.0);
+                                fold_and_showdown_cfv_spot(
+                                    spot,
+                                    spot.river.get(&dealt),
+                                    p,
+                                    reach_o,
+                                    fold_amt,
+                                    t_win,
+                                    t_lose,
+                                    t_tie,
+                                    &mut vals,
+                                    &mut vals_show,
+                                );
+                                for i in 0..nh {
+                                    out[i] += s0[i] * vals[i] + s1[i] * vals_show[i];
+                                }
+                                a_start = 2;
+                            }
+                        }
+                    }
+                    for a in a_start..na {
+                        let sig = &sigma[a * nh..(a + 1) * nh];
+                        if !sig.iter().any(|&x| x > 0.0) {
+                            continue;
+                        }
+                        let child = spot.tree.children[cs + a];
                         vals.fill(0.0);
                         self.avg_into(child, p, reach_o, dealt, free, policy, &mut vals);
-                        let sig = &sigma[a * nh..(a + 1) * nh];
                         for i in 0..nh {
                             out[i] += sig[i] * vals[i];
                         }
@@ -692,14 +984,42 @@ impl Solver {
                     let mut vals = Buf::for_overwrite(nh);
                     for a in 0..na {
                         let sig = &sigma[a * nh_o..(a + 1) * nh_o];
+                        let mut sum_ro = 0f32;
                         for j in 0..nh_o {
-                            reach_buf[j] = reach_o[j] * sig[j];
+                            let v = reach_o[j] * sig[j];
+                            reach_buf[j] = v;
+                            sum_ro += v;
                         }
-                        let child = spot.tree.children[node.children_start as usize + a];
-                        vals.fill(0.0);
-                        self.avg_into(child, p, &reach_buf, dealt, free, policy, &mut vals);
-                        for i in 0..nh {
-                            out[i] += vals[i];
+                        if sum_ro <= 0.0 {
+                            continue;
+                        }
+                        let child = spot.tree.children[cs + a];
+                        let cn = &spot.tree.nodes[child as usize];
+                        match cn.kind {
+                            KIND_TERM_FOLD => {
+                                let amount = spot.fold_payoff(child, cn, p);
+                                fold_cfv_add_spot(spot, p, &reach_buf, amount, out);
+                            }
+                            KIND_TERM_SHOWDOWN => {
+                                let (t_win, t_lose, t_tie) = spot.showdown_payoffs(child, cn, p);
+                                showdown_cfv_add(
+                                    spot.river.get(&dealt),
+                                    p,
+                                    &reach_buf,
+                                    &spot.same_combo[p],
+                                    t_win,
+                                    t_lose,
+                                    t_tie,
+                                    out,
+                                );
+                            }
+                            _ => {
+                                vals.fill(0.0);
+                                self.avg_into(child, p, &reach_buf, dealt, free, policy, &mut vals);
+                                for i in 0..nh {
+                                    out[i] += vals[i];
+                                }
+                            }
                         }
                     }
                 }
@@ -748,30 +1068,50 @@ impl Solver {
         if denom <= 0.0 {
             return f64::NAN;
         }
-        let mut br = [0f64; 2];
-        for p in 0..2 {
-            let cfv = self.traverse_br(0, p, &spot.weights[1 - p], Dealt::default());
-            br[p] = spot.weights[p]
-                .iter()
-                .zip(cfv.iter())
-                .map(|(&w, &v)| w as f64 * v as f64)
-                .sum::<f64>()
-                / denom;
-        }
         if spot.tree.config.general_sum() {
-            // With rake the game is not zero-sum: compare against actual EVs.
+            // With rake or ICM/PKO the game is not zero-sum: compute BR and
+            // average-profile values together in one traversal per player.
+            let mut br = [0f64; 2];
             let mut v = [0f64; 2];
             for p in 0..2 {
-                let cfv = self.traverse_avg(0, p, &spot.weights[1 - p], Dealt::default());
-                v[p] = spot.weights[p]
+                let nh = spot.hands[p].len();
+                let mut br_cfv = Buf::zeroed(nh);
+                let mut avg_cfv = Buf::zeroed(nh);
+                self.br_and_avg_into(
+                    0,
+                    p,
+                    &spot.weights[1 - p],
+                    Dealt::default(),
+                    false,
+                    &mut br_cfv,
+                    &mut avg_cfv,
+                );
+                let mut bsum = 0f64;
+                let mut vsum = 0f64;
+                for ((&w, &b), &a) in spot.weights[p]
                     .iter()
-                    .zip(cfv.iter())
-                    .map(|(&w, &val)| w as f64 * val as f64)
-                    .sum::<f64>()
-                    / denom;
+                    .zip(br_cfv.iter())
+                    .zip(avg_cfv.iter())
+                {
+                    let wf = w as f64;
+                    bsum += wf * b as f64;
+                    vsum += wf * a as f64;
+                }
+                br[p] = bsum / denom;
+                v[p] = vsum / denom;
             }
             ((br[0] - v[0]) + (br[1] - v[1])) / 2.0
         } else {
+            let mut br = [0f64; 2];
+            for p in 0..2 {
+                let cfv = self.traverse_br(0, p, &spot.weights[1 - p], Dealt::default());
+                br[p] = spot.weights[p]
+                    .iter()
+                    .zip(cfv.iter())
+                    .map(|(&w, &v)| w as f64 * v as f64)
+                    .sum::<f64>()
+                    / denom;
+            }
             (br[0] + br[1]) / 2.0
         }
     }
@@ -864,19 +1204,13 @@ pub fn equity_for_spot(
                 if spot.board_mask & (1 << c) != 0 || dealt.contains(c) {
                     continue;
                 }
-                let mut ro = reach_o.to_vec();
-                let cm = 1u64 << c;
-                for (j, h) in spot.hands[1 - p].iter().enumerate() {
-                    if h.mask & cm != 0 {
-                        ro[j] = 0.0;
-                    }
-                }
+                // `RiverBoardEval` already excludes hands colliding with `c`.
                 sweep_buckets(
                     spot.river.get(&dealt.push(c)),
                     p,
                     &spot.hands[p],
                     &spot.hands[1 - p],
-                    &ro,
+                    reach_o,
                     &spot.same_combo[p],
                     &mut win,
                     &mut tie,
@@ -889,30 +1223,17 @@ pub fn equity_for_spot(
                 if spot.board_mask & (1 << t) != 0 {
                     continue;
                 }
-                let tm = 1u64 << t;
-                let mut ro_t = reach_o.to_vec();
-                for (j, h) in spot.hands[1 - p].iter().enumerate() {
-                    if h.mask & tm != 0 {
-                        ro_t[j] = 0.0;
-                    }
-                }
                 for r in (t + 1)..52 {
                     if spot.board_mask & (1 << r) != 0 {
                         continue;
                     }
-                    let rm = 1u64 << r;
-                    let mut ro = ro_t.clone();
-                    for (j, h) in spot.hands[1 - p].iter().enumerate() {
-                        if h.mask & rm != 0 {
-                            ro[j] = 0.0;
-                        }
-                    }
+                    // `RiverBoardEval` already excludes hands colliding with `(t, r)`.
                     sweep_buckets(
                         spot.river.get(&Dealt::default().push(t).push(r)),
                         p,
                         &spot.hands[p],
                         &spot.hands[1 - p],
-                        &ro,
+                        reach_o,
                         &spot.same_combo[p],
                         &mut win,
                         &mut tie,

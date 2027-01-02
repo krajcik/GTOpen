@@ -247,33 +247,74 @@ impl HuIcmPayoffs {
         let mut win = [vec![0f32; n], vec![0f32; n]];
         let mut lose = [vec![0f32; n], vec![0f32; n]];
         let tie = [vec![0f32; n], vec![0f32; n]];
-        let mut cache: std::collections::HashMap<[u64; 2], [f32; 2]> =
-            std::collections::HashMap::new();
+        #[derive(Default)]
+        struct FxU64Hasher(u64);
+        impl std::hash::Hasher for FxU64Hasher {
+            #[inline]
+            fn finish(&self) -> u64 {
+                self.0
+            }
+            #[inline]
+            fn write(&mut self, bytes: &[u8]) {
+                for &b in bytes {
+                    self.0 = (self.0.rotate_left(5) ^ b as u64).wrapping_mul(0x517cc1b727220a95);
+                }
+            }
+            #[inline]
+            fn write_u64(&mut self, i: u64) {
+                self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+            }
+        }
+        let mut cache: std::collections::HashMap<
+            [u64; 2],
+            [f32; 2],
+            std::hash::BuildHasherDefault<FxU64Hasher>,
+        > = std::collections::HashMap::default();
         let mut price = |s: [f64; 2]| -> [f32; 2] {
-            *cache
-                .entry([s[0].to_bits(), s[1].to_bits()])
-                .or_insert_with(|| pricer.value_heads_up(s).map(|v| v as f32))
+            let key = [s[0].to_bits(), s[1].to_bits()];
+            if let Some(&v) = cache.get(&key) {
+                return v;
+            }
+            let v = pricer.value_heads_up(s).map(|x| x as f32);
+            cache.insert(key, v);
+            v
+        };
+        let (win0, win1) = {
+            let [ref mut w0, ref mut w1] = win;
+            (w0, w1)
+        };
+        let (lose0, lose1) = {
+            let [ref mut l0, ref mut l1] = lose;
+            (l0, l1)
         };
         for (ni, node) in tree.nodes.iter().enumerate() {
-            let put = node.put;
-            // Player w takes the pot: each loses its own put, w gains both.
-            let won_by = |w: usize| -> [f64; 2] {
-                let mut s = [reference[0] - put[0], reference[1] - put[1]];
-                s[w] += put[0] + put[1];
-                s
-            };
             match node.kind {
                 KIND_TERM_FOLD => {
+                    let put = node.put;
+                    let pot = put[0] + put[1];
                     let f = node.player as usize;
-                    let v = price(won_by(1 - f));
-                    lose[f][ni] = v[f];
-                    win[1 - f][ni] = v[1 - f];
+                    let mut s = [reference[0] - put[0], reference[1] - put[1]];
+                    s[1 - f] += pot;
+                    let v = price(s);
+                    if f == 0 {
+                        lose0[ni] = v[0];
+                        win1[ni] = v[1];
+                    } else {
+                        lose1[ni] = v[1];
+                        win0[ni] = v[0];
+                    }
                 }
                 KIND_TERM_SHOWDOWN => {
-                    for p in 0..2 {
-                        win[p][ni] = price(won_by(p))[p];
-                        lose[p][ni] = price(won_by(1 - p))[p];
-                    }
+                    let put = node.put;
+                    let pot = put[0] + put[1];
+                    let base0 = reference[0] - put[0];
+                    let base1 = reference[1] - put[1];
+                    let v0 = price([base0 + pot, base1]);
+                    let v1 = price([base0, base1 + pot]);
+                    win0[ni] = v0[0];
+                    lose1[ni] = v0[1];
+                    win1[ni] = v1[1];
+                    lose0[ni] = v1[0];
                     // Equal puts: a split returns both to the reference.
                 }
                 _ => {}
