@@ -11,8 +11,11 @@ mod arena;
 mod continuation;
 pub mod plan;
 pub(crate) mod small;
+mod staging;
 #[cfg(feature = "preflop-research")]
 pub use continuation::{StoredContinuationGpu, StoredWorkspace, SymmetricContinuationGpu};
+pub use staging::KeepStaging;
+pub(crate) use staging::PinnedBuf;
 #[cfg(feature = "preflop-research")]
 mod continuation_capacity;
 #[cfg(feature = "preflop-research")]
@@ -2836,136 +2839,6 @@ fn shared_context_and_module() -> Result<(Arc<CudaContext>, Arc<CudaModule>), St
     let shared = (ctx, module);
     *slot = Some(shared.clone());
     Ok(shared)
-}
-
-/// Cap pooled host staging memory at 256 MB (64M floats) so ordinary report
-/// and sweep boards reuse pinned memory without holding an occasional huge
-/// tree's staging buffer pinned indefinitely.
-const STAGING_POOL_MAX_FLOATS: usize = 64 * 1024 * 1024;
-static STAGING_POOL: std::sync::Mutex<Option<PinnedBuf>> = std::sync::Mutex::new(None);
-/// Batches that keep the staging buffer whatever its size ([`KeepStaging`]).
-static STAGING_KEEPERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
-/// While one of these lives, the pinned staging buffer goes from solve to
-/// solve whatever its size: a report's flops need several hundred MB each,
-/// and pinning and freeing that much takes the card's time on every flop.
-/// The last one dropped gives back a buffer over the usual cap.
-pub struct KeepStaging(());
-
-impl KeepStaging {
-    #[allow(clippy::new_without_default)] // it does something: not a value to default to
-    pub fn new() -> KeepStaging {
-        STAGING_KEEPERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        KeepStaging(())
-    }
-}
-
-impl Drop for KeepStaging {
-    fn drop(&mut self) {
-        if STAGING_KEEPERS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst) > 1 {
-            return;
-        }
-        let big = STAGING_POOL
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.take_if(|b| b.len > STAGING_POOL_MAX_FLOATS));
-        // its `pooled` is false: this frees it
-        drop(big);
-    }
-}
-
-/// Whether a staging buffer of `len` floats goes back to the pool.
-fn staging_pooled(len: usize) -> bool {
-    len <= STAGING_POOL_MAX_FLOATS || STAGING_KEEPERS.load(std::sync::atomic::Ordering::SeqCst) > 0
-}
-
-/// Cached (not write-combined) page-locked host memory: fast DMA in both
-/// directions and normal-speed CPU reads for the encode step.
-pub(crate) struct PinnedBuf {
-    ctx: Arc<CudaContext>,
-    ptr: *mut f32,
-    len: usize,
-    pooled: bool,
-}
-
-unsafe impl Send for PinnedBuf {}
-unsafe impl Sync for PinnedBuf {}
-
-impl PinnedBuf {
-    pub(crate) fn new(ctx: &Arc<CudaContext>, len: usize) -> Result<PinnedBuf, String> {
-        Self::alloc(ctx, len, false)
-    }
-
-    /// Acquire a pooled staging buffer of at least `min_len` floats, reusing
-    /// the last returned buffer to avoid repeated Windows WDDM page-locking
-    /// (`cuMemHostAlloc`/`cuMemFreeHost`) across report and sweep solves.
-    pub(crate) fn acquire(ctx: &Arc<CudaContext>, min_len: usize) -> Result<PinnedBuf, String> {
-        ctx.bind_to_thread().map_err(e)?;
-        let need = min_len.max(1);
-        let pooled = staging_pooled(need);
-        if pooled {
-            let cached = STAGING_POOL.lock().ok().and_then(|mut slot| slot.take());
-            if let Some(mut buf) = cached {
-                if buf.len >= need {
-                    buf.pooled = true;
-                    return Ok(buf);
-                }
-                // Too small: release before allocating the larger replacement.
-                buf.pooled = false;
-                drop(buf);
-            }
-        }
-        Self::alloc(ctx, need, pooled)
-    }
-
-    fn alloc(ctx: &Arc<CudaContext>, len: usize, pooled: bool) -> Result<PinnedBuf, String> {
-        ctx.bind_to_thread().map_err(e)?;
-        let alloc_len = len.max(1);
-        let ptr = unsafe { cudarc::driver::result::malloc_host(alloc_len * 4, 0) }.map_err(e)?;
-        Ok(PinnedBuf {
-            ctx: ctx.clone(),
-            ptr: ptr as *mut f32,
-            len: alloc_len,
-            pooled,
-        })
-    }
-
-    pub(crate) fn as_slice(&self) -> &[f32] {
-        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
-    }
-    pub(crate) fn as_mut_slice(&mut self) -> &mut [f32] {
-        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
-    }
-}
-
-impl Drop for PinnedBuf {
-    fn drop(&mut self) {
-        if self.ptr.is_null() {
-            return;
-        }
-        if self.pooled && staging_pooled(self.len) {
-            if let Ok(mut slot) = STAGING_POOL.lock() {
-                let keep = slot.as_ref().is_none_or(|b| self.len >= b.len);
-                if keep {
-                    if let Some(mut old) = slot.replace(PinnedBuf {
-                        ctx: self.ctx.clone(),
-                        ptr: self.ptr,
-                        len: self.len,
-                        pooled: false,
-                    }) {
-                        old.pooled = false;
-                        drop(old);
-                    }
-                    self.ptr = std::ptr::null_mut();
-                    return;
-                }
-            }
-        }
-        let _ = self.ctx.bind_to_thread();
-        unsafe {
-            cudarc::driver::result::free_host(self.ptr as _).ok();
-        }
-    }
 }
 
 /// Rough VRAM requirement for solving this spot on the GPU (staging buffers,

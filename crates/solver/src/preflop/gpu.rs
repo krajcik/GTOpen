@@ -3747,7 +3747,7 @@ impl PreflopGpu {
         // while preserving the old CPU snapshot if a transfer fails.
         let mut snapshot = self.h_snapshot.lock().map_err(e)?;
         if snapshot.is_none() {
-            *snapshot = PinnedBuf::new(&self._ctx, self.arena_len * 2).ok();
+            *snapshot = PinnedBuf::try_pinned(&self._ctx, self.arena_len * 2).ok();
         }
         let Some(buf) = snapshot.as_mut() else {
             // Page locking can be unavailable even when ordinary RAM is
