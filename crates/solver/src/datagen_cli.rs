@@ -47,6 +47,7 @@ const USAGE: &str = "usage:
                         (a situation list for a game mix from `datagen leaves` folders: one entry per leaf)
   solve-cli datagen baseline < examples.jsonl   (Preflop Lab's realization-model values per example)
   solve-cli datagen leafnet NET.bin < examples.jsonl   (a trained leaf net's values per example)
+  solve-cli datagen payout-net NET.bin < spots.jsonl   (a payout net's ICM corrections per flop)
   solve-cli datagen leaves GAME.bin [--out DIR] [--leaves N] [--boards M] [--seed S] [--boards-from EARLIER_DIR]
                         [--tokens W]
                         (a solved preflop game's heads-up flop leaves as examples: DIR/inputs.jsonl, DIR/leaves.json;
@@ -553,6 +554,17 @@ pub fn run(rest: &[String], env: &EnvOpts) {
             });
             baseline(Some(net));
         }
+        "payout-net" => {
+            let path = o.positional.first().unwrap_or_else(|| {
+                eprintln!("{USAGE}");
+                std::process::exit(1)
+            });
+            let net = solver::preflop::leaf_icm::PayoutNet::load(path).unwrap_or_else(|e| {
+                eprintln!("payout-net: {e}");
+                std::process::exit(1)
+            });
+            payout_net_eval(&net);
+        }
         "leaves" => leaves(&o),
         "tree-sizes" => tree_sizes(&o),
         "mixes" => mixes(&o),
@@ -676,6 +688,88 @@ fn baseline(net: Option<solver::preflop::leafnet::LeafNet>) {
             row["leafnet"] = serde_json::json!(values);
             row["residual"] = serde_json::json!(residual);
         }
+        writeln!(out, "{row}").expect("stdout");
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PayoutNetSpot {
+    pot_bb: f64,
+    stack_bb: f64,
+    pot_type: String,
+    prices: [[f64; 5]; 2],
+    range: [Vec<f32>; 2],
+    share: [Vec<f32>; 2],
+    #[serde(default = "default_payout_stack_off")]
+    stack_off: f64,
+}
+
+fn default_payout_stack_off() -> f64 {
+    0.4
+}
+
+/// For each flop spot on stdin (JSONL), run [`solver::preflop::leaf_icm::PayoutNet`]
+/// and emit its exact per-class corrections in chip-share space and in bb.
+fn payout_net_eval(net: &solver::preflop::leaf_icm::PayoutNet) {
+    use solver::preflop::{equity::NUM_CLASSES, leafnet::POT_TYPES};
+
+    let stdout = std::io::stdout();
+    let mut out = std::io::BufWriter::new(stdout.lock());
+    for (n, line) in std::io::stdin().lock().lines().enumerate() {
+        let line = line.expect("stdin");
+        if line.trim().is_empty() {
+            continue;
+        }
+        let spot: PayoutNetSpot = match serde_json::from_str(&line) {
+            Ok(x) => x,
+            Err(e) => {
+                eprintln!("payout-net: line {}: {e}", n + 1);
+                std::process::exit(1)
+            }
+        };
+        if spot.range[0].len() != NUM_CLASSES
+            || spot.range[1].len() != NUM_CLASSES
+            || spot.share[0].len() != NUM_CLASSES
+            || spot.share[1].len() != NUM_CLASSES
+        {
+            eprintln!(
+                "payout-net: line {}: expected {NUM_CLASSES} classes per side",
+                n + 1
+            );
+            std::process::exit(1);
+        }
+        let pot_type = POT_TYPES
+            .iter()
+            .position(|t| *t == spot.pot_type)
+            .unwrap_or(1);
+        let flop = net.flop_from_prices(
+            spot.prices,
+            spot.pot_bb,
+            spot.stack_bb,
+            pot_type,
+            spot.stack_off,
+        );
+        let mut flat_share = Vec::with_capacity(2 * NUM_CLASSES);
+        flat_share.extend_from_slice(&spot.share[0]);
+        flat_share.extend_from_slice(&spot.share[1]);
+        let corr_share = net.correction(&flop, [&spot.range[0], &spot.range[1]], &flat_share);
+        let spr = spot.stack_bb / spot.pot_bb;
+        let all_in = (spot.stack_off / (spot.stack_off + spr)) as f32;
+        let mut corr_bb = [vec![0f64; NUM_CLASSES], vec![0f64; NUM_CLASSES]];
+        for side in 0..2 {
+            let [win, lose, win_all, lose_all, _] = spot.prices[side];
+            let unit = win - lose;
+            let all = (win_all - lose_all) / unit;
+            let gap1 = (all / (1.0 + 2.0 * spr) - 1.0) as f32;
+            let slope = 1.0 + all_in * gap1;
+            for h in 0..NUM_CLASSES {
+                corr_bb[side][h] = corr_share[side * NUM_CLASSES + h] as f64 * slope as f64 * unit;
+            }
+        }
+        let row = serde_json::json!({
+            "correction_share": [&corr_share[..NUM_CLASSES], &corr_share[NUM_CLASSES..]],
+            "correction_bb": corr_bb,
+        });
         writeln!(out, "{row}").expect("stdout");
     }
 }

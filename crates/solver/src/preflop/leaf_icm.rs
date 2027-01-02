@@ -271,7 +271,7 @@ impl PayoutNet {
     /// Build [`PayoutFlop`] from precomputed `[win, lose, win_all, lose_all, before]`
     /// values per side (any common additive shift or positive scale factor cancels
     /// out identically across every ratio of differences).
-    pub(crate) fn flop_from_prices(
+    pub fn flop_from_prices(
         &self,
         prices: [[f64; 5]; 2],
         pot: f64,
